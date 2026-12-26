@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Оригинальный zapret2-gui
+    url: https://github.com/mqclass/zapret2-gui
+    about: Upstream-проект, от которого сделан форк zapret-lite
+  - name: Движок zapret2 (bol-van)
+    url: https://github.com/bol-van/zapret2
+    about: Исходный движок обхода DPI
