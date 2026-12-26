@@ -1,0 +1,1656 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Stroke, Vec2,
+};
+
+use zapret_lite::config::{Settings, SplitTunnelMode};
+use zapret_lite::ipc::{is_daemon_alive, send_request, Request, Response, StatusPayload};
+use zapret_lite::lists::ListMeta;
+use zapret_lite::probes::{DiagnosticsReport, ProbeMetric, ProbeStatus, StrategyProbeResult};
+use zapret_lite::strategies::{builtin_strategies, StrategyMeta, StrategySource};
+use zapret_lite::win32::{spawn_sibling_exe, SingleInstanceMutex};
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Tab {
+    Overview,
+    Strategies,
+    Lists,
+    Settings,
+    Logs,
+}
+
+enum WorkerCmd {
+    RefreshStatus,
+    RefreshLogs,
+    Start,
+    Stop,
+    Restart,
+    SetStrategy(String),
+    SaveSettings(Settings),
+    RunProbe,
+    AutoTune(Option<Vec<String>>),
+    CancelAutoTune,
+    LoadStrategies,
+    SyncStrategies,
+    LoadListMeta,
+    ReadList(String),
+    SaveList(String, String),
+    ClearLogs,
+    RepairDriver,
+    SetAutostart(bool),
+    ShutdownDaemon,
+    SetLogsPolling(bool),
+}
+
+enum WorkerEvent {
+    Status(StatusPayload),
+    Logs(Vec<String>),
+    Probe(DiagnosticsReport),
+    AutoTune {
+        results: Vec<StrategyProbeResult>,
+        applied: Option<String>,
+    },
+    Strategies(Vec<StrategyMeta>),
+    ListMeta(Vec<ListMeta>),
+    ListContent {
+        name: String,
+        content: String,
+    },
+    ListSaved {
+        name: String,
+        entries: usize,
+    },
+    Toast(String, bool),
+    DaemonShutdown,
+    Busy(bool),
+}
+
+fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEvent>) {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+    let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
+
+    std::thread::spawn(move || {
+        let mut poll_logs = false;
+        let mut last_poll = Instant::now() - Duration::from_secs(10);
+
+        let send_ev = |ev: WorkerEvent| {
+            let _ = ev_tx.send(ev);
+            ctx.request_repaint();
+        };
+
+        let fetch_status = || match send_request(&Request::Status) {
+            Ok(Response::Status(st)) => Some(st),
+            _ => None,
+        };
+
+        loop {
+            match cmd_rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(cmd) => match cmd {
+                    WorkerCmd::SetLogsPolling(on) => {
+                        poll_logs = on;
+                    }
+                    WorkerCmd::RefreshStatus => {
+                        if let Some(st) = fetch_status() {
+                            send_ev(WorkerEvent::Status(st));
+                        }
+                    }
+                    WorkerCmd::RefreshLogs => {
+                        if let Ok(Response::Logs { lines }) = send_request(&Request::GetLogs) {
+                            send_ev(WorkerEvent::Logs(lines));
+                        }
+                    }
+                    WorkerCmd::Start => {
+                        send_ev(WorkerEvent::Busy(true));
+                        match send_request(&Request::Start) {
+                            Ok(Response::Status(st)) => {
+                                send_ev(WorkerEvent::Status(st));
+                                send_ev(WorkerEvent::Toast("Обход запущен".into(), false));
+                            }
+                            Ok(Response::Error { message }) | Err(message) => {
+                                send_ev(WorkerEvent::Toast(message, true));
+                            }
+                            _ => {}
+                        }
+                        send_ev(WorkerEvent::Busy(false));
+                    }
+                    WorkerCmd::Stop => {
+                        send_ev(WorkerEvent::Busy(true));
+                        match send_request(&Request::Stop) {
+                            Ok(Response::Status(st)) => {
+                                send_ev(WorkerEvent::Status(st));
+                                send_ev(WorkerEvent::Toast("Обход остановлен".into(), false));
+                            }
+                            Ok(Response::Error { message }) | Err(message) => {
+                                send_ev(WorkerEvent::Toast(message, true));
+                            }
+                            _ => {}
+                        }
+                        send_ev(WorkerEvent::Busy(false));
+                    }
+                    WorkerCmd::Restart => {
+                        send_ev(WorkerEvent::Busy(true));
+                        match send_request(&Request::Restart) {
+                            Ok(Response::Status(st)) => {
+                                send_ev(WorkerEvent::Status(st));
+                                send_ev(WorkerEvent::Toast("Обход перезапущен".into(), false));
+                            }
+                            Ok(Response::Error { message }) | Err(message) => {
+                                send_ev(WorkerEvent::Toast(message, true));
+                            }
+                            _ => {}
+                        }
+                        send_ev(WorkerEvent::Busy(false));
+                    }
+                    WorkerCmd::SetStrategy(id) => {
+                        send_ev(WorkerEvent::Busy(true));
+                        match send_request(&Request::SetStrategy {
+                            strategy_id: id.clone(),
+                        }) {
+                            Ok(Response::Status(st)) => {
+                                send_ev(WorkerEvent::Status(st));
+                                send_ev(WorkerEvent::Toast(
+                                    format!("Стратегия переключена: {id}"),
+                                    false,
+                                ));
+                            }
+                            Ok(Response::Error { message }) | Err(message) => {
+                                send_ev(WorkerEvent::Toast(message, true));
+                            }
+                            _ => {}
+                        }
+                        send_ev(WorkerEvent::Busy(false));
+                    }
+                    WorkerCmd::SaveSettings(settings) => {
+                        send_ev(WorkerEvent::Busy(true));
+                        match send_request(&Request::SetSettings { settings }) {
+                            Ok(Response::Status(st)) => {
+                                send_ev(WorkerEvent::Status(st));
+                                send_ev(WorkerEvent::Toast("Настройки сохранены".into(), false));
+                            }
+                            Ok(Response::Error { message }) | Err(message) => {
+                                send_ev(WorkerEvent::Toast(message, true));
+                            }
+                            _ => {}
+                        }
+                        send_ev(WorkerEvent::Busy(false));
+                    }
+                    WorkerCmd::RunProbe => {
+                        send_ev(WorkerEvent::Busy(true));
+                        match send_request(&Request::RunProbe) {
+                            Ok(Response::Probe { report }) => {
+                                send_ev(WorkerEvent::Probe(report));
+                                if let Some(st) = fetch_status() {
+                                    send_ev(WorkerEvent::Status(st));
+                                }
+                            }
+                            Ok(Response::Error { message }) | Err(message) => {
+                                send_ev(WorkerEvent::Toast(message, true));
+                            }
+                            _ => {}
+                        }
+                        send_ev(WorkerEvent::Busy(false));
+                    }
+                    WorkerCmd::AutoTune(strategy_ids) => {
+                        // Spawn off the worker loop so status polling (progress) and cancel stay live.
+                        let ev_tx_bg = ev_tx.clone();
+                        let ctx_bg = ctx.clone();
+                        std::thread::spawn(move || {
+                            let emit = |ev: WorkerEvent| {
+                                let _ = ev_tx_bg.send(ev);
+                                ctx_bg.request_repaint();
+                            };
+                            emit(WorkerEvent::Busy(true));
+                            match send_request(&Request::AutoTune { strategy_ids }) {
+                                Ok(Response::AutoTuneResult {
+                                    results,
+                                    applied_strategy,
+                                }) => {
+                                    let summary = applied_strategy.as_ref().and_then(|id| {
+                                        results
+                                            .iter()
+                                            .find(|r| &r.strategy_id == id)
+                                            .map(|r| {
+                                                format!(
+                                                    "Лучшая стратегия: {id} ({}/{}, ср. {} мс)",
+                                                    r.score,
+                                                    r.max_score(),
+                                                    r.average_ms.unwrap_or(0)
+                                                )
+                                            })
+                                    });
+                                    emit(WorkerEvent::AutoTune {
+                                        results,
+                                        applied: applied_strategy.clone(),
+                                    });
+                                    if let Ok(Response::Status(st)) = send_request(&Request::Status)
+                                    {
+                                        emit(WorkerEvent::Status(st));
+                                    }
+                                    let msg = summary.unwrap_or_else(|| match applied_strategy {
+                                        Some(id) => format!("Автоподбор применил: {id}"),
+                                        None => "Рабочая стратегия не найдена".into(),
+                                    });
+                                    emit(WorkerEvent::Toast(msg, false));
+                                }
+                                Ok(Response::Error { message }) | Err(message) => {
+                                    emit(WorkerEvent::Toast(message, true));
+                                }
+                                _ => {}
+                            }
+                            emit(WorkerEvent::Busy(false));
+                        });
+                    }
+                    WorkerCmd::CancelAutoTune => {
+                        let _ = send_request(&Request::CancelAutoTune);
+                        send_ev(WorkerEvent::Toast(
+                            "Запрошена остановка автоподбора...".into(),
+                            false,
+                        ));
+                    }
+                    WorkerCmd::LoadStrategies => {
+                        if let Ok(Response::Strategies { items }) =
+                            send_request(&Request::ListStrategies)
+                        {
+                            send_ev(WorkerEvent::Strategies(items));
+                        }
+                    }
+                    WorkerCmd::SyncStrategies => {
+                        send_ev(WorkerEvent::Busy(true));
+                        match send_request(&Request::SyncStrategies) {
+                            Ok(Response::SyncDone { report, items }) => {
+                                send_ev(WorkerEvent::Strategies(items));
+                                if let Some(st) = fetch_status() {
+                                    send_ev(WorkerEvent::Status(st));
+                                }
+                                send_ev(WorkerEvent::Toast(
+                                    format!(
+                                        "Синхронизировано: {} (FV1 {}, FV2 {}, kinlay0 {}, Lua {})",
+                                        report.total,
+                                        report.flowseal_v1,
+                                        report.flowseal_v2,
+                                        report.kinlay0_v2,
+                                        report.zapret2_lua
+                                    ),
+                                    false,
+                                ));
+                            }
+                            Ok(Response::Error { message }) | Err(message) => {
+                                send_ev(WorkerEvent::Toast(message, true));
+                            }
+                            _ => {}
+                        }
+                        send_ev(WorkerEvent::Busy(false));
+                    }
+                    WorkerCmd::LoadListMeta => {
+                        if let Ok(Response::Lists { items }) = send_request(&Request::ListMeta) {
+                            send_ev(WorkerEvent::ListMeta(items));
+                        }
+                    }
+                    WorkerCmd::ReadList(name) => {
+                        match send_request(&Request::ReadList { name: name.clone() }) {
+                            Ok(Response::ListContent { name, content }) => {
+                                send_ev(WorkerEvent::ListContent { name, content });
+                            }
+                            Ok(Response::Error { message }) | Err(message) => {
+                                send_ev(WorkerEvent::Toast(message, true));
+                            }
+                            _ => {}
+                        }
+                    }
+                    WorkerCmd::SaveList(name, content) => {
+                        match send_request(&Request::WriteList { name, content }) {
+                            Ok(Response::ListSaved { name, entries }) => {
+                                send_ev(WorkerEvent::ListSaved { name, entries });
+                                if let Ok(Response::Lists { items }) =
+                                    send_request(&Request::ListMeta)
+                                {
+                                    send_ev(WorkerEvent::ListMeta(items));
+                                }
+                            }
+                            Ok(Response::Error { message }) | Err(message) => {
+                                send_ev(WorkerEvent::Toast(message, true));
+                            }
+                            _ => {}
+                        }
+                    }
+                    WorkerCmd::ClearLogs => {
+                        let _ = send_request(&Request::ClearLogs);
+                        send_ev(WorkerEvent::Logs(Vec::new()));
+                    }
+                    WorkerCmd::RepairDriver => {
+                        send_ev(WorkerEvent::Busy(true));
+                        match send_request(&Request::RepairDriver) {
+                            Ok(Response::DriverRepaired { message }) => {
+                                send_ev(WorkerEvent::Toast(message, false));
+                                if let Some(st) = fetch_status() {
+                                    send_ev(WorkerEvent::Status(st));
+                                }
+                            }
+                            Ok(Response::Error { message }) | Err(message) => {
+                                send_ev(WorkerEvent::Toast(message, true));
+                            }
+                            _ => {}
+                        }
+                        send_ev(WorkerEvent::Busy(false));
+                    }
+                    WorkerCmd::SetAutostart(enabled) => {
+                        send_ev(WorkerEvent::Busy(true));
+                        match send_request(&Request::SetAutostart { enabled }) {
+                            Ok(Response::Status(st)) => {
+                                send_ev(WorkerEvent::Status(st));
+                                send_ev(WorkerEvent::Toast(
+                                    if enabled {
+                                        "Автозапуск Windows включён".into()
+                                    } else {
+                                        "Автозапуск Windows выключен".into()
+                                    },
+                                    false,
+                                ));
+                            }
+                            Ok(Response::Error { message }) | Err(message) => {
+                                send_ev(WorkerEvent::Toast(message, true));
+                            }
+                            _ => {}
+                        }
+                        send_ev(WorkerEvent::Busy(false));
+                    }
+                    WorkerCmd::ShutdownDaemon => {
+                        let _ = send_request(&Request::Shutdown);
+                        send_ev(WorkerEvent::DaemonShutdown);
+                        break;
+                    }
+                },
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+
+            if last_poll.elapsed() >= Duration::from_secs(2) {
+                last_poll = Instant::now();
+                if let Some(st) = fetch_status() {
+                    send_ev(WorkerEvent::Status(st));
+                }
+                if poll_logs {
+                    if let Ok(Response::Logs { lines }) = send_request(&Request::GetLogs) {
+                        send_ev(WorkerEvent::Logs(lines));
+                    }
+                }
+            }
+        }
+    });
+
+    (cmd_tx, ev_rx)
+}
+
+fn configure_fonts_and_theme(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf")
+        .or_else(|_| std::fs::read(r"C:\Windows\Fonts\arial.ttf"))
+    {
+        fonts
+            .font_data
+            .insert("win_ui".to_owned(), FontData::from_owned(bytes).into());
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "win_ui".to_owned());
+    }
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
+        fonts
+            .font_data
+            .insert("win_mono".to_owned(), FontData::from_owned(bytes).into());
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, "win_mono".to_owned());
+    }
+    ctx.set_fonts(fonts);
+
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = Color32::from_rgb(18, 20, 24);
+    visuals.panel_fill = Color32::from_rgb(18, 20, 24);
+    visuals.extreme_bg_color = Color32::from_rgb(13, 15, 19);
+    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(26, 29, 35);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(44, 49, 58));
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(33, 37, 45);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(45, 51, 62);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(56, 63, 77);
+    visuals.selection.bg_fill = Color32::from_rgb(34, 128, 86);
+    visuals.window_corner_radius = CornerRadius::same(6);
+    ctx.set_visuals(visuals);
+}
+
+struct ZapretApp {
+    tx: Sender<WorkerCmd>,
+    rx: Receiver<WorkerEvent>,
+    tab: Tab,
+    status: Option<StatusPayload>,
+    draft_settings: Settings,
+    settings_dirty: bool,
+    busy: bool,
+    toast: Option<(String, bool, Instant)>,
+    probe: Option<DiagnosticsReport>,
+    tune_results: Vec<StrategyProbeResult>,
+    tune_applied: Option<String>,
+    strategies: Vec<StrategyMeta>,
+    strategy_filter_source: Option<StrategySource>,
+    strategy_search: String,
+    lists: Vec<ListMeta>,
+    selected_list: String,
+    list_text: String,
+    list_editable: bool,
+    list_dirty: bool,
+    logs: Vec<String>,
+    log_filter: String,
+    daemon_gone: bool,
+}
+
+impl ZapretApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        configure_fonts_and_theme(&cc.egui_ctx);
+        let (tx, rx) = spawn_worker(cc.egui_ctx.clone());
+        let _ = tx.send(WorkerCmd::RefreshStatus);
+        let _ = tx.send(WorkerCmd::LoadStrategies);
+        let _ = tx.send(WorkerCmd::LoadListMeta);
+        let _ = tx.send(WorkerCmd::ReadList("list-exclude-user.txt".into()));
+
+        Self {
+            tx,
+            rx,
+            tab: Tab::Overview,
+            status: None,
+            draft_settings: Settings::default(),
+            settings_dirty: false,
+            busy: false,
+            toast: None,
+            probe: None,
+            tune_results: Vec::new(),
+            tune_applied: None,
+            strategies: builtin_strategies(),
+            strategy_filter_source: None,
+            strategy_search: String::new(),
+            lists: Vec::new(),
+            selected_list: "list-exclude-user.txt".into(),
+            list_text: String::new(),
+            list_editable: true,
+            list_dirty: false,
+            logs: Vec::new(),
+            log_filter: String::new(),
+            daemon_gone: false,
+        }
+    }
+
+    fn drain_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                WorkerEvent::Status(st) => {
+                    if !self.settings_dirty {
+                        self.draft_settings = st.settings.clone();
+                    }
+                    if self.probe.is_none() {
+                        self.probe = st.last_probe.clone();
+                    }
+                    self.status = Some(st);
+                }
+                WorkerEvent::Logs(lines) => self.logs = lines,
+                WorkerEvent::Probe(rep) => self.probe = Some(rep),
+                WorkerEvent::AutoTune { results, applied } => {
+                    self.tune_applied = applied.clone();
+                    self.tune_results = results;
+                    if let Some(id) = applied {
+                        self.draft_settings.strategy_id = id;
+                    }
+                }
+                WorkerEvent::Strategies(items) => self.strategies = items,
+                WorkerEvent::ListMeta(items) => self.lists = items,
+                WorkerEvent::ListContent { name, content } => {
+                    self.selected_list = name.clone();
+                    self.list_text = content;
+                    self.list_editable = self
+                        .lists
+                        .iter()
+                        .find(|m| m.name == name)
+                        .map(|m| m.editable)
+                        .unwrap_or(true);
+                    self.list_dirty = false;
+                }
+                WorkerEvent::ListSaved { name, entries } => {
+                    self.list_dirty = false;
+                    self.toast = Some((
+                        format!("Сохранено: {name} ({entries} записей)"),
+                        false,
+                        Instant::now(),
+                    ));
+                }
+                WorkerEvent::Toast(msg, is_err) => {
+                    self.toast = Some((msg, is_err, Instant::now()));
+                }
+                WorkerEvent::Busy(b) => self.busy = b,
+                WorkerEvent::DaemonShutdown => {
+                    self.daemon_gone = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        if let Some((_, _, at)) = &self.toast {
+            if at.elapsed() > Duration::from_secs(6) {
+                self.toast = None;
+            }
+        }
+    }
+
+    fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(25, 28, 34))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 56)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, add)
+            .inner
+    }
+
+    fn status_badge_color(st: ProbeStatus) -> Color32 {
+        match st {
+            ProbeStatus::Operational => Color32::from_rgb(34, 197, 94),
+            ProbeStatus::Degraded => Color32::from_rgb(245, 158, 11),
+            ProbeStatus::Blocked => Color32::from_rgb(239, 68, 68),
+        }
+    }
+
+    fn draw_probe_row(ui: &mut egui::Ui, m: &ProbeMetric) {
+        ui.label(RichText::new(&m.target).strong());
+        ui.colored_label(Self::status_badge_color(m.status), m.status.label());
+        ui.label(
+            m.latency_ms
+                .map(|ms| format!("{ms} мс"))
+                .unwrap_or_else(|| "—".into()),
+        );
+        ui.label(RichText::new(&m.message).color(Color32::from_rgb(160, 168, 180)));
+        ui.end_row();
+    }
+
+    fn render_overview(&mut self, ui: &mut egui::Ui) {
+        let Some(st) = self.status.clone() else {
+            Self::card(ui, |ui| {
+                ui.label("Подключение к службе zapret-lite-svc...");
+            });
+            return;
+        };
+
+        Self::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (dot_color, title) = if st.auto_tune_running {
+                    (Color32::from_rgb(245, 158, 11), "Автоподбор...")
+                } else if st.running {
+                    (Color32::from_rgb(34, 197, 94), "Обход активен")
+                } else {
+                    (Color32::from_rgb(148, 163, 184), "Обход остановлен")
+                };
+                ui.label(RichText::new("●").color(dot_color).size(18.0));
+                ui.label(RichText::new(title).size(18.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Перезапустить"))
+                        .clicked()
+                    {
+                        let _ = self.tx.send(WorkerCmd::Restart);
+                    }
+                    let btn_label = if st.running { "Выключить" } else { "Включить" };
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new(btn_label))
+                        .clicked()
+                    {
+                        let _ = self.tx.send(if st.running {
+                            WorkerCmd::Stop
+                        } else {
+                            WorkerCmd::Start
+                        });
+                    }
+                });
+            });
+
+            if let Some(err) = &st.last_error {
+                ui.add_space(6.0);
+                ui.colored_label(Color32::from_rgb(239, 68, 68), format!("Ошибка: {err}"));
+            }
+
+            ui.add_space(8.0);
+            egui::Grid::new("overview_metrics")
+                .num_columns(4)
+                .spacing([24.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Стратегия:").weak());
+                    ui.label(RichText::new(&st.strategy_id).strong());
+                    ui.label(RichText::new("Движок:").weak());
+                    let pid_str = st
+                        .pid
+                        .map(|p| format!("{} (PID {p})", st.engine))
+                        .unwrap_or_else(|| st.engine.clone());
+                    ui.label(pid_str);
+                    ui.end_row();
+
+                    ui.label(RichText::new("Режим:").weak());
+                    ui.label(st.settings.split_tunnel_mode.label());
+                    ui.label(RichText::new("Аптайм:").weak());
+                    ui.label(format_uptime(st.uptime_secs));
+                    ui.end_row();
+
+                    ui.label(RichText::new("Память движка:").weak());
+                    ui.label(format!(
+                        "{:.1} МБ WS / {:.1} МБ Private",
+                        st.engine_ws_mb, st.engine_priv_mb
+                    ));
+                    ui.label(RichText::new("Память службы:").weak());
+                    ui.label(format!(
+                        "{:.1} МБ WS / {:.1} МБ Private",
+                        st.daemon_ws_mb, st.daemon_priv_mb
+                    ));
+                    ui.end_row();
+
+                    ui.label(RichText::new("WinDivert:").weak());
+                    ui.label(if st.windivert_running {
+                        "Активен"
+                    } else {
+                        "Остановлен"
+                    });
+                    ui.label(RichText::new("Права:").weak());
+                    ui.label(if st.elevated {
+                        "Администратор"
+                    } else {
+                        "Без прав (нужен UAC)"
+                    });
+                    ui.end_row();
+
+                    ui.label(RichText::new("Watchdog:").weak());
+                    ui.label(&st.watchdog_status);
+                    ui.label(RichText::new("Стратегий:").weak());
+                    ui.label(format!(
+                        "{} (авто-список: {})",
+                        st.strategies_count,
+                        if st.settings.auto_hostlist_enabled {
+                            "вкл"
+                        } else {
+                            "выкл"
+                        }
+                    ));
+                    ui.end_row();
+                });
+        });
+
+        ui.add_space(10.0);
+        Self::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Проверка доступности").size(15.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Проверить сейчас"))
+                        .clicked()
+                    {
+                        let _ = self.tx.send(WorkerCmd::RunProbe);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            if let Some(rep) = &self.probe {
+                egui::Grid::new("probe_grid")
+                    .num_columns(4)
+                    .striped(true)
+                    .spacing([18.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Сервис").weak());
+                        ui.label(RichText::new("Статус").weak());
+                        ui.label(RichText::new("Отклик").weak());
+                        ui.label(RichText::new("Подробности").weak());
+                        ui.end_row();
+                        Self::draw_probe_row(ui, &rep.youtube);
+                        Self::draw_probe_row(ui, &rep.discord);
+                        Self::draw_probe_row(ui, &rep.discord_voice);
+                        Self::draw_probe_row(ui, &rep.telegram);
+                        Self::draw_probe_row(ui, &rep.twitter);
+                        Self::draw_probe_row(ui, &rep.cloudflare);
+                    });
+            } else {
+                ui.label(
+                    RichText::new("Нажмите «Проверить сейчас» или дождитесь срабатывания watchdog.")
+                        .weak(),
+                );
+            }
+        });
+    }
+
+    fn render_strategies(&mut self, ui: &mut egui::Ui) {
+        let query = self.strategy_search.trim().to_lowercase();
+        let filtered: Vec<StrategyMeta> = self
+            .strategies
+            .iter()
+            .filter(|m| {
+                self.strategy_filter_source
+                    .map_or(true, |src| m.source == src)
+                    && (query.is_empty()
+                        || m.name.to_lowercase().contains(&query)
+                        || m.id.to_lowercase().contains(&query))
+            })
+            .cloned()
+            .collect();
+
+        Self::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Стратегии ({} / {})",
+                        filtered.len(),
+                        self.strategies.len()
+                    ))
+                    .size(15.0)
+                    .strong(),
+                );
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let all_count = self.strategies.len();
+                if ui
+                    .add_enabled(
+                        !self.busy && all_count > 0,
+                        egui::Button::new(format!("Автоподбор (все {all_count})")),
+                    )
+                    .clicked()
+                {
+                    let ids: Vec<String> = self.strategies.iter().map(|m| m.id.clone()).collect();
+                    let _ = self.tx.send(WorkerCmd::AutoTune(Some(ids)));
+                }
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Автоподбор (быстрый)"))
+                    .clicked()
+                {
+                    let _ = self.tx.send(WorkerCmd::AutoTune(None));
+                }
+                if ui
+                    .add_enabled(
+                        !self.busy && !filtered.is_empty(),
+                        egui::Button::new("Проверить фильтр"),
+                    )
+                    .clicked()
+                {
+                    let ids: Vec<String> = filtered.iter().map(|m| m.id.clone()).collect();
+                    let _ = self.tx.send(WorkerCmd::AutoTune(Some(ids)));
+                }
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Синхронизировать с GitHub"))
+                    .clicked()
+                {
+                    let _ = self.tx.send(WorkerCmd::SyncStrategies);
+                }
+            });
+            if let Some(st) = &self.status {
+                if st.auto_tune_running && st.auto_tune_total > 0 {
+                    ui.add_space(6.0);
+                    let frac = (st.auto_tune_done as f32 / st.auto_tune_total as f32).clamp(0.0, 1.0);
+                    let text = match &st.auto_tune_current {
+                        Some(cur) => format!("{} / {} · {cur}", st.auto_tune_done, st.auto_tune_total),
+                        None => format!("{} / {}", st.auto_tune_done, st.auto_tune_total),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .text(text)
+                                .desired_width((ui.available_width() - 105.0).max(160.0)),
+                        );
+                        if ui.button("Остановить").clicked() {
+                            let _ = self.tx.send(WorkerCmd::CancelAutoTune);
+                        }
+                    });
+                }
+            }
+            ui.add_space(6.0);
+
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(self.strategy_filter_source.is_none(), "Все")
+                    .clicked()
+                {
+                    self.strategy_filter_source = None;
+                }
+                for src in StrategySource::ALL {
+                    let count = self.strategies.iter().filter(|m| m.source == src).count();
+                    let label = format!("{} ({count})", src.label());
+                    if ui
+                        .selectable_label(self.strategy_filter_source == Some(src), label)
+                        .clicked()
+                    {
+                        self.strategy_filter_source = Some(src);
+                    }
+                }
+                ui.add_space(8.0);
+                ui.label("Поиск:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.strategy_search).desired_width(150.0),
+                );
+            });
+            ui.add_space(6.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt("strategies_scroll")
+                .max_height(265.0)
+                .show(ui, |ui| {
+                    for meta in &filtered {
+                        let selected = self.draft_settings.strategy_id == meta.id;
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.busy,
+                                    egui::RadioButton::new(selected, &meta.name),
+                                )
+                                .clicked()
+                            {
+                                self.draft_settings.strategy_id = meta.id.clone();
+                                let _ = self.tx.send(WorkerCmd::SetStrategy(meta.id.clone()));
+                            }
+                            ui.label(
+                                RichText::new(format!("[{}]", meta.engine.label()))
+                                    .monospace()
+                                    .color(Color32::from_rgb(120, 175, 255)),
+                            );
+                            ui.label(
+                                RichText::new(meta.source.label())
+                                    .small()
+                                    .color(Color32::from_rgb(145, 155, 170)),
+                            );
+                        });
+                    }
+                });
+        });
+
+        ui.add_space(10.0);
+        Self::card(ui, |ui| {
+            ui.label(RichText::new("Режим обхода и игровые порты").size(15.0).strong());
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                for mode in [
+                    SplitTunnelMode::Full,
+                    SplitTunnelMode::Strict,
+                    SplitTunnelMode::GameMode,
+                ] {
+                    if ui
+                        .radio_value(&mut self.draft_settings.split_tunnel_mode, mode, mode.label())
+                        .changed()
+                    {
+                        self.settings_dirty = true;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("TCP порты игр:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.draft_settings.game_filter_tcp)
+                            .desired_width(140.0),
+                    )
+                    .changed()
+                {
+                    self.settings_dirty = true;
+                }
+                ui.add_space(12.0);
+                ui.label("UDP порты игр:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.draft_settings.game_filter_udp)
+                            .desired_width(140.0),
+                    )
+                    .changed()
+                {
+                    self.settings_dirty = true;
+                }
+                if ui
+                    .add_enabled(
+                        self.settings_dirty && !self.busy,
+                        egui::Button::new("Применить"),
+                    )
+                    .clicked()
+                {
+                    let _ = self
+                        .tx
+                        .send(WorkerCmd::SaveSettings(self.draft_settings.clone()));
+                    self.settings_dirty = false;
+                }
+            });
+        });
+
+        if !self.tune_results.is_empty() {
+            ui.add_space(10.0);
+            Self::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Результаты автоподбора ({})",
+                            self.tune_results.len()
+                        ))
+                        .size(15.0)
+                        .strong(),
+                    );
+                    if let Some(winner_id) = &self.tune_applied {
+                        if let Some(w) = self
+                            .tune_results
+                            .iter()
+                            .find(|r| &r.strategy_id == winner_id)
+                        {
+                            ui.label(
+                                RichText::new(format!(
+                                    "· Лучшая: {winner_id} ({}/{}, ср. {} мс)",
+                                    w.score,
+                                    w.max_score(),
+                                    w.average_ms.unwrap_or(0)
+                                ))
+                                .color(Color32::from_rgb(74, 222, 128)),
+                            );
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Ранжирование: доступность YT + Discord → TG + X → число OK → минимальный отклик.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("tune_results_scroll")
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("tune_grid")
+                            .num_columns(7)
+                            .striped(true)
+                            .spacing([14.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Стратегия").weak());
+                                ui.label(RichText::new("Балл").weak());
+                                ui.label(RichText::new("YT").weak());
+                                ui.label(RichText::new("DC").weak());
+                                ui.label(RichText::new("TG").weak());
+                                ui.label(RichText::new("X").weak());
+                                ui.label(RichText::new("Ср. отклик").weak());
+                                ui.end_row();
+                                for r in &self.tune_results {
+                                    let is_winner = self.tune_applied.as_deref()
+                                        == Some(r.strategy_id.as_str());
+                                    let id_text = if is_winner {
+                                        RichText::new(format!("★ {}", r.strategy_id))
+                                            .strong()
+                                            .color(Color32::from_rgb(74, 222, 128))
+                                    } else {
+                                        RichText::new(&r.strategy_id)
+                                    };
+                                    ui.label(id_text);
+                                    ui.label(format!("{}/{}", r.score, r.max_score()));
+                                    ui.colored_label(
+                                        Self::status_badge_color(r.youtube.status),
+                                        r.youtube.status.label(),
+                                    );
+                                    ui.colored_label(
+                                        Self::status_badge_color(r.discord.status),
+                                        r.discord.status.label(),
+                                    );
+                                    match &r.telegram {
+                                        Some(m) => {
+                                            ui.colored_label(
+                                                Self::status_badge_color(m.status),
+                                                m.status.label(),
+                                            );
+                                        }
+                                        None => {
+                                            ui.label("—");
+                                        }
+                                    }
+                                    match &r.twitter {
+                                        Some(m) => {
+                                            ui.colored_label(
+                                                Self::status_badge_color(m.status),
+                                                m.status.label(),
+                                            );
+                                        }
+                                        None => {
+                                            ui.label("—");
+                                        }
+                                    }
+                                    ui.label(
+                                        r.average_ms
+                                            .map(|m| format!("{m} мс"))
+                                            .unwrap_or_else(|| "—".into()),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            });
+        }
+    }
+
+    fn render_lists(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(230.0, ui.available_height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    Self::card(ui, |ui| {
+                        ui.label(RichText::new("Списки (bin/lists)").strong());
+                        ui.add_space(4.0);
+                        for item in self.lists.clone() {
+                            let active = self.selected_list == item.name;
+                            let text = format!(
+                                "{} ({}){}",
+                                item.name,
+                                item.entries,
+                                if item.editable { "" } else { " [RO]" }
+                            );
+                            if ui.selectable_label(active, text).clicked() {
+                                let _ = self.tx.send(WorkerCmd::ReadList(item.name));
+                            }
+                        }
+                    });
+                },
+            );
+
+            ui.vertical(|ui| {
+                Self::card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&self.selected_list).strong());
+                        if !self.list_editable {
+                            ui.label(RichText::new("только чтение").weak());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.list_editable
+                                && ui
+                                    .add_enabled(!self.busy, egui::Button::new("Сохранить"))
+                                    .clicked()
+                            {
+                                let _ = self.tx.send(WorkerCmd::SaveList(
+                                    self.selected_list.clone(),
+                                    self.list_text.clone(),
+                                ));
+                            }
+                            if ui.button("Обновить").clicked() {
+                                let _ = self.tx.send(WorkerCmd::LoadListMeta);
+                                let _ = self
+                                    .tx
+                                    .send(WorkerCmd::ReadList(self.selected_list.clone()));
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("list_editor_scroll")
+                        .show(ui, |ui| {
+                            let mut editor = egui::TextEdit::multiline(&mut self.list_text)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(20);
+                            if !self.list_editable {
+                                editor = editor.interactive(false);
+                            }
+                            if ui.add(editor).changed() {
+                                self.list_dirty = true;
+                            }
+                        });
+                });
+            });
+        });
+    }
+
+    fn render_spotify_rpc_guide(ui: &mut egui::Ui) {
+        let muted = Color32::from_rgb(148, 163, 184);
+        let accent = Color32::from_rgb(88, 101, 242); // Discord Blurple
+        let highlight = Color32::from_rgb(250, 204, 21);
+
+        ui.add_space(4.0);
+        ui.label(RichText::new("Шаг 1. Откройте Discord Developer Portal").strong());
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Перейдите на ");
+            ui.hyperlink_to(
+                "discord.com/developers/applications",
+                "https://discord.com/developers/applications",
+            );
+            ui.label(" и войдите в свой аккаунт Discord.");
+        });
+        ui.label(
+            RichText::new("Если сайт не открывается — убедитесь, что обход в zapret-lite запущен.")
+                .size(11.5)
+                .color(muted),
+        );
+
+        ui.add_space(8.0);
+        ui.label(RichText::new("Шаг 2. Создайте приложение с именем «Spotify»").strong());
+        ui.label(
+            "Нажмите синюю кнопку «New Application» справа вверху, в поле Name введите «Spotify» (именно оно отобразится как «Слушает Spotify»), примите условия и нажмите «Create».",
+        );
+        ui.add_space(4.0);
+
+        // Mini-diagram 1: Discord Developer Portal -> New Application modal
+        let (rect1, _) = ui.allocate_exact_size(egui::vec2(460.0, 96.0), egui::Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(rect1, 6.0, Color32::from_rgb(24, 25, 30));
+        p.rect_stroke(
+            rect1,
+            6.0,
+            egui::Stroke::new(1.0, Color32::from_rgb(51, 65, 85)),
+            egui::StrokeKind::Inside,
+        );
+        // Header bar
+        let header1 = egui::Rect::from_min_size(rect1.min, egui::vec2(rect1.width(), 28.0));
+        p.rect_filled(header1, 6.0, Color32::from_rgb(32, 34, 42));
+        p.text(
+            egui::pos2(rect1.left() + 10.0, rect1.top() + 14.0),
+            egui::Align2::LEFT_CENTER,
+            "Discord Developer Portal  /  Applications",
+            egui::FontId::proportional(11.0),
+            Color32::from_rgb(203, 213, 225),
+        );
+        // Highlighted "New Application" button
+        let btn_new = egui::Rect::from_min_size(
+            egui::pos2(rect1.right() - 118.0, rect1.top() + 4.0),
+            egui::vec2(110.0, 20.0),
+        );
+        p.rect_filled(btn_new, 4.0, accent);
+        p.rect_stroke(
+            btn_new,
+            4.0,
+            egui::Stroke::new(1.5, highlight),
+            egui::StrokeKind::Outside,
+        );
+        p.text(
+            btn_new.center(),
+            egui::Align2::CENTER_CENTER,
+            "New Application",
+            egui::FontId::proportional(10.5),
+            Color32::WHITE,
+        );
+        // Modal preview inside diagram
+        let modal = egui::Rect::from_min_size(
+            egui::pos2(rect1.left() + 12.0, rect1.top() + 36.0),
+            egui::vec2(436.0, 52.0),
+        );
+        p.rect_filled(modal, 5.0, Color32::from_rgb(39, 41, 50));
+        p.text(
+            egui::pos2(modal.left() + 10.0, modal.top() + 14.0),
+            egui::Align2::LEFT_CENTER,
+            "NAME",
+            egui::FontId::proportional(9.5),
+            muted,
+        );
+        let input_box = egui::Rect::from_min_size(
+            egui::pos2(modal.left() + 10.0, modal.top() + 24.0),
+            egui::vec2(260.0, 20.0),
+        );
+        p.rect_filled(input_box, 3.0, Color32::from_rgb(20, 21, 26));
+        p.rect_stroke(
+            input_box,
+            3.0,
+            egui::Stroke::new(1.0, Color32::from_rgb(71, 85, 105)),
+            egui::StrokeKind::Inside,
+        );
+        p.text(
+            egui::pos2(input_box.left() + 6.0, input_box.center().y),
+            egui::Align2::LEFT_CENTER,
+            "Spotify",
+            egui::FontId::monospace(11.0),
+            Color32::WHITE,
+        );
+        let btn_create = egui::Rect::from_min_size(
+            egui::pos2(modal.right() - 78.0, modal.top() + 24.0),
+            egui::vec2(68.0, 20.0),
+        );
+        p.rect_filled(btn_create, 4.0, accent);
+        p.text(
+            btn_create.center(),
+            egui::Align2::CENTER_CENTER,
+            "Create",
+            egui::FontId::proportional(10.5),
+            Color32::WHITE,
+        );
+
+        ui.add_space(8.0);
+        ui.label(RichText::new("Шаг 3. Скопируйте Application ID").strong());
+        ui.label(
+            "На открывшейся странице «General Information» найдите поле «APPLICATION ID» и нажмите кнопку «Copy» (18–19 цифр).",
+        );
+        ui.add_space(4.0);
+
+        // Mini-diagram 2: General Information -> Application ID -> Copy
+        let (rect2, _) = ui.allocate_exact_size(egui::vec2(460.0, 82.0), egui::Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(rect2, 6.0, Color32::from_rgb(24, 25, 30));
+        p.rect_stroke(
+            rect2,
+            6.0,
+            egui::Stroke::new(1.0, Color32::from_rgb(51, 65, 85)),
+            egui::StrokeKind::Inside,
+        );
+        // Left sidebar
+        let side = egui::Rect::from_min_size(rect2.min, egui::vec2(138.0, rect2.height()));
+        p.rect_filled(side, 6.0, Color32::from_rgb(32, 34, 42));
+        let active_item = egui::Rect::from_min_size(
+            egui::pos2(side.left() + 8.0, side.top() + 12.0),
+            egui::vec2(122.0, 22.0),
+        );
+        p.rect_filled(active_item, 4.0, Color32::from_rgb(56, 60, 74));
+        p.text(
+            egui::pos2(active_item.left() + 8.0, active_item.center().y),
+            egui::Align2::LEFT_CENTER,
+            "General Information",
+            egui::FontId::proportional(10.5),
+            Color32::WHITE,
+        );
+        p.text(
+            egui::pos2(side.left() + 16.0, side.top() + 48.0),
+            egui::Align2::LEFT_CENTER,
+            "OAuth2 / Rich Presence",
+            egui::FontId::proportional(10.0),
+            muted,
+        );
+        // Right pane: APPLICATION ID
+        let content_x = side.right() + 14.0;
+        p.text(
+            egui::pos2(content_x, rect2.top() + 18.0),
+            egui::Align2::LEFT_CENTER,
+            "APPLICATION ID",
+            egui::FontId::proportional(9.5),
+            muted,
+        );
+        p.text(
+            egui::pos2(content_x, rect2.top() + 36.0),
+            egui::Align2::LEFT_CENTER,
+            "1234567890123456789",
+            egui::FontId::monospace(12.0),
+            Color32::WHITE,
+        );
+        let btn_copy = egui::Rect::from_min_size(
+            egui::pos2(content_x, rect2.top() + 50.0),
+            egui::vec2(58.0, 20.0),
+        );
+        p.rect_filled(btn_copy, 4.0, accent);
+        p.rect_stroke(
+            btn_copy,
+            4.0,
+            egui::Stroke::new(1.5, highlight),
+            egui::StrokeKind::Outside,
+        );
+        p.text(
+            btn_copy.center(),
+            egui::Align2::CENTER_CENTER,
+            "Copy",
+            egui::FontId::proportional(10.5),
+            Color32::WHITE,
+        );
+
+        ui.add_space(8.0);
+        ui.label(RichText::new("Шаг 4. Вставьте ID и проверьте статус в Discord").strong());
+        ui.label(
+            "Вставьте скопированные цифры в поле «Discord Application ID» выше, отметьте галочку моста и нажмите «Сохранить настройки».",
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label("В самом Discord должна быть включена опция «Делиться информацией о своей активности» (");
+            ui.hyperlink_to(
+                "справка Discord",
+                "https://support.discord.com/hc/ru/articles/7931156448919",
+            );
+            ui.label(").");
+        });
+        ui.add_space(4.0);
+    }
+
+    fn render_settings(&mut self, ui: &mut egui::Ui) {
+        let autostart_now = self
+            .status
+            .as_ref()
+            .map(|s| s.autostart_enabled)
+            .unwrap_or(false);
+
+        Self::card(ui, |ui| {
+            ui.label(RichText::new("Параметры работы").size(15.0).strong());
+            ui.add_space(6.0);
+            if ui
+                .checkbox(
+                    &mut self.draft_settings.auto_start_bypass,
+                    "Включать обход автоматически при запуске службы",
+                )
+                .changed()
+            {
+                self.settings_dirty = true;
+            }
+            if ui
+                .checkbox(
+                    &mut self.draft_settings.auto_hostlist_enabled,
+                    "Авто-список доменов (--hostlist-auto)",
+                )
+                .changed()
+            {
+                self.settings_dirty = true;
+            }
+            if ui
+                .checkbox(
+                    &mut self.draft_settings.notifications_enabled,
+                    "Уведомления в трее (balloon-подсказки)",
+                )
+                .changed()
+            {
+                self.settings_dirty = true;
+            }
+            if ui
+                .checkbox(
+                    &mut self.draft_settings.watchdog_enabled,
+                    "Фоновый watchdog (проверка YouTube + Discord и автоподбор при сбое)",
+                )
+                .changed()
+            {
+                self.settings_dirty = true;
+            }
+            ui.horizontal(|ui| {
+                ui.label("Интервал watchdog (мин):");
+                if ui
+                    .add(egui::DragValue::new(&mut self.draft_settings.watchdog_interval_minutes).range(1..=1440))
+                    .changed()
+                {
+                    self.settings_dirty = true;
+                }
+            });
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Spotify → Discord Rich Presence (локальный мост)")
+                    .size(14.0)
+                    .strong(),
+            );
+            ui.add_space(4.0);
+            if ui
+                .checkbox(
+                    &mut self.draft_settings.spotify_rpc_enabled,
+                    "Передавать текущий трек Spotify в Discord без VPN (Windows SMTC → Discord IPC)",
+                )
+                .changed()
+            {
+                self.settings_dirty = true;
+            }
+            ui.horizontal(|ui| {
+                ui.label("Discord Application ID:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.draft_settings.spotify_rpc_client_id)
+                            .hint_text("например, 1234567890123456789")
+                            .desired_width(220.0),
+                    )
+                    .changed()
+                {
+                    self.settings_dirty = true;
+                }
+            });
+            if let Some(rpc_status) = self
+                .status
+                .as_ref()
+                .map(|s| s.spotify_rpc_status.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                ui.label(
+                    RichText::new(format!("Статус моста: {rpc_status}"))
+                        .size(12.0)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                );
+            }
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new(
+                RichText::new("Пошаговая инструкция по настройке (ссылки и схемы)")
+                    .size(12.5)
+                    .color(Color32::from_rgb(125, 211, 252)),
+            )
+            .id_salt("spotify_rpc_guide")
+            .default_open(false)
+            .show(ui, |ui| {
+                Self::render_spotify_rpc_guide(ui);
+            });
+            ui.add_space(8.0);
+            if ui
+                .add_enabled(
+                    self.settings_dirty && !self.busy,
+                    egui::Button::new("Сохранить настройки"),
+                )
+                .clicked()
+            {
+                let _ = self
+                    .tx
+                    .send(WorkerCmd::SaveSettings(self.draft_settings.clone()));
+                self.settings_dirty = false;
+            }
+        });
+
+        ui.add_space(10.0);
+        Self::card(ui, |ui| {
+            ui.label(RichText::new("Система").size(15.0).strong());
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "Автозапуск Windows (задача ZapretLite): {}",
+                    if autostart_now { "включён" } else { "выключен" }
+                ));
+                if ui
+                    .add_enabled(
+                        !self.busy,
+                        egui::Button::new(if autostart_now {
+                            "Отключить"
+                        } else {
+                            "Включить"
+                        }),
+                    )
+                    .clicked()
+                {
+                    let _ = self.tx.send(WorkerCmd::SetAutostart(!autostart_now));
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Починить драйвер WinDivert"))
+                    .clicked()
+                {
+                    let _ = self.tx.send(WorkerCmd::RepairDriver);
+                }
+                if ui
+                    .add_enabled(
+                        !self.busy,
+                        egui::Button::new(
+                            RichText::new("Завершить службу полностью")
+                                .color(Color32::from_rgb(248, 113, 113)),
+                        ),
+                    )
+                    .clicked()
+                {
+                    let _ = self.tx.send(WorkerCmd::ShutdownDaemon);
+                }
+            });
+            if let Some(st) = &self.status {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("Каталог: {}", st.app_root))
+                        .small()
+                        .weak(),
+                );
+            }
+            ui.label(
+                RichText::new(
+                    "Закрытие этого окна завершает только GUI (память egui/OpenGL освобождается полностью); обход остаётся работать в трее.",
+                )
+                .small()
+                .weak(),
+            );
+        });
+    }
+
+    fn render_logs(&mut self, ui: &mut egui::Ui) {
+        Self::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Фильтр:");
+                ui.add(egui::TextEdit::singleline(&mut self.log_filter).desired_width(200.0));
+                if ui.button("Обновить").clicked() {
+                    let _ = self.tx.send(WorkerCmd::RefreshLogs);
+                }
+                if ui.button("Копировать").clicked() {
+                    ui.ctx().copy_text(self.logs.join("\n"));
+                    self.toast = Some(("Логи скопированы".into(), false, Instant::now()));
+                }
+                if ui.button("Очистить").clicked() {
+                    let _ = self.tx.send(WorkerCmd::ClearLogs);
+                }
+            });
+            ui.add_space(6.0);
+            let filter = self.log_filter.to_lowercase();
+            egui::ScrollArea::vertical()
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for line in &self.logs {
+                        if filter.is_empty() || line.to_lowercase().contains(&filter) {
+                            ui.label(RichText::new(line).monospace().size(12.0));
+                        }
+                    }
+                });
+        });
+    }
+}
+
+impl eframe::App for ZapretApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_events(ctx);
+        if self.daemon_gone {
+            return;
+        }
+
+        egui::TopBottomPanel::top("nav_bar").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("zapret-lite").strong().size(16.0));
+                ui.separator();
+                let mut changed_tab = false;
+                for (tab, label) in [
+                    (Tab::Overview, "Обзор"),
+                    (Tab::Strategies, "Стратегии"),
+                    (Tab::Lists, "Списки"),
+                    (Tab::Settings, "Настройки"),
+                    (Tab::Logs, "Логи"),
+                ] {
+                    if ui.selectable_label(self.tab == tab, label).clicked() && self.tab != tab {
+                        self.tab = tab;
+                        changed_tab = true;
+                    }
+                }
+                if changed_tab {
+                    let _ = self
+                        .tx
+                        .send(WorkerCmd::SetLogsPolling(self.tab == Tab::Logs));
+                    if self.tab == Tab::Logs {
+                        let _ = self.tx.send(WorkerCmd::RefreshLogs);
+                    }
+                    if self.tab == Tab::Lists {
+                        let _ = self.tx.send(WorkerCmd::LoadListMeta);
+                    }
+                    if self.tab == Tab::Strategies {
+                        let _ = self.tx.send(WorkerCmd::LoadStrategies);
+                    }
+                }
+                if self.busy {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new("Выполняется...").color(Color32::from_rgb(245, 158, 11)));
+                    });
+                }
+            });
+            ui.add_space(4.0);
+        });
+
+        if let Some((msg, is_err, _)) = &self.toast {
+            egui::TopBottomPanel::bottom("toast_bar").show(ctx, |ui| {
+                ui.add_space(2.0);
+                let col = if *is_err {
+                    Color32::from_rgb(248, 113, 113)
+                } else {
+                    Color32::from_rgb(74, 222, 128)
+                };
+                ui.colored_label(col, msg);
+                ui.add_space(2.0);
+            });
+        }
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| match self.tab {
+                    Tab::Overview => self.render_overview(ui),
+                    Tab::Strategies => self.render_strategies(ui),
+                    Tab::Lists => self.render_lists(ui),
+                    Tab::Settings => self.render_settings(ui),
+                    Tab::Logs => self.render_logs(ui),
+                });
+        });
+    }
+}
+
+fn format_uptime(secs: u64) -> String {
+    if secs == 0 {
+        return "—".into();
+    }
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}ч {m:02}м {s:02}с")
+    } else if m > 0 {
+        format!("{m}м {s:02}с")
+    } else {
+        format!("{s}с")
+    }
+}
+
+fn ensure_daemon_started() {
+    if is_daemon_alive() {
+        return;
+    }
+    if spawn_sibling_exe("zapret-lite-svc.exe").is_ok() {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if is_daemon_alive() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let Some(_guard) = SingleInstanceMutex::try_acquire(r"Local\ZapretLiteGuiMutex") else {
+        return Ok(());
+    };
+
+    ensure_daemon_started();
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("zapret-lite")
+        .with_inner_size([840.0, 560.0])
+        .with_min_inner_size([680.0, 440.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../app_icon.png")) {
+        viewport = viewport.with_icon(icon);
+    }
+
+    let options = eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Glow,
+        vsync: true,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "zapret-lite",
+        options,
+        Box::new(|cc| Ok(Box::new(ZapretApp::new(cc)))),
+    )
+}

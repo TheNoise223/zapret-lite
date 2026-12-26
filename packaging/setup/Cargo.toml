@@ -1,0 +1,16 @@
+[package]
+name = "zapret-lite-setup"
+version = "0.1.0"
+edition = "2021"
+description = "Self-extracting single-file installer for zapret-lite"
+license = "MIT"
+
+[build-dependencies]
+embed-resource = "2.5"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

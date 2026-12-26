@@ -1,0 +1,202 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitTunnelMode {
+    #[default]
+    Full,
+    Strict,
+    GameMode,
+}
+
+impl SplitTunnelMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "Полный (Full)",
+            Self::Strict => "Строгий (YouTube + Discord)",
+            Self::GameMode => "Игровой (Full + порты игр)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub split_tunnel_mode: SplitTunnelMode,
+    pub game_filter_tcp: String,
+    pub game_filter_udp: String,
+    pub strategy_id: String,
+    pub auto_start_bypass: bool,
+    pub notifications_enabled: bool,
+    pub watchdog_enabled: bool,
+    pub watchdog_interval_minutes: u32,
+    pub auto_hostlist_enabled: bool,
+    pub spotify_rpc_enabled: bool,
+    pub spotify_rpc_client_id: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            split_tunnel_mode: SplitTunnelMode::Full,
+            game_filter_tcp: "1024-65535".to_string(),
+            game_filter_udp: "1024-65535".to_string(),
+            strategy_id: "flowseal-alt".to_string(),
+            auto_start_bypass: true,
+            notifications_enabled: true,
+            watchdog_enabled: true,
+            watchdog_interval_minutes: 15,
+            auto_hostlist_enabled: true,
+            spotify_rpc_enabled: false,
+            spotify_rpc_client_id: String::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn normalized(mut self) -> Self {
+        self.game_filter_tcp = sanitize_port_spec(&self.game_filter_tcp);
+        self.game_filter_udp = sanitize_port_spec(&self.game_filter_udp);
+        self.watchdog_interval_minutes = self.watchdog_interval_minutes.clamp(1, 1440);
+        if self.strategy_id.trim().is_empty() {
+            self.strategy_id = "flowseal-alt".to_string();
+        }
+        self.spotify_rpc_client_id = self
+            .spotify_rpc_client_id
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect();
+        self
+    }
+
+    pub fn normalized_for(mut self, root: &Path) -> Self {
+        self = self.normalized();
+        if crate::strategies::find_in(root, &self.strategy_id).is_none() {
+            self.strategy_id = "flowseal-alt".to_string();
+        }
+        self
+    }
+
+    pub fn engine_affecting_diff(&self, other: &Self) -> bool {
+        self.split_tunnel_mode != other.split_tunnel_mode
+            || self.game_filter_tcp != other.game_filter_tcp
+            || self.game_filter_udp != other.game_filter_udp
+            || self.strategy_id != other.strategy_id
+            || self.auto_hostlist_enabled != other.auto_hostlist_enabled
+    }
+}
+
+/// Restricts user port specs to digits, commas, and hyphens (`1024-65535` or `80,443`).
+pub fn sanitize_port_spec(input: &str) -> String {
+    let cleaned: String = input
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == ',' || *c == '-')
+        .collect();
+    let trimmed = cleaned.trim_matches(',').trim().to_string();
+    if trimmed.is_empty() {
+        return "1024-65535".to_string();
+    }
+    let valid_part = trimmed.split(',').all(|part| {
+        if part.is_empty() {
+            return false;
+        }
+        let mut bounds = part.split('-');
+        match (bounds.next(), bounds.next(), bounds.next()) {
+            (Some(a), None, None) => a.parse::<u16>().map_or(false, |n| n > 0),
+            (Some(a), Some(b), None) => match (a.parse::<u16>(), b.parse::<u16>()) {
+                (Ok(lo), Ok(hi)) => lo > 0 && lo <= hi,
+                _ => false,
+            },
+            _ => false,
+        }
+    });
+    if valid_part {
+        trimmed
+    } else {
+        "1024-65535".to_string()
+    }
+}
+
+/// Resolves project root containing `bin/winws.exe`.
+/// Checks next to the executable first, then up two parents (for `target/release/`).
+pub fn resolve_app_root() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir.join("bin").join("winws.exe").is_file() {
+                return dir.to_path_buf();
+            }
+            if let Some(parent) = dir.parent().and_then(Path::parent) {
+                if parent.join("bin").join("winws.exe").is_file() {
+                    return parent.to_path_buf();
+                }
+            }
+            return dir.to_path_buf();
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+pub fn settings_path(root: &Path) -> PathBuf {
+    root.join("configs").join("settings.json")
+}
+
+pub fn load_settings(root: &Path) -> Settings {
+    let path = settings_path(root);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Settings::default();
+    };
+    serde_json::from_str::<Settings>(raw.trim_start_matches('\u{FEFF}'))
+        .map(|s| s.normalized_for(root))
+        .unwrap_or_default()
+}
+
+/// Writes JSON atomically (temp file + rename) to prevent corruption on crash/power loss.
+pub fn save_settings(root: &Path, settings: &Settings) -> Result<(), String> {
+    let path = settings_path(root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create configs dir: {e}"))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let json = serde_json::to_string_pretty(&settings.clone().normalized())
+        .map_err(|e| format!("serialize settings: {e}"))?;
+    fs::write(&tmp, format!("{json}\n")).map_err(|e| format!("write temp settings: {e}"))?;
+    // On Windows rename fails if destination exists on older APIs, std::fs::rename uses
+    // MoveFileExW(MOVEFILE_REPLACE_EXISTING) in Rust 1.80+, so atomic replace works directly.
+    fs::rename(&tmp, &path).map_err(|e| format!("replace settings.json: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_port_spec_handles_valid_and_invalid() {
+        assert_eq!(sanitize_port_spec("1024-65535"), "1024-65535");
+        assert_eq!(sanitize_port_spec("80, 443, 8000-9000"), "80,443,8000-9000");
+        assert_eq!(sanitize_port_spec("9000-1000"), "1024-65535");
+        assert_eq!(sanitize_port_spec("abc;rm"), "1024-65535");
+        assert_eq!(sanitize_port_spec("70000"), "1024-65535");
+        assert_eq!(sanitize_port_spec(""), "1024-65535");
+    }
+
+    #[test]
+    fn settings_roundtrip_atomic() {
+        let dir = std::env::temp_dir().join(format!("zapret_lite_cfg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let s = Settings {
+            strategy_id: "flowseal-alt11".into(),
+            watchdog_interval_minutes: 9999,
+            game_filter_tcp: "bad".into(),
+            ..Settings::default()
+        };
+        save_settings(&dir, &s).unwrap();
+        let loaded = load_settings(&dir);
+        assert_eq!(loaded.strategy_id, "flowseal-alt11");
+        assert_eq!(loaded.watchdog_interval_minutes, 1440);
+        assert_eq!(loaded.game_filter_tcp, "1024-65535");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,14 @@
+/target
+/dist
+/packaging/setup/target
+/packaging/setup/payload.tar.gz
+/graphify-out
+/configs/*.tmp
+/configs/*.bak
+/configs/settings.json
+/bin/lists/*-user.txt
+/bin/lists/list-auto.txt
+/bin/lists/*.bak*
+/zapret-lite.exe
+/zapret-lite-svc.exe
+*.log
