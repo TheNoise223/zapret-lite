@@ -6,7 +6,7 @@
 
 - **Репозиторий:** `TheNoise223/zapret-lite` (форк `mqclass/zapret2-gui`, `upstream` указывает на `https://github.com/mqclass/zapret2-gui.git`).
 - **Версия:** `1.7.0` (`Cargo.toml`), текущий релиз: `v1.7.0-lite` (приложен статический установщик `dist/zapret-lite-setup.exe`).
-- **Авторство ИИ:** в [README.md](README.md) и описаниях релизов обязательно сохранять явное примечание `AI-Assisted / Vibe-Coded Project` со ссылками на `mqclass/zapret2-gui` и `bol-van/zapret2`.
+- **Авторство ИИ и release notes:** в [README.md](README.md) и описаниях релизов обязательно сохранять явное примечание `AI-Assisted / Vibe-Coded Project` со ссылками на `mqclass/zapret2-gui` и `bol-van/zapret2`. **Не добавлять** в описания релизов секцию/пункты про тесты.
 - **Защита репозитория (Rulesets):**
   - `Protect main branch` — запрещает удаление и `force push` в `main` (прямой пуш владельца и автоматизации разрешён).
   - `Protect release tags` — запрещает удаление и `force push` для тегов `v*`.
