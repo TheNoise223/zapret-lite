@@ -21,6 +21,73 @@ impl SplitTunnelMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HomeBlockId {
+    Status,
+    QuickStrategy,
+    Probes,
+    Telemetry,
+    MiniLogs,
+}
+
+impl HomeBlockId {
+    pub const ALL: [Self; 5] = [
+        Self::Status,
+        Self::QuickStrategy,
+        Self::Probes,
+        Self::Telemetry,
+        Self::MiniLogs,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Status => "Статус и управление обходом",
+            Self::QuickStrategy => "Быстрый выбор стратегии",
+            Self::Probes => "Проверка доступности",
+            Self::Telemetry => "Техническая телеметрия",
+            Self::MiniLogs => "Мини-логи службы",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeBlockConfig {
+    pub id: HomeBlockId,
+    pub visible: bool,
+    pub compact: bool,
+}
+
+pub fn default_home_layout() -> Vec<HomeBlockConfig> {
+    vec![
+        HomeBlockConfig {
+            id: HomeBlockId::Status,
+            visible: true,
+            compact: false,
+        },
+        HomeBlockConfig {
+            id: HomeBlockId::QuickStrategy,
+            visible: true,
+            compact: true,
+        },
+        HomeBlockConfig {
+            id: HomeBlockId::Probes,
+            visible: true,
+            compact: false,
+        },
+        HomeBlockConfig {
+            id: HomeBlockId::Telemetry,
+            visible: true,
+            compact: true,
+        },
+        HomeBlockConfig {
+            id: HomeBlockId::MiniLogs,
+            visible: false,
+            compact: true,
+        },
+    ]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -36,6 +103,8 @@ pub struct Settings {
     pub youtube_throttle_enabled: bool,
     pub spotify_rpc_enabled: bool,
     pub spotify_rpc_client_id: String,
+    #[serde(default = "default_home_layout")]
+    pub home_layout: Vec<HomeBlockConfig>,
 }
 
 impl Default for Settings {
@@ -53,6 +122,7 @@ impl Default for Settings {
             youtube_throttle_enabled: true,
             spotify_rpc_enabled: false,
             spotify_rpc_client_id: String::new(),
+            home_layout: default_home_layout(),
         }
     }
 }
@@ -71,6 +141,18 @@ impl Settings {
             .chars()
             .filter(|c| c.is_ascii_digit())
             .collect();
+        let mut normalized_layout = Vec::with_capacity(HomeBlockId::ALL.len());
+        for item in self.home_layout.drain(..) {
+            if !normalized_layout.iter().any(|x: &HomeBlockConfig| x.id == item.id) {
+                normalized_layout.push(item);
+            }
+        }
+        for def in default_home_layout() {
+            if !normalized_layout.iter().any(|x| x.id == def.id) {
+                normalized_layout.push(def);
+            }
+        }
+        self.home_layout = normalized_layout;
         self
     }
 

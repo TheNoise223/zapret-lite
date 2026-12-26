@@ -7,7 +7,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Stroke, Vec2,
 };
 
-use zapret_lite::config::{Settings, SplitTunnelMode};
+use zapret_lite::config::{default_home_layout, HomeBlockId, Settings, SplitTunnelMode};
 use zapret_lite::ipc::{is_daemon_alive, send_request, Request, Response, StatusPayload};
 use zapret_lite::lists::ListMeta;
 use zapret_lite::probes::{DiagnosticsReport, ProbeMetric, ProbeStatus, StrategyProbeResult};
@@ -493,6 +493,7 @@ struct ZapretApp {
     logs: Vec<String>,
     log_filter: String,
     update_info: Option<UpdateInfo>,
+    home_edit_mode: bool,
     daemon_gone: bool,
 }
 
@@ -529,6 +530,7 @@ impl ZapretApp {
             logs: Vec::new(),
             log_filter: String::new(),
             update_info: None,
+            home_edit_mode: false,
             daemon_gone: false,
         }
     }
@@ -689,13 +691,98 @@ impl ZapretApp {
             return;
         };
 
-        // 1. Critical warnings banner (only when something needs immediate attention)
+        // Top bar of "Главное" with Customize toggle
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Главное").size(16.0).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let btn_text = if self.home_edit_mode {
+                    "Готово"
+                } else {
+                    "Настроить"
+                };
+                if ui.selectable_label(self.home_edit_mode, btn_text).clicked() {
+                    self.home_edit_mode = !self.home_edit_mode;
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        // Collapsible constructor panel at the top of "Главное"
+        if self.home_edit_mode {
+            let mut layout_changed = false;
+            Self::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Конструктор вкладки «Главное»")
+                            .size(14.5)
+                            .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Сбросить по умолчанию").clicked() {
+                            self.draft_settings.home_layout = default_home_layout();
+                            layout_changed = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                let len = self.draft_settings.home_layout.len();
+                let mut swap_pair: Option<(usize, usize)> = None;
+                for idx in 0..len {
+                    ui.horizontal(|ui| {
+                        let block = &mut self.draft_settings.home_layout[idx];
+                        if ui
+                            .checkbox(&mut block.visible, block.id.label())
+                            .changed()
+                        {
+                            layout_changed = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(idx + 1 < len, egui::Button::new("↓"))
+                                .clicked()
+                            {
+                                swap_pair = Some((idx, idx + 1));
+                            }
+                            if ui.add_enabled(idx > 0, egui::Button::new("↑")).clicked() {
+                                swap_pair = Some((idx, idx - 1));
+                            }
+                            let mode_label = if block.compact {
+                                "Компактный"
+                            } else {
+                                "Подробный"
+                            };
+                            if ui.button(mode_label).clicked() {
+                                block.compact = !block.compact;
+                                layout_changed = true;
+                            }
+                        });
+                    });
+                }
+                if let Some((a, b)) = swap_pair {
+                    self.draft_settings.home_layout.swap(a, b);
+                    layout_changed = true;
+                }
+            });
+            if layout_changed {
+                let _ = self
+                    .tx
+                    .send(WorkerCmd::SaveSettings(self.draft_settings.clone()));
+            }
+            ui.add_space(10.0);
+        }
+
+        // Critical warnings banner (always visible when something needs immediate attention)
         let mut warnings: Vec<String> = Vec::new();
         if !st.elevated {
-            warnings.push("Нет прав администратора (нужен UAC для драйвера WinDivert и hosts)".into());
+            warnings.push(
+                "Нет прав администратора (нужен UAC для драйвера WinDivert и hosts)".into(),
+            );
         }
         if st.running && !st.windivert_running {
-            warnings.push("Драйвер WinDivert не активен — воспользуйтесь «Починить драйвер» в Настройках".into());
+            warnings.push(
+                "Драйвер WinDivert не активен — воспользуйтесь «Починить драйвер» в Настройках"
+                    .into(),
+            );
         }
         if let Some(err) = &st.last_error {
             warnings.push(format!("Ошибка службы: {err}"));
@@ -717,176 +804,334 @@ impl ZapretApp {
             ui.add_space(8.0);
         }
 
-        // 2. Hero protection status card
-        Self::card(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (dot_color, title) = if st.auto_tune_running {
-                    (Color32::from_rgb(245, 158, 11), "Автоподбор стратегии...")
-                } else if st.running {
-                    (Color32::from_rgb(34, 197, 94), "Обход активен")
-                } else {
-                    (Color32::from_rgb(148, 163, 184), "Обход остановлен")
-                };
-                ui.label(RichText::new("●").color(dot_color).size(20.0));
-                ui.label(RichText::new(title).size(20.0).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("Перезапустить"))
-                        .clicked()
-                    {
-                        let _ = self.tx.send(WorkerCmd::Restart);
-                    }
-                    let (btn_label, btn_fill) = if st.running {
-                        ("Выключить", Color32::from_rgb(127, 29, 29))
-                    } else {
-                        ("Включить", Color32::from_rgb(22, 101, 52))
-                    };
-                    if ui
-                        .add_enabled(
-                            !self.busy,
-                            egui::Button::new(RichText::new(btn_label).strong().color(Color32::WHITE))
-                                .fill(btn_fill),
-                        )
-                        .clicked()
-                    {
-                        let _ = self.tx.send(if st.running {
-                            WorkerCmd::Stop
-                        } else {
-                            WorkerCmd::Start
+        // Render visible blocks in user-configured order
+        let layout = self.draft_settings.home_layout.clone();
+        let mut rendered_any = false;
+        for block in layout {
+            if !block.visible {
+                continue;
+            }
+            if rendered_any {
+                ui.add_space(10.0);
+            }
+            rendered_any = true;
+            match block.id {
+                HomeBlockId::Status => {
+                    Self::card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (dot_color, title) = if st.auto_tune_running {
+                                (Color32::from_rgb(245, 158, 11), "Автоподбор стратегии...")
+                            } else if st.running {
+                                (Color32::from_rgb(34, 197, 94), "Обход активен")
+                            } else {
+                                (Color32::from_rgb(148, 163, 184), "Обход остановлен")
+                            };
+                            ui.label(RichText::new("●").color(dot_color).size(20.0));
+                            ui.label(RichText::new(title).size(20.0).strong());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_enabled(!self.busy, egui::Button::new("Перезапустить"))
+                                        .clicked()
+                                    {
+                                        let _ = self.tx.send(WorkerCmd::Restart);
+                                    }
+                                    let (btn_label, btn_fill) = if st.running {
+                                        ("Выключить", Color32::from_rgb(127, 29, 29))
+                                    } else {
+                                        ("Включить", Color32::from_rgb(22, 101, 52))
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            !self.busy,
+                                            egui::Button::new(
+                                                RichText::new(btn_label)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(btn_fill),
+                                        )
+                                        .clicked()
+                                    {
+                                        let _ = self.tx.send(if st.running {
+                                            WorkerCmd::Stop
+                                        } else {
+                                            WorkerCmd::Start
+                                        });
+                                    }
+                                },
+                            );
                         });
-                    }
-                });
-            });
-
-            // Key active modules as prominent pills
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                Self::status_pill(
-                    ui,
-                    "Стратегия",
-                    &st.strategy_id,
-                    if st.running {
-                        Color32::from_rgb(34, 197, 94)
-                    } else {
-                        Color32::from_rgb(148, 163, 184)
-                    },
-                );
-                Self::status_pill(
-                    ui,
-                    "Режим",
-                    st.settings.split_tunnel_mode.label(),
-                    Color32::from_rgb(56, 189, 248),
-                );
-                Self::status_pill(
-                    ui,
-                    "YouTubeThrottle",
-                    &st.youtube_throttle_status,
-                    if st.settings.youtube_throttle_enabled {
-                        Color32::from_rgb(34, 197, 94)
-                    } else {
-                        Color32::from_rgb(148, 163, 184)
-                    },
-                );
-                Self::status_pill(
-                    ui,
-                    "SmartHosts (авто)",
-                    &st.smart_hosts_status,
-                    if st.smart_hosts_active {
-                        Color32::from_rgb(34, 197, 94)
-                    } else {
-                        Color32::from_rgb(245, 158, 11)
-                    },
-                );
-            });
-
-            // Secondary technical telemetry (muted, compact)
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-            let muted = Color32::from_rgb(130, 140, 155);
-            let pid_str = st
-                .pid
-                .map(|p| format!("{} (PID {p})", st.engine))
-                .unwrap_or_else(|| st.engine.clone());
-            ui.label(
-                RichText::new(format!(
-                    "Движок: {}  •  Аптайм: {}  •  WinDivert: {}  •  Права: {}",
-                    pid_str,
-                    format_uptime(st.uptime_secs),
-                    if st.windivert_running { "активен" } else { "остановлен" },
-                    if st.elevated { "администратор" } else { "обычные" },
-                ))
-                .size(11.5)
-                .color(muted),
-            );
-            ui.label(
-                RichText::new(format!(
-                    "Память: движок {:.1} МБ / служба {:.1} МБ  •  Watchdog: {}  •  Стратегий: {}",
-                    st.engine_ws_mb, st.daemon_ws_mb, st.watchdog_status, st.strategies_count,
-                ))
-                .size(11.5)
-                .color(muted),
-            );
-        });
-
-        ui.add_space(10.0);
-        Self::card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Проверка доступности").size(15.0).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("Проверить сейчас"))
-                        .clicked()
-                    {
-                        let _ = self.tx.send(WorkerCmd::RunProbe);
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            egui::Grid::new("probe_grid")
-                .num_columns(4)
-                .striped(true)
-                .spacing([18.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label(RichText::new("Сервис").weak());
-                    ui.label(RichText::new("Статус").weak());
-                    ui.label(RichText::new("Отклик").weak());
-                    ui.label(RichText::new("Подробности").weak());
-                    ui.end_row();
-                    if let Some(rep) = &self.probe {
-                        Self::draw_probe_row(ui, &rep.youtube);
-                        Self::draw_probe_row(ui, &rep.discord);
-                        Self::draw_probe_row(ui, &rep.discord_voice);
-                        Self::draw_probe_row(ui, &rep.telegram);
-                        Self::draw_probe_row(ui, &rep.twitter);
-                        Self::draw_probe_row(ui, &rep.cloudflare);
-                        if let Some(m) = &rep.malw_link {
-                            Self::draw_probe_row(ui, m);
+                        if !block.compact {
+                            ui.add_space(10.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                Self::status_pill(
+                                    ui,
+                                    "Стратегия",
+                                    &st.strategy_id,
+                                    if st.running {
+                                        Color32::from_rgb(34, 197, 94)
+                                    } else {
+                                        Color32::from_rgb(148, 163, 184)
+                                    },
+                                );
+                                Self::status_pill(
+                                    ui,
+                                    "Режим",
+                                    st.settings.split_tunnel_mode.label(),
+                                    Color32::from_rgb(56, 189, 248),
+                                );
+                                Self::status_pill(
+                                    ui,
+                                    "YouTubeThrottle",
+                                    &st.youtube_throttle_status,
+                                    if st.settings.youtube_throttle_enabled {
+                                        Color32::from_rgb(34, 197, 94)
+                                    } else {
+                                        Color32::from_rgb(148, 163, 184)
+                                    },
+                                );
+                                Self::status_pill(
+                                    ui,
+                                    "SmartHosts (авто)",
+                                    &st.smart_hosts_status,
+                                    if st.smart_hosts_active {
+                                        Color32::from_rgb(34, 197, 94)
+                                    } else {
+                                        Color32::from_rgb(245, 158, 11)
+                                    },
+                                );
+                            });
+                        }
+                    });
+                }
+                HomeBlockId::QuickStrategy => {
+                    Self::card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Быстрый выбор стратегии").strong());
+                            let mut selected_id = st.strategy_id.clone();
+                            egui::ComboBox::from_id_salt("home_quick_strategy")
+                                .selected_text(&selected_id)
+                                .width(240.0)
+                                .show_ui(ui, |ui| {
+                                    for meta in &self.strategies {
+                                        if ui
+                                            .selectable_value(
+                                                &mut selected_id,
+                                                meta.id.clone(),
+                                                format!("{} [{:?}]", meta.name, meta.engine),
+                                            )
+                                            .changed()
+                                        {
+                                            let _ = self
+                                                .tx
+                                                .send(WorkerCmd::SetStrategy(selected_id.clone()));
+                                        }
+                                    }
+                                });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !self.busy,
+                                            egui::Button::new("Автоподбор (быстрый)"),
+                                        )
+                                        .clicked()
+                                    {
+                                        let _ = self.tx.send(WorkerCmd::AutoTune(None));
+                                    }
+                                },
+                            );
+                        });
+                        if !block.compact {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Доступно стратегий: {}  •  Режим: {}  •  Авто-список: {}",
+                                    st.strategies_count,
+                                    st.settings.split_tunnel_mode.label(),
+                                    if st.settings.auto_hostlist_enabled {
+                                        "вкл"
+                                    } else {
+                                        "выкл"
+                                    }
+                                ))
+                                .size(12.0)
+                                .weak(),
+                            );
+                        }
+                    });
+                }
+                HomeBlockId::Probes => {
+                    Self::card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Проверка доступности").size(15.0).strong());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !self.busy,
+                                            egui::Button::new("Проверить сейчас"),
+                                        )
+                                        .clicked()
+                                    {
+                                        let _ = self.tx.send(WorkerCmd::RunProbe);
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(6.0);
+                        egui::Grid::new("probe_grid")
+                            .num_columns(4)
+                            .striped(true)
+                            .spacing([18.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Сервис").weak());
+                                ui.label(RichText::new("Статус").weak());
+                                ui.label(RichText::new("Отклик").weak());
+                                ui.label(RichText::new("Подробности").weak());
+                                ui.end_row();
+                                if let Some(rep) = &self.probe {
+                                    Self::draw_probe_row(ui, &rep.youtube);
+                                    Self::draw_probe_row(ui, &rep.discord);
+                                    if !block.compact {
+                                        Self::draw_probe_row(ui, &rep.discord_voice);
+                                        Self::draw_probe_row(ui, &rep.telegram);
+                                        Self::draw_probe_row(ui, &rep.twitter);
+                                        Self::draw_probe_row(ui, &rep.cloudflare);
+                                    }
+                                    if let Some(m) = &rep.malw_link {
+                                        Self::draw_probe_row(ui, m);
+                                    } else {
+                                        Self::draw_probe_skeleton_row(
+                                            ui,
+                                            "MALW.link (SmartHosts)",
+                                            self.busy,
+                                        );
+                                    }
+                                    if let Some(g) = &rep.geohide {
+                                        Self::draw_probe_row(ui, g);
+                                    } else {
+                                        Self::draw_probe_skeleton_row(
+                                            ui,
+                                            "GeoHide (SmartHosts)",
+                                            self.busy,
+                                        );
+                                    }
+                                } else {
+                                    let targets: &[&str] = if block.compact {
+                                        &[
+                                            "YouTube (deep 48 KB)",
+                                            "Discord Gateway",
+                                            "MALW.link (SmartHosts)",
+                                            "GeoHide (SmartHosts)",
+                                        ]
+                                    } else {
+                                        &[
+                                            "YouTube (deep 48 KB)",
+                                            "Discord Gateway",
+                                            "Discord Voice",
+                                            "Telegram Web",
+                                            "X (Twitter)",
+                                            "Cloudflare",
+                                            "MALW.link (SmartHosts)",
+                                            "GeoHide (SmartHosts)",
+                                        ]
+                                    };
+                                    for target in targets {
+                                        Self::draw_probe_skeleton_row(ui, target, self.busy);
+                                    }
+                                }
+                            });
+                    });
+                }
+                HomeBlockId::Telemetry => {
+                    Self::card(ui, |ui| {
+                        let muted = Color32::from_rgb(140, 150, 165);
+                        let pid_str = st
+                            .pid
+                            .map(|p| format!("{} (PID {p})", st.engine))
+                            .unwrap_or_else(|| st.engine.clone());
+                        ui.label(
+                            RichText::new(format!(
+                                "Движок: {}  •  Аптайм: {}  •  Память: {:.1} / {:.1} МБ",
+                                pid_str,
+                                format_uptime(st.uptime_secs),
+                                st.engine_ws_mb,
+                                st.daemon_ws_mb,
+                            ))
+                            .size(12.0)
+                            .color(muted),
+                        );
+                        if !block.compact {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "WinDivert: {}  •  Права: {}  •  Watchdog: {}  •  Стратегий: {}",
+                                    if st.windivert_running {
+                                        "активен"
+                                    } else {
+                                        "остановлен"
+                                    },
+                                    if st.elevated {
+                                        "администратор"
+                                    } else {
+                                        "обычные"
+                                    },
+                                    st.watchdog_status,
+                                    st.strategies_count,
+                                ))
+                                .size(12.0)
+                                .color(muted),
+                            );
+                        }
+                    });
+                }
+                HomeBlockId::MiniLogs => {
+                    Self::card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Мини-логи службы").strong());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Обновить").clicked() {
+                                        let _ = self.tx.send(WorkerCmd::RefreshLogs);
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        let limit = if block.compact { 5 } else { 12 };
+                        if self.logs.is_empty() {
+                            ui.label(
+                                RichText::new("Логи ещё не загружены — нажмите «Обновить».")
+                                    .size(11.5)
+                                    .weak(),
+                            );
                         } else {
-                            Self::draw_probe_skeleton_row(ui, "MALW.link (SmartHosts)", self.busy);
+                            let start = self.logs.len().saturating_sub(limit);
+                            for line in &self.logs[start..] {
+                                ui.label(RichText::new(line).monospace().size(11.5));
+                            }
                         }
-                        if let Some(g) = &rep.geohide {
-                            Self::draw_probe_row(ui, g);
-                        } else {
-                            Self::draw_probe_skeleton_row(ui, "GeoHide (SmartHosts)", self.busy);
-                        }
-                    } else {
-                        for target in [
-                            "YouTube (deep 48 KB)",
-                            "Discord Gateway",
-                            "Discord Voice",
-                            "Telegram Web",
-                            "X (Twitter)",
-                            "Cloudflare",
-                            "MALW.link (SmartHosts)",
-                            "GeoHide (SmartHosts)",
-                        ] {
-                            Self::draw_probe_skeleton_row(ui, target, self.busy);
-                        }
-                    }
-                });
-        });
+                    });
+                }
+            }
+        }
+        if !rendered_any {
+            Self::card(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Все блоки скрыты. Нажмите «Настроить» в правом верхнем углу, чтобы вернуть нужные.",
+                    )
+                    .weak(),
+                );
+            });
+        }
     }
 
     fn render_strategies(&mut self, ui: &mut egui::Ui) {
@@ -1778,7 +2023,7 @@ impl eframe::App for ZapretApp {
                 ui.separator();
                 let mut changed_tab = false;
                 for (tab, label) in [
-                    (Tab::Overview, "Обзор"),
+                    (Tab::Overview, "Главное"),
                     (Tab::Strategies, "Стратегии"),
                     (Tab::Lists, "Списки"),
                     (Tab::Settings, "Настройки"),
