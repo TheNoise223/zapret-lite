@@ -12,6 +12,9 @@ use zapret_lite::ipc::{is_daemon_alive, send_request, Request, Response, StatusP
 use zapret_lite::lists::ListMeta;
 use zapret_lite::probes::{DiagnosticsReport, ProbeMetric, ProbeStatus, StrategyProbeResult};
 use zapret_lite::strategies::{builtin_strategies, StrategyMeta, StrategySource};
+use zapret_lite::updater::{
+    check_for_update, download_and_launch_installer, UpdateInfo, CURRENT_VERSION,
+};
 use zapret_lite::win32::{spawn_sibling_exe, SingleInstanceMutex};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -44,6 +47,8 @@ enum WorkerCmd {
     SetAutostart(bool),
     ShutdownDaemon,
     SetLogsPolling(bool),
+    CheckAppUpdate { silent: bool },
+    InstallAppUpdate(String),
 }
 
 enum WorkerEvent {
@@ -65,6 +70,10 @@ enum WorkerEvent {
         entries: usize,
     },
     Toast(String, bool),
+    UpdateChecked {
+        info: UpdateInfo,
+        silent: bool,
+    },
     DaemonShutdown,
     Busy(bool),
 }
@@ -363,6 +372,42 @@ fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEvent>
                         send_ev(WorkerEvent::DaemonShutdown);
                         break;
                     }
+                    WorkerCmd::CheckAppUpdate { silent } => {
+                        if !silent {
+                            send_ev(WorkerEvent::Busy(true));
+                        }
+                        match check_for_update() {
+                            Ok(info) => {
+                                send_ev(WorkerEvent::UpdateChecked { info, silent });
+                            }
+                            Err(e) => {
+                                if !silent {
+                                    send_ev(WorkerEvent::Toast(e, true));
+                                }
+                            }
+                        }
+                        if !silent {
+                            send_ev(WorkerEvent::Busy(false));
+                        }
+                    }
+                    WorkerCmd::InstallAppUpdate(url) => {
+                        send_ev(WorkerEvent::Busy(true));
+                        send_ev(WorkerEvent::Toast(
+                            "Скачивание обновления zapret-lite...".into(),
+                            false,
+                        ));
+                        match download_and_launch_installer(&url) {
+                            Ok(_) => {
+                                let _ = send_request(&Request::Shutdown);
+                                send_ev(WorkerEvent::DaemonShutdown);
+                                break;
+                            }
+                            Err(e) => {
+                                send_ev(WorkerEvent::Toast(e, true));
+                                send_ev(WorkerEvent::Busy(false));
+                            }
+                        }
+                    }
                 },
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -447,6 +492,7 @@ struct ZapretApp {
     list_dirty: bool,
     logs: Vec<String>,
     log_filter: String,
+    update_info: Option<UpdateInfo>,
     daemon_gone: bool,
 }
 
@@ -458,6 +504,7 @@ impl ZapretApp {
         let _ = tx.send(WorkerCmd::LoadStrategies);
         let _ = tx.send(WorkerCmd::LoadListMeta);
         let _ = tx.send(WorkerCmd::ReadList("list-exclude-user.txt".into()));
+        let _ = tx.send(WorkerCmd::CheckAppUpdate { silent: true });
 
         Self {
             tx,
@@ -481,6 +528,7 @@ impl ZapretApp {
             list_dirty: false,
             logs: Vec::new(),
             log_filter: String::new(),
+            update_info: None,
             daemon_gone: false,
         }
     }
@@ -531,6 +579,22 @@ impl ZapretApp {
                     self.toast = Some((msg, is_err, Instant::now()));
                 }
                 WorkerEvent::Busy(b) => self.busy = b,
+                WorkerEvent::UpdateChecked { info, silent } => {
+                    if info.is_update_available {
+                        self.toast = Some((
+                            format!("Доступно обновление: {}", info.latest_tag),
+                            false,
+                            Instant::now(),
+                        ));
+                    } else if !silent {
+                        self.toast = Some((
+                            format!("Установлена актуальная версия ({})", info.current_version),
+                            false,
+                            Instant::now(),
+                        ));
+                    }
+                    self.update_info = Some(info);
+                }
                 WorkerEvent::DaemonShutdown => {
                     self.daemon_gone = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1486,6 +1550,61 @@ impl ZapretApp {
                 .small()
                 .weak(),
             );
+        });
+
+        ui.add_space(10.0);
+        Self::card(ui, |ui| {
+            ui.label(
+                RichText::new("Обновления приложения (GitHub Releases)")
+                    .size(15.0)
+                    .strong(),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(format!("Текущая версия: v{CURRENT_VERSION}"));
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Проверить обновления"))
+                    .clicked()
+                {
+                    let _ = self.tx.send(WorkerCmd::CheckAppUpdate { silent: false });
+                }
+            });
+            if let Some(info) = self.update_info.clone() {
+                ui.add_space(6.0);
+                if info.is_update_available {
+                    ui.colored_label(
+                        Color32::from_rgb(34, 197, 94),
+                        format!("Доступна новая версия: {}", info.latest_tag),
+                    );
+                    ui.add_space(4.0);
+                    if let Some(url) = info.download_url {
+                        if ui
+                            .add_enabled(
+                                !self.busy,
+                                egui::Button::new(format!("Скачать и установить {}", info.latest_tag)),
+                            )
+                            .clicked()
+                        {
+                            let _ = self.tx.send(WorkerCmd::InstallAppUpdate(url));
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("В релизе не найден zapret-lite-setup.exe — откройте страницу релиза вручную.")
+                                .small()
+                                .color(Color32::from_rgb(245, 158, 11)),
+                        );
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "Установлена актуальная версия (последний релиз: {}).",
+                            info.latest_tag
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                }
+            }
         });
     }
 
