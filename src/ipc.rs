@@ -57,6 +57,12 @@ pub struct StatusPayload {
     pub watchdog_status: String,
     #[serde(default)]
     pub spotify_rpc_status: String,
+    #[serde(default)]
+    pub smart_hosts_active: bool,
+    #[serde(default)]
+    pub smart_hosts_status: String,
+    #[serde(default)]
+    pub youtube_throttle_status: String,
     pub auto_tune_running: bool,
     #[serde(default)]
     pub auto_tune_done: usize,

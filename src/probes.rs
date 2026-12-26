@@ -50,6 +50,10 @@ pub struct DiagnosticsReport {
     pub telegram: ProbeMetric,
     pub twitter: ProbeMetric,
     pub cloudflare: ProbeMetric,
+    #[serde(default)]
+    pub malw_link: Option<ProbeMetric>,
+    #[serde(default)]
+    pub geohide: Option<ProbeMetric>,
     pub timestamp_epoch: u64,
 }
 
@@ -291,13 +295,15 @@ pub fn run_strategy_probe() -> (ProbeMetric, ProbeMetric, ProbeMetric, ProbeMetr
 
 pub fn run_full_diagnostics() -> DiagnosticsReport {
     let a = agent();
-    let specs: [(&str, &str, bool); 6] = [
+    let specs: [(&str, &str, bool); 8] = [
         ("YouTube (deep 48 KB)", "https://www.youtube.com/", true),
         ("Discord Gateway", "https://discord.com/api/v10/gateway", false),
         ("Discord Voice", "https://discord.com/api/v10/voice/regions", false),
         ("Telegram Web", "https://web.telegram.org", false),
         ("X (Twitter)", "https://x.com", false),
         ("Cloudflare", "https://1.1.1.1", false),
+        ("MALW.link (SmartHosts)", crate::smart_hosts::MALW_HOSTS_URL, false),
+        ("GeoHide (SmartHosts)", crate::smart_hosts::GEOHIDE_HOSTS_URL, false),
     ];
 
     let handles: Vec<_> = specs
@@ -322,6 +328,8 @@ pub fn run_full_diagnostics() -> DiagnosticsReport {
         })
         .collect();
 
+    let geohide = results.pop().unwrap();
+    let malw_link = results.pop().unwrap();
     let cloudflare = results.pop().unwrap();
     let twitter = results.pop().unwrap();
     let telegram = results.pop().unwrap();
@@ -336,6 +344,8 @@ pub fn run_full_diagnostics() -> DiagnosticsReport {
         telegram,
         twitter,
         cloudflare,
+        malw_link: Some(malw_link),
+        geohide: Some(geohide),
         timestamp_epoch: now_epoch(),
     }
 }

@@ -223,6 +223,30 @@ impl Supervisor {
             last_probe: g.last_probe.clone(),
             watchdog_status: g.watchdog_status.clone(),
             spotify_rpc_status: self.spotify_rpc.status(),
+            smart_hosts_active: {
+                let sh = crate::smart_hosts::load_state(&self.root);
+                sh.active
+            },
+            smart_hosts_status: {
+                let sh = crate::smart_hosts::load_state(&self.root);
+                if sh.status_text.is_empty() {
+                    "Ожидает проверки".to_string()
+                } else {
+                    sh.status_text
+                }
+            },
+            youtube_throttle_status: {
+                let sh = crate::smart_hosts::load_state(&self.root);
+                if sh.youtube_status_text.is_empty() {
+                    if g.settings.youtube_throttle_enabled {
+                        "Включён (применяется)".to_string()
+                    } else {
+                        "Выключен".to_string()
+                    }
+                } else {
+                    sh.youtube_status_text
+                }
+            },
             auto_tune_running: g.auto_tune_running,
             auto_tune_done: g.auto_tune_done,
             auto_tune_total: g.auto_tune_total,
@@ -249,6 +273,13 @@ impl Supervisor {
         }
 
         let built = strategies::build_command(&self.root, &settings)?;
+        {
+            let root_clone = self.root.clone();
+            let yt_enabled = settings.youtube_throttle_enabled;
+            std::thread::spawn(move || {
+                let _ = crate::smart_hosts::refresh_all(&root_clone, yt_enabled);
+            });
+        }
         let job = JobObject::create()?;
 
         let mut cmd = Command::new(&built.exe);
@@ -391,12 +422,14 @@ impl Supervisor {
         let norm = new_settings.normalized_for(&self.root);
         let rpc_enabled = norm.spotify_rpc_enabled;
         let rpc_client_id = norm.spotify_rpc_client_id.clone();
-        let (need_restart, need_watchdog_wake) = {
+        let yt_throttle_enabled = norm.youtube_throttle_enabled;
+        let (need_restart, need_watchdog_wake, need_hosts_refresh) = {
             let mut g = self.inner.lock().unwrap();
             Self::refresh_exit_locked(&mut g);
             let restart = g.running.is_some() && g.settings.engine_affecting_diff(&norm);
             let wd_changed = g.settings.watchdog_enabled != norm.watchdog_enabled
                 || g.settings.watchdog_interval_minutes != norm.watchdog_interval_minutes;
+            let hosts_changed = g.settings.youtube_throttle_enabled != norm.youtube_throttle_enabled;
             save_settings(&self.root, &norm)?;
             g.settings = norm;
             if wd_changed {
@@ -407,10 +440,16 @@ impl Supervisor {
                     "Выключен".to_string()
                 };
             }
-            (restart, wd_changed)
+            (restart, wd_changed, hosts_changed)
         };
         if need_watchdog_wake {
             self.watchdog_cv.notify_all();
+        }
+        if need_hosts_refresh {
+            let root_clone = self.root.clone();
+            std::thread::spawn(move || {
+                let _ = crate::smart_hosts::refresh_all(&root_clone, yt_throttle_enabled);
+            });
         }
         self.spotify_rpc.update_config(rpc_enabled, rpc_client_id);
         self.log("Настройки сохранены");

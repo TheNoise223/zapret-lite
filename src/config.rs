@@ -33,6 +33,7 @@ pub struct Settings {
     pub watchdog_enabled: bool,
     pub watchdog_interval_minutes: u32,
     pub auto_hostlist_enabled: bool,
+    pub youtube_throttle_enabled: bool,
     pub spotify_rpc_enabled: bool,
     pub spotify_rpc_client_id: String,
 }
@@ -49,6 +50,7 @@ impl Default for Settings {
             watchdog_enabled: true,
             watchdog_interval_minutes: 15,
             auto_hostlist_enabled: true,
+            youtube_throttle_enabled: true,
             spotify_rpc_enabled: false,
             spotify_rpc_client_id: String::new(),
         }
