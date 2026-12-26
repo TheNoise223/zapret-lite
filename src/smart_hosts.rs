@@ -173,7 +173,7 @@ pub fn upsert_hosts_section(
 }
 
 fn fetch_source(url: &str) -> Result<Vec<(String, String)>, String> {
-    let agent = build_http_agent(8);
+    let agent = build_http_agent(5);
     let resp = agent
         .get(url)
         .set("User-Agent", "zapret-lite/1.7.0")
@@ -249,8 +249,14 @@ pub fn refresh_all(root: &Path, youtube_throttle_enabled: bool) -> SmartHostsSta
     let now = now_epoch();
     st.last_check_epoch = now;
 
-    let malw = fetch_source(MALW_HOSTS_URL);
-    let geohide = fetch_source(GEOHIDE_HOSTS_URL);
+    let malw_handle = std::thread::spawn(|| fetch_source(MALW_HOSTS_URL));
+    let geo_handle = std::thread::spawn(|| fetch_source(GEOHIDE_HOSTS_URL));
+    let malw = malw_handle
+        .join()
+        .unwrap_or_else(|_| Err("thread panic".into()));
+    let geohide = geo_handle
+        .join()
+        .unwrap_or_else(|_| Err("thread panic".into()));
     st.malw_ok = malw.is_ok();
     st.geohide_ok = geohide.is_ok();
 

@@ -468,6 +468,9 @@ fn configure_fonts_and_theme(ctx: &egui::Context) {
     visuals.selection.bg_fill = Color32::from_rgb(34, 128, 86);
     visuals.window_corner_radius = CornerRadius::same(6);
     ctx.set_visuals(visuals);
+    ctx.style_mut(|style| {
+        style.spacing.scroll = egui::style::ScrollStyle::solid();
+    });
 }
 
 struct ZapretApp {
@@ -611,7 +614,7 @@ impl ZapretApp {
     }
 
     fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-        let inner_w = (ui.available_width() - 24.0).max(120.0);
+        let inner_w = (ui.available_width() - 26.0).max(120.0);
         egui::Frame::NONE
             .fill(Color32::from_rgb(25, 28, 34))
             .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 56)))
@@ -656,31 +659,45 @@ impl ZapretApp {
             ui.label(RichText::new("Ожидание").color(Color32::from_rgb(120, 130, 145)));
         }
         ui.label(RichText::new("—").color(Color32::from_rgb(120, 130, 145)));
-        ui.label(
-            RichText::new(if busy {
-                "Выполняется запрос..."
-            } else {
-                "Нажмите «Проверить сейчас»"
-            })
-            .color(Color32::from_rgb(120, 130, 145)),
+        ui.add(
+            egui::Label::new(
+                RichText::new(if busy {
+                    "Выполняется запрос..."
+                } else {
+                    "Нажмите «Проверить сейчас»"
+                })
+                .color(Color32::from_rgb(120, 130, 145)),
+            )
+            .wrap(),
         );
         ui.end_row();
     }
 
-    fn status_pill(ui: &mut egui::Ui, label: &str, value: &str, accent: Color32) {
-        egui::Frame::NONE
+    fn status_pill_sized(
+        ui: &mut egui::Ui,
+        label: &str,
+        value: &str,
+        accent: Color32,
+        total_w: f32,
+    ) {
+        let inner_w = (total_w - 18.0).max(80.0);
+        let resp = egui::Frame::NONE
             .fill(Color32::from_rgb(32, 36, 44))
             .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.55)))
             .corner_radius(CornerRadius::same(4))
-            .inner_margin(egui::Margin::symmetric(8, 4))
+            .inner_margin(egui::Margin::symmetric(8, 5))
             .show(ui, |ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
                     ui.label(RichText::new("●").color(accent).size(10.0));
                     ui.label(RichText::new(format!("{label}:")).size(12.0).weak());
-                    ui.label(RichText::new(value).size(12.0).strong());
+                    ui.add(egui::Label::new(RichText::new(value).size(12.0).strong()).truncate());
                 });
-            });
+            })
+            .response;
+        resp.on_hover_text(format!("{label}: {value}"));
     }
 
     fn render_overview(&mut self, ui: &mut egui::Ui) {
@@ -788,7 +805,7 @@ impl ZapretApp {
             warnings.push(format!("Ошибка службы: {err}"));
         }
         if !warnings.is_empty() {
-            let inner_w = (ui.available_width() - 24.0).max(120.0);
+            let inner_w = (ui.available_width() - 22.0).max(120.0);
             egui::Frame::NONE
                 .fill(Color32::from_rgb(55, 24, 28))
                 .stroke(Stroke::new(1.0_f32, Color32::from_rgb(239, 68, 68)))
@@ -798,7 +815,13 @@ impl ZapretApp {
                     ui.set_min_width(inner_w);
                     ui.set_max_width(inner_w);
                     for w in &warnings {
-                        ui.colored_label(Color32::from_rgb(252, 165, 165), format!("⚠ {w}"));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("⚠ {w}"))
+                                    .color(Color32::from_rgb(252, 165, 165)),
+                            )
+                            .wrap(),
+                        );
                     }
                 });
             ui.add_space(8.0);
@@ -865,9 +888,11 @@ impl ZapretApp {
                         });
                         if !block.compact {
                             ui.add_space(10.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                                Self::status_pill(
+                            let gap = 8.0;
+                            let pill_w = ((ui.available_width() - gap) / 2.0).max(140.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                Self::status_pill_sized(
                                     ui,
                                     "Стратегия",
                                     &st.strategy_id,
@@ -876,14 +901,20 @@ impl ZapretApp {
                                     } else {
                                         Color32::from_rgb(148, 163, 184)
                                     },
+                                    pill_w,
                                 );
-                                Self::status_pill(
+                                Self::status_pill_sized(
                                     ui,
                                     "Режим",
                                     st.settings.split_tunnel_mode.label(),
                                     Color32::from_rgb(56, 189, 248),
+                                    pill_w,
                                 );
-                                Self::status_pill(
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                Self::status_pill_sized(
                                     ui,
                                     "YouTubeThrottle",
                                     &st.youtube_throttle_status,
@@ -892,8 +923,9 @@ impl ZapretApp {
                                     } else {
                                         Color32::from_rgb(148, 163, 184)
                                     },
+                                    pill_w,
                                 );
-                                Self::status_pill(
+                                Self::status_pill_sized(
                                     ui,
                                     "SmartHosts (авто)",
                                     &st.smart_hosts_status,
@@ -902,6 +934,7 @@ impl ZapretApp {
                                     } else {
                                         Color32::from_rgb(245, 158, 11)
                                     },
+                                    pill_w,
                                 );
                             });
                         }
@@ -909,12 +942,13 @@ impl ZapretApp {
                 }
                 HomeBlockId::QuickStrategy => {
                     Self::card(ui, |ui| {
+                        let combo_w = (ui.available_width() - 350.0).clamp(140.0, 320.0);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Быстрый выбор стратегии").strong());
                             let mut selected_id = st.strategy_id.clone();
                             egui::ComboBox::from_id_salt("home_quick_strategy")
                                 .selected_text(&selected_id)
-                                .width(240.0)
+                                .width(combo_w)
                                 .show_ui(ui, |ui| {
                                     for meta in &self.strategies {
                                         if ui
@@ -985,10 +1019,12 @@ impl ZapretApp {
                             );
                         });
                         ui.add_space(6.0);
+                        let details_col_w = (ui.available_width() - 350.0).max(140.0);
                         egui::Grid::new("probe_grid")
                             .num_columns(4)
                             .striped(true)
-                            .spacing([18.0, 6.0])
+                            .spacing([14.0, 6.0])
+                            .max_col_width(details_col_w)
                             .show(ui, |ui| {
                                 ui.label(RichText::new("Сервис").weak());
                                 ui.label(RichText::new("Статус").weak());
@@ -1056,37 +1092,43 @@ impl ZapretApp {
                             .pid
                             .map(|p| format!("{} (PID {p})", st.engine))
                             .unwrap_or_else(|| st.engine.clone());
-                        ui.label(
-                            RichText::new(format!(
-                                "Движок: {}  •  Аптайм: {}  •  Память: {:.1} / {:.1} МБ",
-                                pid_str,
-                                format_uptime(st.uptime_secs),
-                                st.engine_ws_mb,
-                                st.daemon_ws_mb,
-                            ))
-                            .size(12.0)
-                            .color(muted),
-                        );
-                        if !block.compact {
-                            ui.add_space(4.0);
-                            ui.label(
+                        ui.add(
+                            egui::Label::new(
                                 RichText::new(format!(
-                                    "WinDivert: {}  •  Права: {}  •  Watchdog: {}  •  Стратегий: {}",
-                                    if st.windivert_running {
-                                        "активен"
-                                    } else {
-                                        "остановлен"
-                                    },
-                                    if st.elevated {
-                                        "администратор"
-                                    } else {
-                                        "обычные"
-                                    },
-                                    st.watchdog_status,
-                                    st.strategies_count,
+                                    "Движок: {}  •  Аптайм: {}  •  Память: {:.1} / {:.1} МБ",
+                                    pid_str,
+                                    format_uptime(st.uptime_secs),
+                                    st.engine_ws_mb,
+                                    st.daemon_ws_mb,
                                 ))
                                 .size(12.0)
                                 .color(muted),
+                            )
+                            .wrap(),
+                        );
+                        if !block.compact {
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "WinDivert: {}  •  Права: {}  •  Watchdog: {}  •  Стратегий: {}",
+                                        if st.windivert_running {
+                                            "активен"
+                                        } else {
+                                            "остановлен"
+                                        },
+                                        if st.elevated {
+                                            "администратор"
+                                        } else {
+                                            "обычные"
+                                        },
+                                        st.watchdog_status,
+                                        st.strategies_count,
+                                    ))
+                                    .size(12.0)
+                                    .color(muted),
+                                )
+                                .wrap(),
                             );
                         }
                     });
@@ -1115,7 +1157,10 @@ impl ZapretApp {
                         } else {
                             let start = self.logs.len().saturating_sub(limit);
                             for line in &self.logs[start..] {
-                                ui.label(RichText::new(line).monospace().size(11.5));
+                                ui.add(
+                                    egui::Label::new(RichText::new(line).monospace().size(11.5))
+                                        .wrap(),
+                                );
                             }
                         }
                     });
@@ -1236,16 +1281,22 @@ impl ZapretApp {
                         self.strategy_filter_source = Some(src);
                     }
                 }
-                ui.add_space(8.0);
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
                 ui.label("Поиск:");
+                let search_w = ui.available_width().max(120.0);
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.strategy_search).desired_width(150.0),
+                    egui::TextEdit::singleline(&mut self.strategy_search)
+                        .hint_text("Фильтр по названию или ID стратегии...")
+                        .desired_width(search_w),
                 );
             });
             ui.add_space(6.0);
 
             egui::ScrollArea::vertical()
                 .id_salt("strategies_scroll")
+                .auto_shrink([false, false])
                 .max_height(265.0)
                 .show(ui, |ui| {
                     for meta in &filtered {
@@ -1295,7 +1346,7 @@ impl ZapretApp {
                 }
             });
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("TCP порты игр:");
                 if ui
                     .add(
@@ -1443,9 +1494,13 @@ impl ZapretApp {
     }
 
     fn render_lists(&mut self, ui: &mut egui::Ui) {
+        let total_w = ui.available_width();
+        let left_w = 230.0_f32.min((total_w * 0.34).max(160.0));
+        let gap = ui.spacing().item_spacing.x;
+        let right_w = (total_w - left_w - gap).max(200.0);
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(
-                Vec2::new(230.0, ui.available_height()),
+                Vec2::new(left_w, ui.available_height()),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     Self::card(ui, |ui| {
@@ -1467,8 +1522,11 @@ impl ZapretApp {
                 },
             );
 
-            ui.vertical(|ui| {
-                Self::card(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, ui.available_height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    Self::card(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&self.selected_list).strong());
                         if !self.list_editable {
@@ -1509,7 +1567,8 @@ impl ZapretApp {
                             }
                         });
                 });
-            });
+                },
+            );
         });
     }
 
@@ -1548,7 +1607,7 @@ impl ZapretApp {
         p.rect_stroke(
             rect1,
             6.0,
-            egui::Stroke::new(1.0, Color32::from_rgb(51, 65, 85)),
+            egui::Stroke::new(1.0_f32, Color32::from_rgb(51, 65, 85)),
             egui::StrokeKind::Inside,
         );
         // Header bar
@@ -1570,7 +1629,7 @@ impl ZapretApp {
         p.rect_stroke(
             btn_new,
             4.0,
-            egui::Stroke::new(1.5, highlight),
+            egui::Stroke::new(1.5_f32, highlight),
             egui::StrokeKind::Outside,
         );
         p.text(
@@ -1601,7 +1660,7 @@ impl ZapretApp {
         p.rect_stroke(
             input_box,
             3.0,
-            egui::Stroke::new(1.0, Color32::from_rgb(71, 85, 105)),
+            egui::Stroke::new(1.0_f32, Color32::from_rgb(71, 85, 105)),
             egui::StrokeKind::Inside,
         );
         p.text(
@@ -1638,7 +1697,7 @@ impl ZapretApp {
         p.rect_stroke(
             rect2,
             6.0,
-            egui::Stroke::new(1.0, Color32::from_rgb(51, 65, 85)),
+            egui::Stroke::new(1.0_f32, Color32::from_rgb(51, 65, 85)),
             egui::StrokeKind::Inside,
         );
         // Left sidebar
@@ -1687,7 +1746,7 @@ impl ZapretApp {
         p.rect_stroke(
             btn_copy,
             4.0,
-            egui::Stroke::new(1.5, highlight),
+            egui::Stroke::new(1.5_f32, highlight),
             egui::StrokeKind::Outside,
         );
         p.text(
@@ -2071,14 +2130,28 @@ impl eframe::App for ZapretApp {
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            let viewport_w = ui.available_width();
+            let scroll_reserve = ui.spacing().scroll.allocated_width() + 2.0;
+            let content_w = (viewport_w - scroll_reserve).max(240.0);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .show(ui, |ui| match self.tab {
-                    Tab::Overview => self.render_overview(ui),
-                    Tab::Strategies => self.render_strategies(ui),
-                    Tab::Lists => self.render_lists(ui),
-                    Tab::Settings => self.render_settings(ui),
-                    Tab::Logs => self.render_logs(ui),
+                .show(ui, |ui| {
+                    let locked_w = ui.available_width().min(content_w);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(locked_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_width(locked_w);
+                            ui.set_max_width(locked_w);
+                            match self.tab {
+                                Tab::Overview => self.render_overview(ui),
+                                Tab::Strategies => self.render_strategies(ui),
+                                Tab::Lists => self.render_lists(ui),
+                                Tab::Settings => self.render_settings(ui),
+                                Tab::Logs => self.render_logs(ui),
+                            }
+                        },
+                    );
                 });
         });
     }

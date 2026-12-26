@@ -45,7 +45,8 @@ $baseLists = @(
     'ipset-exclude.txt',
     'list-exclude.txt',
     'list-general.txt',
-    'list-google.txt'
+    'list-google.txt',
+    'youtube-bad-nodes.txt'
 )
 foreach ($f in $baseLists) {
     $p = "$root\bin\lists\$f"

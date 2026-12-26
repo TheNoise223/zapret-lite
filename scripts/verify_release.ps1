@@ -91,7 +91,7 @@ try {
 
     # 6. Base system lists
     Step "6. System domain & IP lists"
-    foreach ($lst in @("list-general.txt", "list-exclude.txt", "list-google.txt", "ipset-all.txt", "ipset-exclude.txt")) {
+    foreach ($lst in @("list-general.txt", "list-exclude.txt", "list-google.txt", "ipset-all.txt", "ipset-exclude.txt", "youtube-bad-nodes.txt")) {
         $lp = Join-Path $root "bin\lists\$lst"
         if (!(Test-Path $lp) -or (Get-Item $lp).Length -eq 0) {
             Fail "Missing or empty system list: bin\lists\$lst"
