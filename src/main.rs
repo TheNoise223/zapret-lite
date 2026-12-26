@@ -609,12 +609,17 @@ impl ZapretApp {
     }
 
     fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        let inner_w = (ui.available_width() - 24.0).max(120.0);
         egui::Frame::NONE
             .fill(Color32::from_rgb(25, 28, 34))
             .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 56)))
             .corner_radius(CornerRadius::same(6))
             .inner_margin(egui::Margin::same(12))
-            .show(ui, add)
+            .show(ui, |ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                add(ui)
+            })
             .inner
     }
 
@@ -634,7 +639,10 @@ impl ZapretApp {
                 .map(|ms| format!("{ms} мс"))
                 .unwrap_or_else(|| "—".into()),
         );
-        ui.label(RichText::new(&m.message).color(Color32::from_rgb(160, 168, 180)));
+        ui.add(
+            egui::Label::new(RichText::new(&m.message).color(Color32::from_rgb(160, 168, 180)))
+                .wrap(),
+        );
         ui.end_row();
     }
 
