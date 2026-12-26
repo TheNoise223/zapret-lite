@@ -6,4 +6,5 @@ pub mod spotify_rpc;
 pub mod strategies;
 pub mod strategy_sync;
 pub mod supervisor;
+pub mod updater;
 pub mod win32;
