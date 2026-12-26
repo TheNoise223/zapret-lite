@@ -6,6 +6,7 @@
 /configs/*.tmp
 /configs/*.bak
 /configs/settings.json
+/configs/smart_hosts_state.json
 /bin/lists/*-user.txt
 /bin/lists/list-auto.txt
 /bin/lists/*.bak*
