@@ -128,15 +128,57 @@ fn is_preserved_user_file(rel: &Path) -> bool {
         .any(|p| p.eq_ignore_ascii_case(&rel_norm))
 }
 
+/// Stops and removes WinDivert kernel driver services so `WinDivert64.sys` can be replaced.
+fn stop_windivert_drivers() {
+    let sc = system32("sc.exe");
+    for svc in ["WinDivert", "WinDivert14"] {
+        let _ = Command::new(&sc)
+            .args(["stop", svc])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    std::thread::sleep(Duration::from_millis(350));
+    for svc in ["WinDivert", "WinDivert14"] {
+        let _ = Command::new(&sc)
+            .args(["delete", svc])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+}
+
+fn files_identical(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else {
+        return false;
+    };
+    if ma.len() != mb.len() {
+        return false;
+    }
+    match (fs::read(a), fs::read(b)) {
+        (Ok(ba), Ok(bb)) => ba == bb,
+        _ => false,
+    }
+}
+
 fn copy_file_retry(src: &Path, dst: &Path) -> Result<(), String> {
+    if dst.exists() && files_identical(src, dst) {
+        return Ok(());
+    }
+    let is_windivert = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case("WinDivert64.sys") || n.eq_ignore_ascii_case("WinDivert.dll"))
+        .unwrap_or(false);
     let mut last_err = String::new();
     for attempt in 0..10 {
         match fs::copy(src, dst) {
             Ok(_) => return Ok(()),
             Err(e) => {
                 last_err = format!("{} -> {}: {e}", src.display(), dst.display());
+                if is_windivert && attempt == 2 {
+                    stop_windivert_drivers();
+                }
                 if attempt < 9 {
-                    std::thread::sleep(Duration::from_millis(200));
+                    std::thread::sleep(Duration::from_millis(250));
                 }
             }
         }
@@ -230,6 +272,7 @@ fn run() -> Result<(), String> {
         }
 
         stop_existing_if_matching(&opts.target_dir);
+        stop_windivert_drivers();
         fs::create_dir_all(&opts.target_dir)
             .map_err(|e| format!("Не удалось создать {}: {e}", opts.target_dir.display()))?;
         copy_tree(&stage, &stage, &opts.target_dir)?;
