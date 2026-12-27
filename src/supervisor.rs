@@ -1,8 +1,11 @@
+use crate::app_split::AppSplitController;
 use crate::config::{load_settings, save_settings, Settings};
+use crate::exclusions;
 use crate::ipc::StatusPayload;
+use crate::lists;
 use crate::probes::{
-    pick_winner, run_full_diagnostics, run_quick_health, run_strategy_probe, DiagnosticsReport,
-    ProbeStatus, StrategyProbeResult,
+    pick_winner, run_canary_baseline, run_canary_probes, run_full_diagnostics, run_quick_health,
+    run_strategy_probe, DiagnosticsReport, ProbeMetric, ProbeStatus, StrategyProbeResult,
 };
 use crate::spotify_rpc::SpotifyRpcController;
 use crate::strategies;
@@ -55,6 +58,7 @@ pub struct Supervisor {
     watchdog_cv: Condvar,
     notify: Mutex<Option<NotifyCallback>>,
     spotify_rpc: Arc<SpotifyRpcController>,
+    app_split: Mutex<AppSplitController>,
 }
 
 impl Supervisor {
@@ -78,6 +82,35 @@ impl Supervisor {
             settings.spotify_rpc_client_id.clone(),
         );
 
+        // Ensure generated preset exclusion files are up to date and auto-list has no excluded overlaps.
+        if let Err(e) = exclusions::sync_preset_files(&root, &settings) {
+            logs.push_back(format!(
+                "[{}] Предупреждение: не удалось обновить пресеты исключений: {e}",
+                local_hms()
+            ));
+        }
+        let excluded_for_auto = exclusions::all_winws_excluded_domains(&root, &settings);
+        if !excluded_for_auto.is_empty() {
+            if let Ok((removed, remaining)) = lists::prune_auto_hostlist(&root, &excluded_for_auto) {
+                if removed > 0 {
+                    logs.push_back(format!(
+                        "[{}] Авто-список очищен от исключений при старте: удалено {removed}, осталось {remaining}",
+                        local_hms()
+                    ));
+                }
+            }
+        }
+        // Perform read-only external hosts conflict scan so UI shows warnings immediately.
+        {
+            let watched = exclusions::watched_hosts_conflict_domains(&settings);
+            let conflicts = crate::smart_hosts::scan_external_hosts_conflicts(&watched);
+            let mut sh_state = crate::smart_hosts::load_state(&root);
+            if sh_state.external_hosts_warnings != conflicts {
+                sh_state.external_hosts_warnings = conflicts;
+                crate::smart_hosts::save_state(&root, &sh_state);
+            }
+        }
+
         Arc::new(Self {
             root,
             inner: Mutex::new(Inner {
@@ -98,6 +131,7 @@ impl Supervisor {
             watchdog_cv: Condvar::new(),
             notify: Mutex::new(None),
             spotify_rpc,
+            app_split: Mutex::new(AppSplitController::default()),
         })
     }
 
@@ -204,6 +238,8 @@ impl Supervisor {
             };
 
         let strategies_count = strategies::all_strategies(&self.root).len();
+        let sh = crate::smart_hosts::load_state(&self.root);
+        let (app_split_active, app_split_status) = self.app_split.lock().unwrap().status();
 
         StatusPayload {
             running,
@@ -223,30 +259,30 @@ impl Supervisor {
             last_probe: g.last_probe.clone(),
             watchdog_status: g.watchdog_status.clone(),
             spotify_rpc_status: self.spotify_rpc.status(),
-            smart_hosts_active: {
-                let sh = crate::smart_hosts::load_state(&self.root);
-                sh.active
-            },
-            smart_hosts_status: {
-                let sh = crate::smart_hosts::load_state(&self.root);
+            smart_hosts_active: sh.active && g.settings.smart_hosts_enabled,
+            smart_hosts_status: if !g.settings.smart_hosts_enabled {
                 if sh.status_text.is_empty() {
-                    "Ожидает проверки".to_string()
+                    "Отключён пользователем".to_string()
                 } else {
-                    sh.status_text
+                    sh.status_text.clone()
                 }
+            } else if sh.status_text.is_empty() {
+                "Ожидает проверки".to_string()
+            } else {
+                sh.status_text.clone()
             },
-            youtube_throttle_status: {
-                let sh = crate::smart_hosts::load_state(&self.root);
-                if sh.youtube_status_text.is_empty() {
-                    if g.settings.youtube_throttle_enabled {
-                        "Включён (применяется)".to_string()
-                    } else {
-                        "Выключен".to_string()
-                    }
+            youtube_throttle_status: if sh.youtube_status_text.is_empty() {
+                if g.settings.youtube_throttle_enabled {
+                    "Включён (применяется)".to_string()
                 } else {
-                    sh.youtube_status_text
+                    "Выключен".to_string()
                 }
+            } else {
+                sh.youtube_status_text.clone()
             },
+            external_hosts_warnings: sh.external_hosts_warnings,
+            app_split_active,
+            app_split_status,
             auto_tune_running: g.auto_tune_running,
             auto_tune_done: g.auto_tune_done,
             auto_tune_total: g.auto_tune_total,
@@ -272,15 +308,42 @@ impl Supervisor {
             std::thread::sleep(Duration::from_millis(350));
         }
 
-        let built = strategies::build_command(&self.root, &settings)?;
-        {
-            let root_clone = self.root.clone();
-            let yt_enabled = settings.youtube_throttle_enabled;
-            std::thread::spawn(move || {
-                let _ = crate::smart_hosts::refresh_all(&root_clone, yt_enabled);
-            });
+        if let Err(e) = exclusions::sync_preset_files(&self.root, &settings) {
+            self.log(format!("Предупреждение: не удалось записать пресеты исключений: {e}"));
         }
-        let job = JobObject::create()?;
+        let excluded_for_auto = exclusions::all_winws_excluded_domains(&self.root, &settings);
+        if !excluded_for_auto.is_empty() {
+            if let Ok((removed, remaining)) =
+                lists::prune_auto_hostlist(&self.root, &excluded_for_auto)
+            {
+                if removed > 0 {
+                    self.log(format!(
+                        "Авто-список очищен от исключений: удалено {removed}, осталось {remaining}"
+                    ));
+                }
+            }
+        }
+
+        let built = strategies::build_command(&self.root, &settings)?;
+        let effective_apps = exclusions::effective_app_split_apps(&settings);
+        if let Err(e) = self.app_split.lock().unwrap().start(
+            &self.root,
+            settings.app_split_mode,
+            &effective_apps,
+            &built,
+        ) {
+            self.inner.lock().unwrap().last_error = Some(e.clone());
+            self.log(format!("Ошибка фильтрации по программам: {e}"));
+            return Err(e);
+        }
+        self.refresh_smart_hosts_async_with(&settings);
+        let job = match JobObject::create() {
+            Ok(j) => j,
+            Err(e) => {
+                self.app_split.lock().unwrap().stop();
+                return Err(e);
+            }
+        };
 
         let mut cmd = Command::new(&built.exe);
         cmd.args(&built.args)
@@ -293,6 +356,7 @@ impl Supervisor {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
+                self.app_split.lock().unwrap().stop();
                 let err = format!("Не удалось запустить {}: {e}", built.exe.display());
                 self.inner.lock().unwrap().last_error = Some(err.clone());
                 self.log(&err);
@@ -303,6 +367,7 @@ impl Supervisor {
         if let Err(e) = job.assign_raw_handle(child.as_raw_handle()) {
             let _ = child.kill();
             let _ = child.wait();
+            self.app_split.lock().unwrap().stop();
             self.inner.lock().unwrap().last_error = Some(e.clone());
             self.log(&e);
             return Err(e);
@@ -335,6 +400,7 @@ impl Supervisor {
         // Wait briefly to detect immediate startup failure (e.g. bad flag or WinDivert error).
         std::thread::sleep(Duration::from_millis(250));
         if let Ok(Some(exit)) = child.try_wait() {
+            self.app_split.lock().unwrap().stop();
             let err = format!(
                 "{} сразу завершился с кодом {exit} (проверьте права администратора и логи)",
                 built.engine.exe_name()
@@ -357,10 +423,11 @@ impl Supervisor {
         }
 
         self.log(format!(
-            "Обход запущен: {} (PID {pid}, стратегия {}, режим {:?}, auto_hostlist={})",
+            "Обход запущен: {} (PID {pid}, стратегия {}, режим {:?}, app_split={:?}, auto_hostlist={})",
             built.engine.label(),
             settings.strategy_id,
             settings.split_tunnel_mode,
+            settings.app_split_mode,
             settings.auto_hostlist_enabled
         ));
         Ok(())
@@ -382,6 +449,8 @@ impl Supervisor {
             drop(e.job);
             self.log(format!("Обход остановлен ({} PID {})", e.engine_label, e.pid));
         }
+        // Always release AppSplit WinDivert handles after engine exits.
+        self.app_split.lock().unwrap().stop();
         // Small cooldown lets WinDivert release WFP callout cleanly before another start.
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -418,18 +487,62 @@ impl Supervisor {
         self.spotify_rpc.stop();
     }
 
+    fn refresh_smart_hosts_async_with(&self, settings: &Settings) {
+        let root_clone = self.root.clone();
+        let sh_enabled = settings.smart_hosts_enabled;
+        let yt_enabled = settings.youtube_throttle_enabled;
+        let excluded = exclusions::smart_hosts_excluded_domains(&self.root, settings);
+        let watched = exclusions::watched_hosts_conflict_domains(settings);
+        std::thread::spawn(move || {
+            let _ = crate::smart_hosts::refresh_all(
+                &root_clone,
+                sh_enabled,
+                yt_enabled,
+                &excluded,
+                &watched,
+            );
+        });
+    }
+
+    pub fn refresh_smart_hosts_async(&self) {
+        let settings = self.inner.lock().unwrap().settings.clone();
+        self.refresh_smart_hosts_async_with(&settings);
+    }
+
+    pub fn prune_auto_list(&self) -> Result<(usize, usize), String> {
+        let settings = self.inner.lock().unwrap().settings.clone();
+        let excluded = exclusions::all_winws_excluded_domains(&self.root, &settings);
+        let (removed, remaining) = lists::prune_auto_hostlist(&self.root, &excluded)?;
+        if removed > 0 {
+            self.log(format!(
+                "Авто-список очищен от исключений: удалено {removed}, осталось {remaining}"
+            ));
+        }
+        Ok((removed, remaining))
+    }
+
+    pub fn clear_auto_list(&self) -> Result<(usize, usize), String> {
+        let (removed, remaining) = lists::clear_auto_hostlist(&self.root)?;
+        self.log(format!("Авто-список полностью очищен (удалено {removed} записей)"));
+        Ok((removed, remaining))
+    }
+
     pub fn update_settings(self: &Arc<Self>, new_settings: Settings) -> Result<(), String> {
         let norm = new_settings.normalized_for(&self.root);
         let rpc_enabled = norm.spotify_rpc_enabled;
         let rpc_client_id = norm.spotify_rpc_client_id.clone();
-        let yt_throttle_enabled = norm.youtube_throttle_enabled;
-        let (need_restart, need_watchdog_wake, need_hosts_refresh) = {
+        let (need_restart, need_watchdog_wake, need_hosts_refresh, need_auto_prune, saved_settings) = {
             let mut g = self.inner.lock().unwrap();
             Self::refresh_exit_locked(&mut g);
             let restart = g.running.is_some() && g.settings.engine_affecting_diff(&norm);
             let wd_changed = g.settings.watchdog_enabled != norm.watchdog_enabled
                 || g.settings.watchdog_interval_minutes != norm.watchdog_interval_minutes;
-            let hosts_changed = g.settings.youtube_throttle_enabled != norm.youtube_throttle_enabled;
+            let winws_presets_changed = exclusions::winws_presets_differ(&g.settings, &norm);
+            let sh_presets_changed = exclusions::smart_hosts_presets_differ(&g.settings, &norm);
+            let hosts_changed = g.settings.youtube_throttle_enabled != norm.youtube_throttle_enabled
+                || g.settings.smart_hosts_enabled != norm.smart_hosts_enabled
+                || sh_presets_changed
+                || winws_presets_changed;
             save_settings(&self.root, &norm)?;
             g.settings = norm;
             if wd_changed {
@@ -440,16 +553,25 @@ impl Supervisor {
                     "Выключен".to_string()
                 };
             }
-            (restart, wd_changed, hosts_changed)
+            (
+                restart,
+                wd_changed,
+                hosts_changed,
+                winws_presets_changed,
+                g.settings.clone(),
+            )
         };
+        if let Err(e) = exclusions::sync_preset_files(&self.root, &saved_settings) {
+            self.log(format!("Предупреждение: не удалось синхронизировать пресеты: {e}"));
+        }
+        if need_auto_prune {
+            let _ = self.prune_auto_list();
+        }
         if need_watchdog_wake {
             self.watchdog_cv.notify_all();
         }
         if need_hosts_refresh {
-            let root_clone = self.root.clone();
-            std::thread::spawn(move || {
-                let _ = crate::smart_hosts::refresh_all(&root_clone, yt_throttle_enabled);
-            });
+            self.refresh_smart_hosts_async_with(&saved_settings);
         }
         self.spotify_rpc.update_config(rpc_enabled, rpc_client_id);
         self.log("Настройки сохранены");
@@ -539,9 +661,26 @@ impl Supervisor {
         }
 
         self.log(format!(
-            "Старт автоподбора ({} стратегий)...",
+            "Старт автоподбора ({} стратегий). Базовый замер канареечных проверок без обхода...",
             candidates.len()
         ));
+        self.stop();
+        let (active_canaries, skipped_canaries, _baseline_metrics) = run_canary_baseline();
+        let active_names: Vec<&str> = active_canaries.iter().map(|(n, _)| *n).collect();
+        self.log(format!(
+            "Канареечный baseline: активны [{}], пропущены [{}]",
+            if active_names.is_empty() {
+                "нет".to_string()
+            } else {
+                active_names.join(", ")
+            },
+            if skipped_canaries.is_empty() {
+                "нет".to_string()
+            } else {
+                skipped_canaries.join(", ")
+            }
+        ));
+
         let mut results = Vec::new();
         let mut cancelled = false;
 
@@ -556,7 +695,12 @@ impl Supervisor {
                 g.auto_tune_current = Some(meta.id.clone());
             }
 
-            let res = self.probe_single_strategy(&meta.id, &meta.name);
+            let res = self.probe_single_strategy(
+                &meta.id,
+                &meta.name,
+                &active_canaries,
+                &skipped_canaries,
+            );
             let tg_lbl = res
                 .telegram
                 .as_ref()
@@ -568,12 +712,13 @@ impl Supervisor {
                 .map(|m| m.status.label())
                 .unwrap_or("—");
             self.log(format!(
-                "Автоподбор [{}/{} {}]: {}/{}, YT={}, DC={}, TG={}, X={}, ср.={}мс",
+                "Автоподбор [{}/{} {}]: {}/{}, регр.канареек={}, YT={}, DC={}, TG={}, X={}, ср.={}мс",
                 idx + 1,
                 candidates.len(),
                 meta.id,
                 res.score,
                 res.max_score(),
+                res.canary_regressions,
                 res.youtube.status.label(),
                 res.discord.status.label(),
                 tg_lbl,
@@ -651,7 +796,13 @@ impl Supervisor {
         Ok((results, applied))
     }
 
-    fn probe_single_strategy(self: &Arc<Self>, strategy_id: &str, name: &str) -> StrategyProbeResult {
+    fn probe_single_strategy(
+        self: &Arc<Self>,
+        strategy_id: &str,
+        name: &str,
+        active_canaries: &[(&'static str, &'static str)],
+        skipped_canaries: &[&'static str],
+    ) -> StrategyProbeResult {
         {
             let mut g = self.inner.lock().unwrap();
             g.settings.strategy_id = strategy_id.to_string();
@@ -659,7 +810,7 @@ impl Supervisor {
         let mk_err = |err: String| StrategyProbeResult {
             strategy_id: strategy_id.to_string(),
             strategy_name: name.to_string(),
-            youtube: crate::probes::ProbeMetric {
+            youtube: ProbeMetric {
                 target: "YouTube".into(),
                 status: ProbeStatus::Blocked,
                 latency_ms: None,
@@ -667,7 +818,7 @@ impl Supervisor {
                 bytes_read: 0,
                 message: err.clone(),
             },
-            discord: crate::probes::ProbeMetric {
+            discord: ProbeMetric {
                 target: "Discord".into(),
                 status: ProbeStatus::Blocked,
                 latency_ms: None,
@@ -677,6 +828,8 @@ impl Supervisor {
             },
             telegram: None,
             twitter: None,
+            canary_regressions: 0,
+            canaries: Vec::new(),
             score: 0,
             average_ms: None,
             error: Some(err),
@@ -686,7 +839,28 @@ impl Supervisor {
             return mk_err(e);
         }
         std::thread::sleep(Duration::from_millis(700));
+
+        let active_owned = active_canaries.to_vec();
+        let canary_handle = std::thread::spawn(move || run_canary_probes(&active_owned));
         let (yt, dc, tg, tw) = run_strategy_probe();
+        let mut canaries = canary_handle.join().unwrap_or_default();
+
+        let canary_regressions = canaries
+            .iter()
+            .filter(|m| m.http_status.is_none())
+            .count() as u32;
+
+        for &skipped_name in skipped_canaries {
+            canaries.push(ProbeMetric {
+                target: skipped_name.to_string(),
+                status: ProbeStatus::Degraded,
+                latency_ms: None,
+                http_status: None,
+                bytes_read: 0,
+                message: "Пропущена (baseline)".to_string(),
+            });
+        }
+
         let score = yt.status.score() + dc.status.score() + tg.status.score() + tw.status.score();
         let lats: Vec<u64> = [yt.latency_ms, dc.latency_ms, tg.latency_ms, tw.latency_ms]
             .into_iter()
@@ -701,6 +875,8 @@ impl Supervisor {
             discord: dc,
             telegram: Some(tg),
             twitter: Some(tw),
+            canary_regressions,
+            canaries,
             score,
             average_ms: avg,
             error: None,

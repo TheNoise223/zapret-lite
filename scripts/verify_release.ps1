@@ -114,7 +114,7 @@ try {
                 Pass "dist\zapret-lite-setup.exe built ($([math]::Round((Get-Item $setupExe).Length/1MB, 2)) MB)"
             }
             $forbidden = Get-ChildItem (Join-Path $root "dist") -Recurse -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -match '-user\.txt$|^list-auto\.txt$|\.bak|^settings\.json$' }
+                Where-Object { $_.Name -match '-user\.txt$|^list-auto\.txt$|^presets-.*-generated\.txt$|\.bak|^settings\.json$' }
             if ($forbidden) {
                 Fail "Forbidden personal files leaked into dist/: $(($forbidden.Name) -join ', ')"
             } else {

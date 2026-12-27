@@ -15,6 +15,7 @@ const LISTS: &[(&str, &str, bool)] = &[
     ("list-general-user.txt", "Свои домены (включить в обход)", true),
     ("list-exclude-user.txt", "Свои исключения (мимо обхода)", true),
     ("ipset-exclude-user.txt", "Свои IP-исключения", true),
+    ("smarthosts-exclude-user.txt", "Исключения для SmartHosts", true),
     ("list-auto.txt", "Авто-список (--hostlist-auto)", true),
     ("list-general.txt", "Базовый список доменов", false),
     ("list-google.txt", "Google / YouTube", false),
@@ -42,6 +43,136 @@ fn count_entries(content: &str) -> usize {
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .count()
+}
+
+/// Normalizes a domain pattern to lowercase without leading `.` or `^`.
+pub fn normalize_domain(raw: &str) -> Option<String> {
+    let clean = raw
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('^')
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+/// Returns true if `domain` equals `excluded` or is a subdomain of `excluded`.
+/// Example: `encore.scdn.co` matches `scdn.co`, while `notscdn.co` does not.
+pub fn domain_matches_excluded(domain: &str, excluded: &str) -> bool {
+    let Some(a) = normalize_domain(domain) else {
+        return false;
+    };
+    let Some(b) = normalize_domain(excluded) else {
+        return false;
+    };
+    a == b || a.ends_with(&format!(".{b}"))
+}
+
+/// Reads normalized domain entries from any list file under `bin/lists/`.
+pub fn read_domain_entries(root: &Path, filename: &str) -> Vec<String> {
+    let path = lists_dir(root).join(filename);
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with('#')
+        })
+        .filter_map(normalize_domain)
+        .collect()
+}
+
+/// Removes entries from `bin/lists/list-auto.txt` that match any domain (or its subdomain)
+/// in `excluded_domains`. Preserves blank lines and `#`-comments; writes atomically.
+pub fn prune_auto_hostlist(root: &Path, excluded_domains: &[String]) -> Result<(usize, usize), String> {
+    let path = lists_dir(root).join("list-auto.txt");
+    if !path.exists() {
+        return Ok((0, 0));
+    }
+    let normalized_excl: Vec<String> = excluded_domains
+        .iter()
+        .filter_map(|d| normalize_domain(d))
+        .collect();
+    let content = fs::read_to_string(&path).map_err(|e| format!("read list-auto.txt: {e}"))?;
+    if normalized_excl.is_empty() {
+        return Ok((0, count_entries(&content)));
+    }
+
+    let mut kept_lines: Vec<String> = Vec::new();
+    let mut removed = 0usize;
+    for line in content.replace("\r\n", "\n").lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            kept_lines.push(line.to_string());
+            continue;
+        }
+        let is_excluded = normalize_domain(trimmed)
+            .map(|dom| {
+                normalized_excl
+                    .iter()
+                    .any(|ex| dom == *ex || dom.ends_with(&format!(".{ex}")))
+            })
+            .unwrap_or(false);
+        if is_excluded {
+            removed += 1;
+        } else {
+            kept_lines.push(line.to_string());
+        }
+    }
+
+    let final_text = if kept_lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", kept_lines.join("\n"))
+    };
+    let remaining = count_entries(&final_text);
+
+    if removed > 0 {
+        let tmp = path.with_extension("txt.tmp");
+        fs::write(&tmp, final_text.as_bytes())
+            .map_err(|e| format!("write temp list-auto.txt: {e}"))?;
+        fs::rename(&tmp, &path).map_err(|e| format!("replace list-auto.txt: {e}"))?;
+    }
+    Ok((removed, remaining))
+}
+
+/// Removes all domain entries from `bin/lists/list-auto.txt`, keeping `#`-comments intact.
+pub fn clear_auto_hostlist(root: &Path) -> Result<(usize, usize), String> {
+    let path = lists_dir(root).join("list-auto.txt");
+    if !path.exists() {
+        return Ok((0, 0));
+    }
+    let content = fs::read_to_string(&path).map_err(|e| format!("read list-auto.txt: {e}"))?;
+    let mut kept_lines: Vec<String> = Vec::new();
+    let mut removed = 0usize;
+    for line in content.replace("\r\n", "\n").lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            kept_lines.push(line.to_string());
+        } else {
+            removed += 1;
+        }
+    }
+    let final_text = if kept_lines.is_empty() {
+        "# zapret-lite: автоматически обнаруженные домены\n".to_string()
+    } else {
+        format!("{}\n", kept_lines.join("\n"))
+    };
+    if removed > 0 {
+        let tmp = path.with_extension("txt.tmp");
+        fs::write(&tmp, final_text.as_bytes())
+            .map_err(|e| format!("write temp list-auto.txt: {e}"))?;
+        fs::rename(&tmp, &path).map_err(|e| format!("replace list-auto.txt: {e}"))?;
+    }
+    Ok((removed, 0))
 }
 
 pub fn list_all(root: &Path) -> Vec<ListMeta> {
@@ -103,6 +234,51 @@ mod tests {
             read_list(&root, "list-exclude-user.txt").unwrap(),
             "# comment\nfoo.com\nbar.com\n"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_auto_hostlist_removes_exact_and_subdomains_preserving_comments() {
+        let root = std::env::temp_dir().join(format!(
+            "zapret_lite_prune_auto_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let initial = "\
+# zapret-lite auto list
+scdn.co
+encore.scdn.co
+.Sub.Spotify.COM
+notscdn.co
+clientconfig.akamai.steamstatic.com
+
+youtube.com
+";
+        write_list(&root, "list-auto.txt", initial).unwrap();
+        let excluded = vec![
+            "scdn.co".to_string(),
+            ".spotify.com".to_string(),
+            "^steamstatic.com".to_string(),
+        ];
+        let (removed, remaining) = prune_auto_hostlist(&root, &excluded).unwrap();
+        assert_eq!(removed, 4);
+        assert_eq!(remaining, 2);
+
+        let after = read_list(&root, "list-auto.txt").unwrap();
+        assert!(after.contains("# zapret-lite auto list"));
+        assert!(after.contains("notscdn.co"));
+        assert!(after.contains("youtube.com"));
+        assert!(!after.contains("encore.scdn.co"));
+        assert!(!after.contains("Spotify.COM"));
+        assert!(!after.contains("steamstatic.com"));
+
+        let (cleared, rem_after_clear) = clear_auto_hostlist(&root).unwrap();
+        assert_eq!(cleared, 2);
+        assert_eq!(rem_after_clear, 0);
+        let after_clear = read_list(&root, "list-auto.txt").unwrap();
+        assert!(after_clear.contains("# zapret-lite auto list"));
+        assert!(!after_clear.contains("youtube.com"));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -6,6 +6,15 @@ const DEEP_TARGET_BYTES: u64 = 48 * 1024;
 const DEEP_PASS_BYTES: u64 = 32 * 1024;
 const DEEP_DEADLINE: Duration = Duration::from_secs(10);
 
+/// Everyday non-blocked HTTPS endpoints used as AutoTune canaries to detect
+/// strategies that break normal services (e.g. via broad CDN IP filters).
+pub const CANARY_TARGETS: &[(&str, &str)] = &[
+    ("Cloudflare", "https://cp.cloudflare.com/generate_204"),
+    ("Steam Store", "https://store.steampowered.com/"),
+    ("Spotify", "https://open.spotify.com/"),
+    ("Fastly", "https://www.fastly.com/"),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProbeStatus {
@@ -54,6 +63,8 @@ pub struct DiagnosticsReport {
     pub malw_link: Option<ProbeMetric>,
     #[serde(default)]
     pub geohide: Option<ProbeMetric>,
+    #[serde(default)]
+    pub canaries: Vec<ProbeMetric>,
     pub timestamp_epoch: u64,
 }
 
@@ -86,6 +97,10 @@ pub struct StrategyProbeResult {
     pub telegram: Option<ProbeMetric>,
     #[serde(default)]
     pub twitter: Option<ProbeMetric>,
+    #[serde(default)]
+    pub canary_regressions: u32,
+    #[serde(default)]
+    pub canaries: Vec<ProbeMetric>,
     pub score: u32,
     pub average_ms: Option<u64>,
     pub error: Option<String>,
@@ -117,10 +132,19 @@ impl StrategyProbeResult {
         n
     }
 
-    /// Higher tuple is better: core (YT+DC) availability, total availability (YT+DC+TG+X),
-    /// count of truly Operational endpoints, then lowest average latency.
-    pub fn rank_key(&self) -> (u32, u32, u32, std::cmp::Reverse<u64>) {
+    /// Higher tuple is better: zero canary regressions first, then core (YT+DC) availability,
+    /// total availability (YT+DC+TG+X), count of truly Operational endpoints, then lowest latency.
+    pub fn rank_key(
+        &self,
+    ) -> (
+        std::cmp::Reverse<u32>,
+        u32,
+        u32,
+        u32,
+        std::cmp::Reverse<u64>,
+    ) {
         (
+            std::cmp::Reverse(self.canary_regressions),
             self.core_score(),
             self.score,
             self.operational_count(),
@@ -235,6 +259,98 @@ fn probe_url(agent: &ureq::Agent, name: &str, url: &str, deep_body: bool) -> Pro
     }
 }
 
+/// Canary probe semantics: any HTTP status (including 403/451 geo-block responses) proves
+/// TCP+TLS transport is intact (`Operational`). Only transport/TLS/timeout errors count as regression (`Blocked`).
+pub fn probe_canary(agent: &ureq::Agent, name: &str, url: &str) -> ProbeMetric {
+    let start = Instant::now();
+    let res = agent.get(url).call();
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+
+    match res {
+        Ok(resp) => {
+            let code = resp.status();
+            let message = if (200..400).contains(&code) {
+                format!("OK ({elapsed_ms} мс)")
+            } else {
+                format!("HTTP {code} (TLS OK, {elapsed_ms} мс)")
+            };
+            ProbeMetric {
+                target: name.to_string(),
+                status: ProbeStatus::Operational,
+                latency_ms: Some(elapsed_ms),
+                http_status: Some(code),
+                bytes_read: 0,
+                message,
+            }
+        }
+        Err(ureq::Error::Status(code, _)) => ProbeMetric {
+            target: name.to_string(),
+            status: ProbeStatus::Operational,
+            latency_ms: Some(elapsed_ms),
+            http_status: Some(code),
+            bytes_read: 0,
+            message: format!("HTTP {code} (TLS OK, {elapsed_ms} мс)"),
+        },
+        Err(e) => ProbeMetric {
+            target: name.to_string(),
+            status: ProbeStatus::Blocked,
+            latency_ms: None,
+            http_status: None,
+            bytes_read: 0,
+            message: format!("Регрессия ({e})"),
+        },
+    }
+}
+
+pub fn run_canary_probes(targets: &[(&'static str, &'static str)]) -> Vec<ProbeMetric> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let a = agent();
+    let handles: Vec<_> = targets
+        .iter()
+        .map(|&(name, url)| {
+            let ag = a.clone();
+            std::thread::spawn(move || probe_canary(&ag, name, url))
+        })
+        .collect();
+
+    handles
+        .into_iter()
+        .zip(targets.iter())
+        .map(|(h, &(name, _))| {
+            h.join().unwrap_or_else(|_| ProbeMetric {
+                target: name.into(),
+                status: ProbeStatus::Blocked,
+                latency_ms: None,
+                http_status: None,
+                bytes_read: 0,
+                message: "Поток канареечной проверки упал".into(),
+            })
+        })
+        .collect()
+}
+
+/// Runs a baseline canary check (with `winws` stopped) and returns:
+/// `(active_targets, skipped_target_names, all_baseline_metrics)`.
+pub fn run_canary_baseline() -> (
+    Vec<(&'static str, &'static str)>,
+    Vec<&'static str>,
+    Vec<ProbeMetric>,
+) {
+    let metrics = run_canary_probes(CANARY_TARGETS);
+    let mut active = Vec::new();
+    let mut skipped = Vec::new();
+    for (&target, metric) in CANARY_TARGETS.iter().zip(metrics.iter()) {
+        if metric.http_status.is_some() {
+            active.push(target);
+        } else {
+            skipped.push(target.0);
+        }
+    }
+    (active, skipped, metrics)
+}
+
 pub fn run_quick_health() -> (ProbeMetric, ProbeMetric) {
     let a = agent();
     let yt_a = a.clone();
@@ -314,6 +430,8 @@ pub fn run_full_diagnostics() -> DiagnosticsReport {
         })
         .collect();
 
+    let canary_handle = std::thread::spawn(|| run_canary_probes(CANARY_TARGETS));
+
     let mut results: Vec<ProbeMetric> = handles
         .into_iter()
         .map(|h| {
@@ -327,6 +445,8 @@ pub fn run_full_diagnostics() -> DiagnosticsReport {
             })
         })
         .collect();
+
+    let canaries = canary_handle.join().unwrap_or_default();
 
     let geohide = results.pop().unwrap();
     let malw_link = results.pop().unwrap();
@@ -346,6 +466,7 @@ pub fn run_full_diagnostics() -> DiagnosticsReport {
         cloudflare,
         malw_link: Some(malw_link),
         geohide: Some(geohide),
+        canaries,
         timestamp_epoch: now_epoch(),
     }
 }
@@ -388,8 +509,26 @@ mod tests {
     }
 
     #[test]
+    fn real_canary_probes_respond_over_https() {
+        let a = agent();
+        for &(name, url) in &[
+            ("Cloudflare", "https://cp.cloudflare.com/generate_204"),
+            ("Steam Store", "https://store.steampowered.com/"),
+            ("Fastly", "https://www.fastly.com/"),
+        ] {
+            let m = probe_canary(&a, name, url);
+            assert!(
+                m.http_status.is_some() && m.status == ProbeStatus::Operational,
+                "Expected real HTTPS transport response for canary {name} ({url}), got: {:?}",
+                m
+            );
+        }
+    }
+
+    #[test]
     fn pick_winner_prefers_availability_then_latency() {
         let mk = |id: &str,
+                  canary_regressions: u32,
                   yt: (ProbeStatus, Option<u64>),
                   dc: (ProbeStatus, Option<u64>),
                   tg: (ProbeStatus, Option<u64>),
@@ -404,6 +543,8 @@ mod tests {
                 discord: mk_metric("dc", dc.0, dc.1),
                 telegram: Some(mk_metric("tg", tg.0, tg.1)),
                 twitter: Some(mk_metric("x", tw.0, tw.1)),
+                canary_regressions,
+                canaries: Vec::new(),
                 score,
                 average_ms: avg,
                 error: None,
@@ -416,24 +557,41 @@ mod tests {
 
         // Full availability with lowest latency beats slower full availability and partial faster ones.
         let list = vec![
-            mk("partial_fast", ok(40), ok(40), ok(40), blk),
-            mk("full_slow", ok(400), ok(400), ok(400), ok(400)),
-            mk("full_fast", ok(150), ok(150), ok(150), ok(150)),
-            mk("no_yt_fast", blk, ok(50), ok(50), ok(50)),
+            mk("partial_fast", 0, ok(40), ok(40), ok(40), blk),
+            mk("full_slow", 0, ok(400), ok(400), ok(400), ok(400)),
+            mk("full_fast", 0, ok(150), ok(150), ok(150), ok(150)),
+            mk("no_yt_fast", 0, blk, ok(50), ok(50), ok(50)),
         ];
         assert_eq!(pick_winner(&list).unwrap().strategy_id, "full_fast");
 
+        // Zero canary regressions beats faster candidate with 1 regression.
+        let canary_pref = vec![
+            mk("fast_breaks_spotify", 1, ok(50), ok(50), ok(50), ok(50)),
+            mk("slower_clean", 0, ok(320), ok(320), ok(320), ok(320)),
+        ];
+        assert_eq!(
+            pick_winner(&canary_pref).unwrap().strategy_id,
+            "slower_clean"
+        );
+
+        // If all strategies regress canaries, least regressions wins.
+        let all_regress = vec![
+            mk("two_reg", 2, ok(50), ok(50), ok(50), ok(50)),
+            mk("one_reg", 1, ok(250), ok(250), ok(250), ok(250)),
+        ];
+        assert_eq!(pick_winner(&all_regress).unwrap().strategy_id, "one_reg");
+
         // Core YT+DC working beats broken YT even when total score ties.
         let core_tie = vec![
-            mk("broken_yt", blk, ok(50), ok(50), ok(50)),
-            mk("core_ok", ok(300), ok(300), ok(300), blk),
+            mk("broken_yt", 0, blk, ok(50), ok(50), ok(50)),
+            mk("core_ok", 0, ok(300), ok(300), ok(300), blk),
         ];
         assert_eq!(pick_winner(&core_tie).unwrap().strategy_id, "core_ok");
 
         // Truly Operational endpoint beats two Degraded endpoints with the same score.
         let deg_tie = vec![
-            mk("two_degraded", deg(80), deg(80), blk, blk),
-            mk("one_ok", ok(500), blk, blk, blk),
+            mk("two_degraded", 0, deg(80), deg(80), blk, blk),
+            mk("one_ok", 0, ok(500), blk, blk, blk),
         ];
         assert_eq!(pick_winner(&deg_tie).unwrap().strategy_id, "one_ok");
     }

@@ -59,12 +59,13 @@ foreach ($f in $baseLists) {
 [IO.File]::WriteAllText("$stageDir\bin\lists\list-general-user.txt", "domain.example.abc`n", $utf8NoBom)
 [IO.File]::WriteAllText("$stageDir\bin\lists\list-exclude-user.txt", "domain.example.abc`n", $utf8NoBom)
 [IO.File]::WriteAllText("$stageDir\bin\lists\ipset-exclude-user.txt", "203.0.113.113/32`n", $utf8NoBom)
+[IO.File]::WriteAllText("$stageDir\bin\lists\smarthosts-exclude-user.txt", "# Исключения доменов для SmartHosts (по одному на строку)`n", $utf8NoBom)
 $autoHeader = "# zapret-lite: автоматически обнаруженные домены`n# Строки можно добавлять и удалять вручную.`n"
 [IO.File]::WriteAllText("$stageDir\bin\lists\list-auto.txt", $autoHeader, $utf8NoBom)
 
 $defaultSettings = @"
 {
-  "split_tunnel_mode": "full",
+  "split_tunnel_mode": "domains_only",
   "game_filter_tcp": "1024-65535",
   "game_filter_udp": "1024-65535",
   "strategy_id": "flowseal-alt",
@@ -72,7 +73,8 @@ $defaultSettings = @"
   "notifications_enabled": true,
   "watchdog_enabled": true,
   "watchdog_interval_minutes": 15,
-  "auto_hostlist_enabled": true
+  "auto_hostlist_enabled": true,
+  "smart_hosts_enabled": true
 }
 "@
 [IO.File]::WriteAllText("$stageDir\configs\settings.json", $defaultSettings.Replace("`r`n", "`n") + "`n", $utf8NoBom)

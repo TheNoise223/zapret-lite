@@ -8,6 +8,8 @@
 /configs/settings.json
 /configs/smart_hosts_state.json
 /bin/lists/*-user.txt
+/bin/lists/presets-exclude-generated.txt
+/bin/lists/presets-ipset-exclude-generated.txt
 /bin/lists/list-auto.txt
 /bin/lists/*.bak*
 /zapret-lite.exe
