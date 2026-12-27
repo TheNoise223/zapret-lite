@@ -21,21 +21,49 @@ impl SplitTunnelMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+impl UpdateChannel {
+    pub const ALL: [Self; 2] = [Self::Stable, Self::Beta];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Стабильный (Stable)",
+            Self::Beta => "Бета (Pre-release)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Beta => "Beta",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HomeBlockId {
     Status,
     QuickStrategy,
     Probes,
+    Updates,
     Telemetry,
     MiniLogs,
 }
 
 impl HomeBlockId {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Status,
         Self::QuickStrategy,
         Self::Probes,
+        Self::Updates,
         Self::Telemetry,
         Self::MiniLogs,
     ];
@@ -45,6 +73,7 @@ impl HomeBlockId {
             Self::Status => "Статус и управление обходом",
             Self::QuickStrategy => "Быстрый выбор стратегии",
             Self::Probes => "Проверка доступности",
+            Self::Updates => "Обновления приложения",
             Self::Telemetry => "Техническая телеметрия",
             Self::MiniLogs => "Мини-логи службы",
         }
@@ -76,6 +105,11 @@ pub fn default_home_layout() -> Vec<HomeBlockConfig> {
             compact: false,
         },
         HomeBlockConfig {
+            id: HomeBlockId::Updates,
+            visible: true,
+            compact: true,
+        },
+        HomeBlockConfig {
             id: HomeBlockId::Telemetry,
             visible: true,
             compact: true,
@@ -103,6 +137,7 @@ pub struct Settings {
     pub youtube_throttle_enabled: bool,
     pub spotify_rpc_enabled: bool,
     pub spotify_rpc_client_id: String,
+    pub update_channel: UpdateChannel,
     #[serde(default = "default_home_layout")]
     pub home_layout: Vec<HomeBlockConfig>,
 }
@@ -122,6 +157,7 @@ impl Default for Settings {
             youtube_throttle_enabled: true,
             spotify_rpc_enabled: false,
             spotify_rpc_client_id: String::new(),
+            update_channel: UpdateChannel::Stable,
             home_layout: default_home_layout(),
         }
     }
@@ -281,6 +317,29 @@ mod tests {
         assert_eq!(loaded.strategy_id, "flowseal-alt11");
         assert_eq!(loaded.watchdog_interval_minutes, 1440);
         assert_eq!(loaded.game_filter_tcp, "1024-65535");
+        assert_eq!(loaded.update_channel, UpdateChannel::Stable);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_settings_get_default_update_channel_and_updates_block() {
+        let raw = r#"{
+            "strategy_id": "flowseal-alt",
+            "home_layout": [
+                { "id": "status", "visible": true, "compact": false },
+                { "id": "probes", "visible": true, "compact": false }
+            ]
+        }"#;
+        let loaded = serde_json::from_str::<Settings>(raw).unwrap().normalized();
+        assert_eq!(loaded.update_channel, UpdateChannel::Stable);
+        assert!(loaded
+            .home_layout
+            .iter()
+            .any(|b| b.id == HomeBlockId::Updates && b.visible));
+        assert_eq!(loaded.home_layout.len(), HomeBlockId::ALL.len());
+
+        let mut beta = loaded.clone();
+        beta.update_channel = UpdateChannel::Beta;
+        assert!(!loaded.engine_affecting_diff(&beta));
     }
 }
