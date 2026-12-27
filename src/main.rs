@@ -7,7 +7,9 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Stroke, Vec2,
 };
 
-use zapret_lite::config::{default_home_layout, HomeBlockId, Settings, SplitTunnelMode};
+use zapret_lite::config::{
+    default_home_layout, HomeBlockId, Settings, SplitTunnelMode, UpdateChannel,
+};
 use zapret_lite::ipc::{is_daemon_alive, send_request, Request, Response, StatusPayload};
 use zapret_lite::lists::ListMeta;
 use zapret_lite::probes::{DiagnosticsReport, ProbeMetric, ProbeStatus, StrategyProbeResult};
@@ -47,7 +49,10 @@ enum WorkerCmd {
     SetAutostart(bool),
     ShutdownDaemon,
     SetLogsPolling(bool),
-    CheckAppUpdate { silent: bool },
+    CheckAppUpdate {
+        silent: bool,
+        channel: UpdateChannel,
+    },
     InstallAppUpdate(String),
 }
 
@@ -72,6 +77,11 @@ enum WorkerEvent {
     Toast(String, bool),
     UpdateChecked {
         info: UpdateInfo,
+        silent: bool,
+    },
+    UpdateCheckError {
+        error: String,
+        channel: UpdateChannel,
         silent: bool,
     },
     DaemonShutdown,
@@ -372,17 +382,22 @@ fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEvent>
                         send_ev(WorkerEvent::DaemonShutdown);
                         break;
                     }
-                    WorkerCmd::CheckAppUpdate { silent } => {
+                    WorkerCmd::CheckAppUpdate { silent, channel } => {
                         if !silent {
                             send_ev(WorkerEvent::Busy(true));
                         }
-                        match check_for_update() {
+                        match check_for_update(channel) {
                             Ok(info) => {
                                 send_ev(WorkerEvent::UpdateChecked { info, silent });
                             }
-                            Err(e) => {
+                            Err(error) => {
+                                send_ev(WorkerEvent::UpdateCheckError {
+                                    error: error.clone(),
+                                    channel,
+                                    silent,
+                                });
                                 if !silent {
-                                    send_ev(WorkerEvent::Toast(e, true));
+                                    send_ev(WorkerEvent::Toast(error, true));
                                 }
                             }
                         }
@@ -496,6 +511,9 @@ struct ZapretApp {
     logs: Vec<String>,
     log_filter: String,
     update_info: Option<UpdateInfo>,
+    update_checking: bool,
+    update_error: Option<String>,
+    initial_update_checked: bool,
     home_edit_mode: bool,
     daemon_gone: bool,
 }
@@ -508,7 +526,6 @@ impl ZapretApp {
         let _ = tx.send(WorkerCmd::LoadStrategies);
         let _ = tx.send(WorkerCmd::LoadListMeta);
         let _ = tx.send(WorkerCmd::ReadList("list-exclude-user.txt".into()));
-        let _ = tx.send(WorkerCmd::CheckAppUpdate { silent: true });
 
         Self {
             tx,
@@ -533,9 +550,37 @@ impl ZapretApp {
             logs: Vec::new(),
             log_filter: String::new(),
             update_info: None,
+            update_checking: false,
+            update_error: None,
+            initial_update_checked: false,
             home_edit_mode: false,
             daemon_gone: false,
         }
+    }
+
+    fn request_update_check(&mut self, channel: UpdateChannel, silent: bool) {
+        self.update_checking = true;
+        self.update_error = None;
+        let _ = self
+            .tx
+            .send(WorkerCmd::CheckAppUpdate { silent, channel });
+    }
+
+    fn set_update_channel(&mut self, channel: UpdateChannel) {
+        if self.draft_settings.update_channel == channel {
+            return;
+        }
+        self.draft_settings.update_channel = channel;
+        self.update_info = None;
+        self.update_error = None;
+        let mut updated = self
+            .status
+            .as_ref()
+            .map(|s| s.settings.clone())
+            .unwrap_or_else(|| self.draft_settings.clone());
+        updated.update_channel = channel;
+        let _ = self.tx.send(WorkerCmd::SaveSettings(updated));
+        self.request_update_check(channel, false);
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -547,6 +592,10 @@ impl ZapretApp {
                     }
                     if self.probe.is_none() {
                         self.probe = st.last_probe.clone();
+                    }
+                    if !self.initial_update_checked {
+                        self.initial_update_checked = true;
+                        self.request_update_check(st.settings.update_channel, true);
                     }
                     self.status = Some(st);
                 }
@@ -585,6 +634,11 @@ impl ZapretApp {
                 }
                 WorkerEvent::Busy(b) => self.busy = b,
                 WorkerEvent::UpdateChecked { info, silent } => {
+                    if info.channel != self.draft_settings.update_channel {
+                        continue;
+                    }
+                    self.update_checking = false;
+                    self.update_error = None;
                     if info.is_update_available {
                         self.toast = Some((
                             format!("Доступно обновление: {}", info.latest_tag),
@@ -593,12 +647,29 @@ impl ZapretApp {
                         ));
                     } else if !silent {
                         self.toast = Some((
-                            format!("Установлена актуальная версия ({})", info.current_version),
+                            format!(
+                                "Установлена актуальная версия ({}, канал: {})",
+                                info.current_version,
+                                info.channel.short_label()
+                            ),
                             false,
                             Instant::now(),
                         ));
                     }
                     self.update_info = Some(info);
+                }
+                WorkerEvent::UpdateCheckError {
+                    error,
+                    channel,
+                    silent,
+                } => {
+                    if channel != self.draft_settings.update_channel {
+                        continue;
+                    }
+                    self.update_checking = false;
+                    if !silent {
+                        self.update_error = Some(error);
+                    }
                 }
                 WorkerEvent::DaemonShutdown => {
                     self.daemon_gone = true;
@@ -1083,6 +1154,11 @@ impl ZapretApp {
                                     }
                                 }
                             });
+                    });
+                }
+                HomeBlockId::Updates => {
+                    Self::card(ui, |ui| {
+                        self.render_updates_section(ui, "home_update_channel", block.compact);
                     });
                 }
                 HomeBlockId::Telemetry => {
@@ -1983,58 +2059,240 @@ impl ZapretApp {
 
         ui.add_space(10.0);
         Self::card(ui, |ui| {
+            self.render_updates_section(ui, "settings_update_channel", false);
+        });
+    }
+
+    fn render_updates_section(&mut self, ui: &mut egui::Ui, combo_id: &str, compact: bool) {
+        let mut selected_channel = self.draft_settings.update_channel;
+        let mut channel_changed = false;
+        let mut check_clicked = false;
+        let mut install_url: Option<String> = None;
+
+        let active_info = self
+            .update_info
+            .as_ref()
+            .filter(|i| i.channel == selected_channel)
+            .cloned();
+
+        if compact {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Обновления").strong());
+                ui.label(
+                    RichText::new(format!("v{CURRENT_VERSION}"))
+                        .size(12.0)
+                        .weak(),
+                );
+                if self.update_checking {
+                    ui.colored_label(Color32::from_rgb(245, 158, 11), "Проверка...");
+                } else if let Some(info) = &active_info {
+                    if info.is_update_available {
+                        let tag_label = if info.is_prerelease {
+                            format!("Доступно: {} (beta)", info.latest_tag)
+                        } else {
+                            format!("Доступно: {}", info.latest_tag)
+                        };
+                        ui.colored_label(Color32::from_rgb(34, 197, 94), tag_label);
+                    } else {
+                        ui.label(RichText::new("Актуально").size(12.0).weak());
+                    }
+                } else if self.update_error.is_some() {
+                    ui.colored_label(Color32::from_rgb(248, 113, 113), "Ошибка");
+                } else {
+                    ui.label(RichText::new("Не проверялось").size(12.0).weak());
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !self.busy && !self.update_checking,
+                            egui::Button::new("Проверить"),
+                        )
+                        .clicked()
+                    {
+                        check_clicked = true;
+                    }
+                    egui::ComboBox::from_id_salt(combo_id)
+                        .selected_text(selected_channel.short_label())
+                        .width(78.0)
+                        .show_ui(ui, |ui| {
+                            for ch in UpdateChannel::ALL {
+                                if ui
+                                    .selectable_value(&mut selected_channel, ch, ch.label())
+                                    .changed()
+                                {
+                                    channel_changed = true;
+                                }
+                            }
+                        });
+                });
+            });
+
+            if let Some(info) = &active_info {
+                if info.is_update_available {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(url) = &info.download_url {
+                            if ui
+                                .add_enabled(
+                                    !self.busy,
+                                    egui::Button::new(format!(
+                                        "Скачать и установить {}",
+                                        info.latest_tag
+                                    )),
+                                )
+                                .clicked()
+                            {
+                                install_url = Some(url.clone());
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("Установщик не найден в релизе —")
+                                    .small()
+                                    .color(Color32::from_rgb(245, 158, 11)),
+                            );
+                            ui.hyperlink_to("открыть релиз", &info.release_url);
+                        }
+                    });
+                }
+            } else if let Some(err) = &self.update_error {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(err)
+                            .small()
+                            .color(Color32::from_rgb(248, 113, 113)),
+                    )
+                    .wrap(),
+                );
+            }
+        } else {
             ui.label(
                 RichText::new("Обновления приложения (GitHub Releases)")
                     .size(15.0)
                     .strong(),
             );
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Текущая версия: v{CURRENT_VERSION}"));
+                ui.add_space(8.0);
+                ui.label("Канал:");
+                egui::ComboBox::from_id_salt(combo_id)
+                    .selected_text(selected_channel.label())
+                    .width(165.0)
+                    .show_ui(ui, |ui| {
+                        for ch in UpdateChannel::ALL {
+                            if ui
+                                .selectable_value(&mut selected_channel, ch, ch.label())
+                                .changed()
+                            {
+                                channel_changed = true;
+                            }
+                        }
+                    });
                 if ui
-                    .add_enabled(!self.busy, egui::Button::new("Проверить обновления"))
+                    .add_enabled(
+                        !self.busy && !self.update_checking,
+                        egui::Button::new("Проверить обновления"),
+                    )
                     .clicked()
                 {
-                    let _ = self.tx.send(WorkerCmd::CheckAppUpdate { silent: false });
+                    check_clicked = true;
                 }
             });
-            if let Some(info) = self.update_info.clone() {
-                ui.add_space(6.0);
+            ui.add_space(6.0);
+            if self.update_checking {
+                ui.colored_label(
+                    Color32::from_rgb(245, 158, 11),
+                    format!(
+                        "Проверка обновлений на GitHub (канал: {})...",
+                        selected_channel.label()
+                    ),
+                );
+            } else if let Some(info) = &active_info {
                 if info.is_update_available {
+                    let badge = if info.is_prerelease {
+                        " (pre-release)"
+                    } else {
+                        ""
+                    };
                     ui.colored_label(
                         Color32::from_rgb(34, 197, 94),
-                        format!("Доступна новая версия: {}", info.latest_tag),
+                        format!("Доступна новая версия: {}{badge}", info.latest_tag),
                     );
                     ui.add_space(4.0);
-                    if let Some(url) = info.download_url {
-                        if ui
-                            .add_enabled(
-                                !self.busy,
-                                egui::Button::new(format!("Скачать и установить {}", info.latest_tag)),
-                            )
-                            .clicked()
-                        {
-                            let _ = self.tx.send(WorkerCmd::InstallAppUpdate(url));
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(url) = &info.download_url {
+                            if ui
+                                .add_enabled(
+                                    !self.busy,
+                                    egui::Button::new(format!(
+                                        "Скачать и установить {}",
+                                        info.latest_tag
+                                    )),
+                                )
+                                .clicked()
+                            {
+                                install_url = Some(url.clone());
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("В релизе не найден zapret-lite-setup.exe —")
+                                    .small()
+                                    .color(Color32::from_rgb(245, 158, 11)),
+                            );
                         }
-                    } else {
-                        ui.label(
-                            RichText::new("В релизе не найден zapret-lite-setup.exe — откройте страницу релиза вручную.")
-                                .small()
-                                .color(Color32::from_rgb(245, 158, 11)),
-                        );
+                        ui.hyperlink_to("Страница релиза", &info.release_url);
+                    });
+                    let notes = info.release_notes.trim();
+                    if !notes.is_empty() {
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new("Что нового")
+                            .id_salt(format!("{combo_id}_notes"))
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(RichText::new(notes).small()).wrap());
+                            });
                     }
                 } else {
-                    ui.label(
-                        RichText::new(format!(
-                            "Установлена актуальная версия (последний релиз: {}).",
-                            info.latest_tag
-                        ))
-                        .small()
-                        .weak(),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Установлена актуальная версия (последний релиз: {}, канал: {}).",
+                                info.latest_tag,
+                                info.channel.label()
+                            ))
+                            .small()
+                            .weak(),
+                        )
+                        .wrap(),
                     );
                 }
+            } else if let Some(err) = &self.update_error {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(err)
+                            .small()
+                            .color(Color32::from_rgb(248, 113, 113)),
+                    )
+                    .wrap(),
+                );
+            } else {
+                ui.label(
+                    RichText::new("Нажмите «Проверить обновления», чтобы запросить релизы GitHub.")
+                        .small()
+                        .weak(),
+                );
             }
-        });
+        }
+
+        if channel_changed {
+            self.set_update_channel(selected_channel);
+        } else if check_clicked {
+            self.request_update_check(selected_channel, false);
+        } else if let Some(url) = install_url {
+            let _ = self.tx.send(WorkerCmd::InstallAppUpdate(url));
+        }
     }
 
     fn render_logs(&mut self, ui: &mut egui::Ui) {
