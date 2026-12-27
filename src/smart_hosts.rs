@@ -29,10 +29,12 @@ pub struct SmartHostsState {
     pub last_any_ok_epoch: u64,
     pub last_check_epoch: u64,
     pub entries_count: usize,
+    pub filtered_count: usize,
     pub youtube_throttle_active: bool,
     pub youtube_blocked_count: usize,
     pub status_text: String,
     pub youtube_status_text: String,
+    pub external_hosts_warnings: Vec<String>,
 }
 
 fn now_epoch() -> u64 {
@@ -242,12 +244,146 @@ fn apply_hosts_sections(
     Ok(())
 }
 
-/// Runs SmartHosts auto-detection (MALW.link + GeoHide) and applies YouTubeThrottle
-/// (127.0.0.2 blocks for throttled googlevideo CDN nodes) into Windows hosts.
-pub fn refresh_all(root: &Path, youtube_throttle_enabled: bool) -> SmartHostsState {
+/// Scans Windows `hosts` text outside zapret-lite managed sections (`SmartHosts` and
+/// `YouTubeThrottle`) for active entries matching any domain (or subdomain) in `watched_domains`.
+/// Never modifies or deletes anything — purely read-only diagnostics.
+pub fn detect_external_hosts_conflicts(
+    hosts_text: &str,
+    watched_domains: &[String],
+) -> Vec<String> {
+    if watched_domains.is_empty() {
+        return Vec::new();
+    }
+    let normalized_watched: Vec<String> = watched_domains
+        .iter()
+        .filter_map(|d| crate::lists::normalize_domain(d))
+        .collect();
+    if normalized_watched.is_empty() {
+        return Vec::new();
+    }
+
+    let mut conflicts = Vec::new();
+    let mut seen = HashSet::new();
+    let mut inside_smart = false;
+    let mut inside_yt = false;
+
+    for line in hosts_text.lines() {
+        let trimmed = line.trim();
+        if trimmed == SMART_START {
+            inside_smart = true;
+            continue;
+        }
+        if trimmed == SMART_END {
+            inside_smart = false;
+            continue;
+        }
+        if trimmed == YT_START {
+            inside_yt = true;
+            continue;
+        }
+        if trimmed == YT_END {
+            inside_yt = false;
+            continue;
+        }
+        if inside_smart || inside_yt {
+            continue;
+        }
+
+        let clean = trimmed.split('#').next().unwrap_or("").trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let mut parts = clean.split_whitespace();
+        let Some(ip_str) = parts.next() else {
+            continue;
+        };
+        if ip_str.parse::<IpAddr>().is_err() {
+            continue;
+        }
+        for domain in parts {
+            let Some(dom) = crate::lists::normalize_domain(domain) else {
+                continue;
+            };
+            if normalized_watched
+                .iter()
+                .any(|w| dom == *w || dom.ends_with(&format!(".{w}")))
+            {
+                let item = format!("{ip_str} {dom}");
+                if seen.insert(item.clone()) {
+                    conflicts.push(item);
+                }
+            }
+        }
+    }
+
+    conflicts
+}
+
+/// Reads the live Windows `hosts` file and returns any external conflicts for `watched_domains`.
+pub fn scan_external_hosts_conflicts(watched_domains: &[String]) -> Vec<String> {
+    let Ok(existing) = fs::read_to_string(windows_hosts_path()) else {
+        return Vec::new();
+    };
+    detect_external_hosts_conflicts(&existing, watched_domains)
+}
+
+/// Filters `(ip, domain)` entries removing any domain (or subdomain) listed in `excluded_domains`.
+pub fn filter_hosts_entries(
+    entries: Vec<(String, String)>,
+    excluded_domains: &[String],
+) -> (Vec<(String, String)>, usize) {
+    if excluded_domains.is_empty() {
+        return (entries, 0);
+    }
+    let normalized_excl: Vec<String> = excluded_domains
+        .iter()
+        .filter_map(|d| crate::lists::normalize_domain(d))
+        .collect();
+    if normalized_excl.is_empty() {
+        return (entries, 0);
+    }
+
+    let mut kept = Vec::with_capacity(entries.len());
+    let mut filtered = 0usize;
+    for (ip, dom) in entries {
+        let excluded = normalized_excl
+            .iter()
+            .any(|ex| dom == *ex || dom.ends_with(&format!(".{ex}")));
+        if excluded {
+            filtered += 1;
+        } else {
+            kept.push((ip, dom));
+        }
+    }
+    (kept, filtered)
+}
+
+/// Runs SmartHosts (MALW.link + GeoHide, when enabled) with domain exclusions and applies
+/// YouTubeThrottle (127.0.0.2 blocks for throttled googlevideo CDN nodes) into Windows hosts.
+pub fn refresh_all(
+    root: &Path,
+    smart_hosts_enabled: bool,
+    youtube_throttle_enabled: bool,
+    excluded_domains: &[String],
+    watched_conflict_domains: &[String],
+) -> SmartHostsState {
     let mut st = load_state(root);
     let now = now_epoch();
     st.last_check_epoch = now;
+    st.external_hosts_warnings = scan_external_hosts_conflicts(watched_conflict_domains);
+
+    if !smart_hosts_enabled {
+        st.active = false;
+        st.entries_count = 0;
+        st.filtered_count = 0;
+        st.status_text = "Отключён пользователем".to_string();
+        let yt_section = build_youtube_section(root, youtube_throttle_enabled, &mut st);
+        if let Err(err) = apply_hosts_sections(None, yt_section.as_deref()) {
+            st.status_text = format!("Ошибка hosts: {err}");
+        }
+        save_state(root, &st);
+        return st;
+    }
 
     let malw_handle = std::thread::spawn(|| fetch_source(MALW_HOSTS_URL));
     let geo_handle = std::thread::spawn(|| fetch_source(GEOHIDE_HOSTS_URL));
@@ -260,48 +396,66 @@ pub fn refresh_all(root: &Path, youtube_throttle_enabled: bool) -> SmartHostsSta
     st.malw_ok = malw.is_ok();
     st.geohide_ok = geohide.is_ok();
 
-    let mut merged = Vec::new();
+    let mut raw_merged = Vec::new();
     let mut seen = HashSet::new();
     for src in [malw.ok(), geohide.ok()].into_iter().flatten() {
         for (ip, dom) in src {
             if seen.insert(dom.clone()) {
-                merged.push(format!("{ip} {dom}"));
+                raw_merged.push((ip, dom));
             }
         }
     }
 
-    let smart_section = if !merged.is_empty() {
+    let fetched_any = !raw_merged.is_empty();
+    let (filtered_entries, filtered_count) = filter_hosts_entries(raw_merged, excluded_domains);
+    let merged: Vec<String> = filtered_entries
+        .into_iter()
+        .map(|(ip, dom)| format!("{ip} {dom}"))
+        .collect();
+
+    let smart_section = if fetched_any {
         st.last_any_ok_epoch = now;
-        st.active = true;
+        st.active = !merged.is_empty();
         st.entries_count = merged.len();
+        st.filtered_count = filtered_count;
         let src_label = match (st.malw_ok, st.geohide_ok) {
             (true, true) => "MALW.link + GeoHide",
             (true, false) => "MALW.link",
             (false, true) => "GeoHide",
             (false, false) => "нет",
         };
-        st.status_text = format!("Активен ({src_label}, {} записей)", st.entries_count);
-        Some(merged.join("\r\n"))
+        st.status_text = if filtered_count > 0 {
+            format!(
+                "Активен ({src_label}, {} записей, исключено {})",
+                st.entries_count, filtered_count
+            )
+        } else {
+            format!("Активен ({src_label}, {} записей)", st.entries_count)
+        };
+        if merged.is_empty() {
+            None
+        } else {
+            Some(merged.join("\r\n"))
+        }
     } else if should_disable_smart_hosts(now, st.last_any_ok_epoch) {
         st.active = false;
         st.entries_count = 0;
+        st.filtered_count = 0;
         st.status_text = "Отключён (источники недоступны >3 дн.)".to_string();
         None
     } else {
         st.status_text = "Источники временно недоступны (кэш)".to_string();
         // Keep existing section until 3-day threshold expires
-        return {
-            let yt_section = build_youtube_section(root, youtube_throttle_enabled, &mut st);
-            if let Ok(existing) = fs::read_to_string(windows_hosts_path()) {
-                let updated =
-                    upsert_hosts_section(&existing, YT_START, YT_END, yt_section.as_deref());
-                if updated != existing {
-                    let _ = fs::write(windows_hosts_path(), updated);
-                }
+        let yt_section = build_youtube_section(root, youtube_throttle_enabled, &mut st);
+        if let Ok(existing) = fs::read_to_string(windows_hosts_path()) {
+            let updated =
+                upsert_hosts_section(&existing, YT_START, YT_END, yt_section.as_deref());
+            if updated != existing {
+                let _ = fs::write(windows_hosts_path(), updated);
             }
-            save_state(root, &st);
-            st
-        };
+        }
+        save_state(root, &st);
+        return st;
     };
 
     let yt_section = build_youtube_section(root, youtube_throttle_enabled, &mut st);
@@ -382,5 +536,70 @@ mod tests {
         assert!(should_disable_smart_hosts(now, 0));
         assert!(!should_disable_smart_hosts(now, now - 3600));
         assert!(should_disable_smart_hosts(now, now - SMART_HOSTS_STALE_SECS - 1));
+    }
+
+    #[test]
+    fn filter_hosts_entries_excludes_domains_and_subdomains() {
+        let entries = vec![
+            ("1.1.1.1".into(), "spotify.com".into()),
+            ("1.1.1.1".into(), "open.spotify.com".into()),
+            ("1.1.1.1".into(), "notspotify.com".into()),
+            ("2.2.2.2".into(), "chatgpt.com".into()),
+        ];
+        let excl = vec!["spotify.com".into()];
+        let (kept, filtered) = filter_hosts_entries(entries, &excl);
+        assert_eq!(filtered, 2);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().any(|(_, d)| d == "notspotify.com"));
+        assert!(kept.iter().any(|(_, d)| d == "chatgpt.com"));
+    }
+
+    #[test]
+    fn disabling_smart_hosts_preserves_youtube_throttle_and_user_lines() {
+        let orig = "\
+127.0.0.1 localhost\r\n\
+192.168.1.5 my.nas\r\n\r\n\
+# >>> zapret-lite SmartHosts >>>\r\n\
+1.2.3.4 chatgpt.com\r\n\
+# <<< zapret-lite SmartHosts <<<\r\n\r\n\
+# >>> zapret-lite YouTubeThrottle >>>\r\n\
+127.0.0.2 rr1.googlevideo.com\r\n\
+# <<< zapret-lite YouTubeThrottle <<<\r\n";
+
+        let after_smart_removed = upsert_hosts_section(orig, SMART_START, SMART_END, None);
+        assert!(!after_smart_removed.contains(SMART_START));
+        assert!(!after_smart_removed.contains("chatgpt.com"));
+        assert!(after_smart_removed.contains(YT_START));
+        assert!(after_smart_removed.contains("rr1.googlevideo.com"));
+        assert!(after_smart_removed.contains("192.168.1.5 my.nas"));
+    }
+
+    #[test]
+    fn detect_external_hosts_conflicts_finds_only_unmanaged_active_entries() {
+        let hosts = "\
+# 217.60.179.6 commented.spotify.com
+127.0.0.1 localhost
+217.60.179.6 open.spotify.com api.spotify.com
+217.60.179.6 encore.scdn.co # inline comment
+217.60.179.6 notspotify.com
+
+# >>> zapret-lite SmartHosts >>>
+10.0.0.1 spclient.wg.spotify.com
+# <<< zapret-lite SmartHosts <<<
+
+# >>> zapret-lite YouTubeThrottle >>>
+127.0.0.2 rr1.googlevideo.com
+# <<< zapret-lite YouTubeThrottle <<<
+";
+        let watched = vec!["spotify.com".into(), "scdn.co".into()];
+        let found = detect_external_hosts_conflicts(hosts, &watched);
+        assert_eq!(
+            found,
+            vec![
+                "217.60.179.6 open.spotify.com",
+                "217.60.179.6 api.spotify.com",
+                "217.60.179.6 encore.scdn.co",
+            ]
+        );
     }
 }

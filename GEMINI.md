@@ -4,7 +4,7 @@
 
 ## 1. GitHub и релизный цикл
 
-- **Репозиторий:** `TheNoise223/zapret-lite` (форк `mqclass/zapret2-gui`, `upstream` указывает на `https://github.com/mqclass/zapret2-gui.git`).
+- **Репозиторий:** `TheNoise223/zapret-lite` (форк `mqclass/zapret2-gui`, remote `mqclass` указывает на `https://github.com/mqclass/zapret2-gui.git` — переименован из `upstream`, чтобы вкладка PR в T3 Code работала с `origin`).
 - **Версия:** `1.8.1` (`Cargo.toml`), текущий релиз: `v1.8.1-lite` (приложен статический установщик `dist/zapret-lite-setup.exe`; установщик останавливает и выгружает драйвер `WinDivert`/`WinDivert14` и пропускает побайтно идентичные файлы, чтобы не падать с `os error 32` на `WinDivert64.sys`).
 - **Авторство ИИ и release notes:** в [README.md](README.md) и описаниях релизов обязательно сохранять явное примечание `AI-Assisted / Vibe-Coded Project` со ссылками на `mqclass/zapret2-gui` и `bol-van/zapret2`. **Не добавлять** в описания релизов секцию/пункты про тесты.
 - **Защита репозитория (Rulesets):**
@@ -23,11 +23,24 @@
 - При установке скачивает `zapret-lite-setup.exe` в `%TEMP%\zapret-lite-update-setup.exe`, проверяет размер (>512 КБ) и PE-заголовок `MZ`, отправляет `Request::Shutdown` текущей службе и запускает установщик.
 - В GUI (`src/main.rs`): тихая проверка при получении первого статуса службы (учитывает сохранённый канал), общий блок обновлений с выбором канала, индикацией статуса/ошибки, ссылкой на релиз и предпросмотром `release_notes` — доступен и на вкладке «Главное», и во вкладке «Настройки».
 
-### `src/smart_hosts.rs` — SmartHosts (авто) и YouTubeThrottle
+### `src/smart_hosts.rs` — SmartHosts, YouTubeThrottle и детектор внешних конфликтов `hosts`
 - **YouTubeThrottle:** включён по умолчанию (`Settings.youtube_throttle_enabled = true`), переключатель в «Настройках». Берёт список замедленных CDN-нод `googlevideo.com` из `bin/lists/youtube-bad-nodes.txt` и записывает их на `127.0.0.2` в помеченную секцию `# >>> zapret-lite YouTubeThrottle >>>` системного `hosts`.
-- **SmartHosts:** работает **только в авто-режиме** (без ручного тогла, с индикацией статуса в UI). Параллельно опрашивает `MALW.link` и `GeoHide` (таймаут 5 с), объединяет валидные записи в помеченную секцию `# >>> zapret-lite SmartHosts >>>` (делает одноразовый бэкап `hosts.zapret-lite.bak`, личные записи пользователя не трогает). Если оба источника не отвечают более 3 дней (`SMART_HOSTS_STALE_SECS`), секция автоматически удаляется.
-- `scripts/build_dist.ps1` и `scripts/verify_release.ps1` включают `bin/lists/youtube-bad-nodes.txt` в базовые списки дистрибутива (`$baseLists`).
-- Состояние сохраняется в `configs/smart_hosts_state.json`, передаётся в GUI через `StatusPayload` (`smart_hosts_active`, `smart_hosts_status`, `youtube_throttle_status`).
+- **SmartHosts:** управляется переключателем `Settings.smart_hosts_enabled` (по умолчанию `true`) и поддерживает исключения доменов из пресетов (`exclude_smart_hosts`) и пользовательского файла `bin/lists/smarthosts-exclude-user.txt` (редактируется на вкладке «Списки»). При отключении удаляется только секция `# >>> zapret-lite SmartHosts >>>`, без перезапуска `winws` и без затрагивания `YouTubeThrottle` и пользовательских строк. Если оба источника (`MALW.link` и `GeoHide`) не отвечают более 3 дней (`SMART_HOSTS_STALE_SECS`), секция автоматически удаляется.
+- **Детектор внешних конфликтов `hosts`:** `detect_external_hosts_conflicts()` проверяет активные записи вне секций `zapret-lite`, пересекающиеся с доменами включённых пресетов исключений, и выводит предупреждение через `StatusPayload.external_hosts_warnings` (ничего не удаляет автоматически).
+- `scripts/build_dist.ps1` и `scripts/verify_release.ps1` включают `bin/lists/youtube-bad-nodes.txt` в базовые списки и запрещают утечку пользовательских и генерируемых (`presets-*-generated.txt`) списков в `dist/`.
+- Состояние сохраняется в `configs/smart_hosts_state.json`, передаётся в GUI через `StatusPayload` (`smart_hosts_active`, `smart_hosts_status`, `youtube_throttle_status`, `external_hosts_warnings`).
+
+### `src/exclusions.rs`, `src/strategies.rs`, `src/lists.rs` и `src/probes.rs` — защита от побочек (Фазы 1–2)
+- **Нормализация аргументов (`normalize_engine_args` в `build_command`):** гарантирует для всех 6 встроенных и 99 реестровых стратегий наличие `--hostlist-exclude` и `--ipset-exclude` (включая `presets-*-generated.txt` и шаблоны `winws2` `--template=i`/`--template=h` без дублирования), а также жёсткий `--filter-l7=discord,stun` на всех Discord UDP-блоках (`19294`) без слепого `--dpi-desync-any-protocol=1`/`--payload=all`.
+- **Режим фильтрации (`SplitTunnelMode`):** 4 режима — `Strict`, `DomainsOnly` (`#[default]` для новых установок, вырезает `ipset-all.txt` и игровые порты, сохраняя доменные списки и Discord), `Full` и `GameMode`. Существующие `settings.json` с сохранённым `full` не сбрасываются.
+- **Пресеты исключений (`src/exclusions.rs`):** `spotify` (по умолчанию `exclude_winws = true`, `exclude_smart_hosts = false`), `steam`, `game_launchers`, `ru_services`, `office_calls`. Синхронизируются атомарно в `bin/lists/presets-exclude-generated.txt` и `bin/lists/presets-ipset-exclude-generated.txt` (оба в `.gitignore`).
+- **Гигиена авто-списка (`src/lists.rs`):** `prune_auto_hostlist()` и `clear_auto_hostlist()` очищают `bin/lists/list-auto.txt` от доменов/поддоменов из исключений при сохранении `list-exclude-user.txt`, переключении пресетов, старте службы и по кнопкам в «Списках» (`Request::PruneAutoList` / `Request::ClearAutoList`).
+- **Канареечные проверки в `AutoTune` (`src/probes.rs`):** baseline-замер `Cloudflare`, `Steam Store`, `Spotify`, `Fastly` при остановленном движке, параллельный прогон активных канареек на каждом кандидате (`http_status.is_some()` = транспорт OK) и приоритет минимального числа `canary_regressions` в `StrategyProbeResult::rank_key()`. `watchdog` канарейки не использует.
+
+### `src/app_split.rs` — user-mode фильтрация по программам (`AppSplitMode`, Фаза 3)
+- **Модель данных (`Settings.app_split_mode`, `Settings.app_split_apps`):** ортогональна `SplitTunnelMode`. Три режима: `All` (по умолчанию; WinDivert-гейт не открывается, нулевой оверхед), `ExcludeSelected` (выбранные `.exe` + `exe_names` включённых пресетов исключений идут напрямую мимо `winws`), `OnlySelected` (обход применяется только к выбранным `.exe`).
+- **Механизм (Dual-Priority Gate поверх `bin/WinDivert.dll`):** динамическая загрузка `WinDivert.dll` и `iphlpapi.dll`; отслеживание сокетов через `GetExtendedTcpTable`/`GetExtendedUdpTable` + `WINDIVERT_LAYER_SOCKET` + `WINDIVERT_LAYER_FLOW` (с защитой от перезаписи `PID > 4` системным `PID <= 4`); перехват только портов активной стратегии на `priority = +1000`, отвод мимо `winws`/`winws2` (`priority = 0`) через `WINDIVERT_FLAG_SEND_ONLY` на `priority = -1000` без хака `Impostor` и декремента TTL.
+- **IPC и GUI:** `Request::ListRunningApps` → `Response::RunningApps`, поля `StatusPayload.app_split_active` / `app_split_status`, карточка «Фильтрация по программам» на вкладке «Настройки» (ручной ввод `.exe` и выбор из запущенных процессов). Жизненный цикл привязан к `Supervisor::start()` (старт гейта до `winws`) и `Supervisor::stop()` (гарантированное освобождение handle до `RepairDriver`/`Shutdown`).
 
 ### `src/main.rs` и `src/config.rs` — вкладка «Главное» и конструктор макета
 - Вкладка «Обзор» переименована в **«Главное»**.
@@ -42,6 +55,6 @@
 
 ## 3. Тестирование и автоматизация
 
-- **E2E-проверка релиза:** `scripts/verify_release.ps1` — прогоняет `cargo test --lib` (18 тестов, включая реальные запросы к GitHub API и Cloudflare), `cargo build --release`, валидацию движков/Lua/реестра/списков, сборку и чистоту `dist/zapret-lite-setup.exe`, живой IPC-статус службы и реальные HTTPS-пробы.
+- **E2E-проверка релиза:** `scripts/verify_release.ps1` — прогоняет `cargo test --lib` (32 теста, включая проверку инвариантов всех 105 стратегий, `AppSplitController`, реальные запросы к GitHub API, Cloudflare и канареечным HTTPS-целям), `cargo build --release`, валидацию движков/Lua/реестра/списков, сборку и чистоту `dist/zapret-lite-setup.exe`, живой IPC-статус службы и реальные HTTPS-пробы.
 - **Автоматизация Antigravity:** `Zapret-Lite Upstream Sync` (`CRON_TZ=Asia/Vladivostok 0 17 * * 1`, понедельник 17:00) — проверяет новые релизы `mqclass/zapret2-gui`, портирует релевантное, гоняет `verify_release.ps1` (до 2 авто-фиксов; при провале — Draft PR), делает скриншоты новых UI-элементов в `docs/screenshots/<tag>/`, публикует релиз `v<tag>-lite` и обновляет рабочую службу на ПК.
-- **Сетевое окружение ПК:** для работы плагина `gh` в Antigravity используется `ProxiFyre` (автостарт `ProxiFyreService` и `ProxiFyreUI.exe` настроен).
+- **Сетевое окружение ПК:** автозапуск `ProxiFyre` (`ProxiFyreService` переведён в `Manual`, `ProxiFyreUI` убран из автозагрузки) отключён 27.12.2026 из-за конфликта его NDIS-фильтра с входящим ре-инжектом `winws.exe`.

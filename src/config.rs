@@ -1,24 +1,79 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SplitTunnelMode {
-    #[default]
-    Full,
     Strict,
+    #[default]
+    DomainsOnly,
+    Full,
     GameMode,
 }
 
 impl SplitTunnelMode {
+    pub const ALL: [Self; 4] = [Self::Strict, Self::DomainsOnly, Self::Full, Self::GameMode];
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::Full => "Полный (Full)",
             Self::Strict => "Строгий (YouTube + Discord)",
+            Self::DomainsOnly => "Только домены (рекомендуется)",
+            Self::Full => "Полный (домены + ipset-all)",
             Self::GameMode => "Игровой (Full + порты игр)",
         }
     }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Strict => "Строгий",
+            Self::DomainsOnly => "Только домены",
+            Self::Full => "Полный",
+            Self::GameMode => "Игровой",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AppSplitMode {
+    #[default]
+    All,
+    ExcludeSelected,
+    OnlySelected,
+}
+
+impl AppSplitMode {
+    pub const ALL: [Self; 3] = [Self::All, Self::ExcludeSelected, Self::OnlySelected];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "Все программы",
+            Self::ExcludeSelected => "Кроме выбранных",
+            Self::OnlySelected => "Только выбранные",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::All => "Обход DPI применяется ко всему трафику (дополнительный фильтр не запускается)",
+            Self::ExcludeSelected => "Выбранные .exe (и программы из включённых пресетов) идут напрямую мимо winws",
+            Self::OnlySelected => "Обход DPI применяется только к выбранным .exe, остальной трафик идёт напрямую",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PresetOverride {
+    #[serde(default)]
+    pub exclude_winws: bool,
+    #[serde(default)]
+    pub exclude_smart_hosts: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -135,6 +190,14 @@ pub struct Settings {
     pub watchdog_interval_minutes: u32,
     pub auto_hostlist_enabled: bool,
     pub youtube_throttle_enabled: bool,
+    #[serde(default = "default_true")]
+    pub smart_hosts_enabled: bool,
+    #[serde(default)]
+    pub exclusion_presets: BTreeMap<String, PresetOverride>,
+    #[serde(default)]
+    pub app_split_mode: AppSplitMode,
+    #[serde(default)]
+    pub app_split_apps: Vec<String>,
     pub spotify_rpc_enabled: bool,
     pub spotify_rpc_client_id: String,
     pub update_channel: UpdateChannel,
@@ -145,7 +208,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            split_tunnel_mode: SplitTunnelMode::Full,
+            split_tunnel_mode: SplitTunnelMode::DomainsOnly,
             game_filter_tcp: "1024-65535".to_string(),
             game_filter_udp: "1024-65535".to_string(),
             strategy_id: "flowseal-alt".to_string(),
@@ -155,6 +218,10 @@ impl Default for Settings {
             watchdog_interval_minutes: 15,
             auto_hostlist_enabled: true,
             youtube_throttle_enabled: true,
+            smart_hosts_enabled: true,
+            exclusion_presets: BTreeMap::new(),
+            app_split_mode: AppSplitMode::All,
+            app_split_apps: Vec::new(),
             spotify_rpc_enabled: false,
             spotify_rpc_client_id: String::new(),
             update_channel: UpdateChannel::Stable,
@@ -189,6 +256,15 @@ impl Settings {
             }
         }
         self.home_layout = normalized_layout;
+
+        let mut normalized_apps: Vec<String> = Vec::with_capacity(self.app_split_apps.len());
+        for raw in self.app_split_apps.drain(..) {
+            let clean = raw.trim().replace('/', "\\").to_ascii_lowercase();
+            if !clean.is_empty() && !normalized_apps.iter().any(|x| x == &clean) {
+                normalized_apps.push(clean);
+            }
+        }
+        self.app_split_apps = normalized_apps;
         self
     }
 
@@ -206,6 +282,9 @@ impl Settings {
             || self.game_filter_udp != other.game_filter_udp
             || self.strategy_id != other.strategy_id
             || self.auto_hostlist_enabled != other.auto_hostlist_enabled
+            || self.app_split_mode != other.app_split_mode
+            || self.app_split_apps != other.app_split_apps
+            || crate::exclusions::winws_presets_differ(self, other)
     }
 }
 
@@ -341,5 +420,78 @@ mod tests {
         let mut beta = loaded.clone();
         beta.update_channel = UpdateChannel::Beta;
         assert!(!loaded.engine_affecting_diff(&beta));
+    }
+
+    #[test]
+    fn domains_only_default_preserves_existing_full_and_handles_presets() {
+        // Fresh default uses DomainsOnly and SmartHosts enabled
+        let def = Settings::default();
+        assert_eq!(def.split_tunnel_mode, SplitTunnelMode::DomainsOnly);
+        assert!(def.smart_hosts_enabled);
+
+        // Existing saved settings with explicit "full" must not be reset
+        let legacy_full = r#"{
+            "split_tunnel_mode": "full",
+            "strategy_id": "flowseal-alt"
+        }"#;
+        let parsed = serde_json::from_str::<Settings>(legacy_full)
+            .unwrap()
+            .normalized();
+        assert_eq!(parsed.split_tunnel_mode, SplitTunnelMode::Full);
+        assert!(parsed.smart_hosts_enabled);
+
+        // Serialization roundtrip with smart_hosts_enabled=false and exclusion_presets
+        let mut custom = def.clone();
+        custom.smart_hosts_enabled = false;
+        custom.exclusion_presets.insert(
+            "spotify".into(),
+            PresetOverride {
+                exclude_winws: true,
+                exclude_smart_hosts: true,
+            },
+        );
+        let json = serde_json::to_string(&custom).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert!(!back.smart_hosts_enabled);
+        assert_eq!(
+            back.exclusion_presets.get("spotify"),
+            Some(&PresetOverride {
+                exclude_winws: true,
+                exclude_smart_hosts: true,
+            })
+        );
+
+        // Changing only smart_hosts_enabled or exclude_smart_hosts must NOT restart winws
+        assert!(!def.engine_affecting_diff(&back));
+
+        // Changing exclude_winws MUST trigger engine restart
+        let mut winws_changed = def.clone();
+        winws_changed.exclusion_presets.insert(
+            "steam".into(),
+            PresetOverride {
+                exclude_winws: true,
+                exclude_smart_hosts: false,
+            },
+        );
+        assert!(def.engine_affecting_diff(&winws_changed));
+
+        // AppSplitMode defaults to All and normalizes app_split_apps
+        assert_eq!(def.app_split_mode, AppSplitMode::All);
+        assert!(def.app_split_apps.is_empty());
+
+        let mut app_split = def.clone();
+        app_split.app_split_mode = AppSplitMode::ExcludeSelected;
+        app_split.app_split_apps = vec![
+            "  Spotify.exe ".into(),
+            "spotify.exe".into(),
+            "C:/Games/Steam.exe".into(),
+            "   ".into(),
+        ];
+        let app_split = app_split.normalized();
+        assert_eq!(
+            app_split.app_split_apps,
+            vec!["spotify.exe", r"c:\games\steam.exe"]
+        );
+        assert!(def.engine_affecting_diff(&app_split));
     }
 }

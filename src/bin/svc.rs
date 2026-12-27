@@ -490,10 +490,29 @@ fn handle_request(sup: &Arc<Supervisor>, req: Request) -> (Response, bool) {
         {
             Ok(entries) => {
                 sup.log(format!("Сохранён список {name} ({entries} записей)"));
+                if name == "list-exclude-user.txt" {
+                    let _ = sup.prune_auto_list();
+                } else if name == "smarthosts-exclude-user.txt" {
+                    sup.refresh_smart_hosts_async();
+                }
                 (Response::ListSaved { name, entries }, false)
             }
             Err(message) => (Response::Error { message }, false),
         },
+        Request::PruneAutoList => match sup.prune_auto_list() {
+            Ok((removed, remaining)) => (Response::AutoListUpdated { removed, remaining }, false),
+            Err(message) => (Response::Error { message }, false),
+        },
+        Request::ClearAutoList => match sup.clear_auto_list() {
+            Ok((removed, remaining)) => (Response::AutoListUpdated { removed, remaining }, false),
+            Err(message) => (Response::Error { message }, false),
+        },
+        Request::ListRunningApps => (
+            Response::RunningApps {
+                items: zapret_lite::app_split::list_running_apps(),
+            },
+            false,
+        ),
         Request::RepairDriver => {
             sup.stop();
             match repair_windivert_service() {

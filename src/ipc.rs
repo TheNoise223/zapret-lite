@@ -1,3 +1,4 @@
+use crate::app_split::RunningAppInfo;
 use crate::config::Settings;
 use crate::lists::ListMeta;
 use crate::probes::{DiagnosticsReport, StrategyProbeResult};
@@ -32,6 +33,9 @@ pub enum Request {
     ListMeta,
     ReadList { name: String },
     WriteList { name: String, content: String },
+    PruneAutoList,
+    ClearAutoList,
+    ListRunningApps,
     RepairDriver,
     SetAutostart { enabled: bool },
     Shutdown,
@@ -63,6 +67,12 @@ pub struct StatusPayload {
     pub smart_hosts_status: String,
     #[serde(default)]
     pub youtube_throttle_status: String,
+    #[serde(default)]
+    pub external_hosts_warnings: Vec<String>,
+    #[serde(default)]
+    pub app_split_active: bool,
+    #[serde(default)]
+    pub app_split_status: String,
     pub auto_tune_running: bool,
     #[serde(default)]
     pub auto_tune_done: usize,
@@ -94,6 +104,8 @@ pub enum Response {
     Lists { items: Vec<ListMeta> },
     ListContent { name: String, content: String },
     ListSaved { name: String, entries: usize },
+    AutoListUpdated { removed: usize, remaining: usize },
+    RunningApps { items: Vec<RunningAppInfo> },
     DriverRepaired { message: String },
 }
 

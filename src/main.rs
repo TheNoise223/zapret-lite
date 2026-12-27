@@ -7,9 +7,12 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Stroke, Vec2,
 };
 
+use zapret_lite::app_split::RunningAppInfo;
 use zapret_lite::config::{
-    default_home_layout, HomeBlockId, Settings, SplitTunnelMode, UpdateChannel,
+    default_home_layout, AppSplitMode, HomeBlockId, PresetOverride, Settings, SplitTunnelMode,
+    UpdateChannel,
 };
+use zapret_lite::exclusions;
 use zapret_lite::ipc::{is_daemon_alive, send_request, Request, Response, StatusPayload};
 use zapret_lite::lists::ListMeta;
 use zapret_lite::probes::{DiagnosticsReport, ProbeMetric, ProbeStatus, StrategyProbeResult};
@@ -44,6 +47,9 @@ enum WorkerCmd {
     LoadListMeta,
     ReadList(String),
     SaveList(String, String),
+    PruneAutoList,
+    ClearAutoList,
+    LoadRunningApps,
     ClearLogs,
     RepairDriver,
     SetAutostart(bool),
@@ -74,6 +80,7 @@ enum WorkerEvent {
         name: String,
         entries: usize,
     },
+    RunningApps(Vec<RunningAppInfo>),
     Toast(String, bool),
     UpdateChecked {
         info: UpdateInfo,
@@ -336,6 +343,73 @@ fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEvent>
                             _ => {}
                         }
                     }
+                    WorkerCmd::PruneAutoList => {
+                        match send_request(&Request::PruneAutoList) {
+                            Ok(Response::AutoListUpdated { removed, remaining }) => {
+                                send_ev(WorkerEvent::Toast(
+                                    format!(
+                                        "Авто-список очищен от исключений: удалено {removed}, осталось {remaining}"
+                                    ),
+                                    false,
+                                ));
+                                if let Ok(Response::Lists { items }) =
+                                    send_request(&Request::ListMeta)
+                                {
+                                    send_ev(WorkerEvent::ListMeta(items));
+                                }
+                                if let Ok(Response::ListContent { name, content }) =
+                                    send_request(&Request::ReadList {
+                                        name: "list-auto.txt".into(),
+                                    })
+                                {
+                                    send_ev(WorkerEvent::ListContent { name, content });
+                                }
+                            }
+                            Ok(Response::Error { message }) | Err(message) => {
+                                send_ev(WorkerEvent::Toast(message, true));
+                            }
+                            _ => {}
+                        }
+                    }
+                    WorkerCmd::ClearAutoList => {
+                        match send_request(&Request::ClearAutoList) {
+                            Ok(Response::AutoListUpdated { removed, remaining }) => {
+                                send_ev(WorkerEvent::Toast(
+                                    format!(
+                                        "Авто-список очищен: удалено {removed}, осталось {remaining}"
+                                    ),
+                                    false,
+                                ));
+                                if let Ok(Response::Lists { items }) =
+                                    send_request(&Request::ListMeta)
+                                {
+                                    send_ev(WorkerEvent::ListMeta(items));
+                                }
+                                if let Ok(Response::ListContent { name, content }) =
+                                    send_request(&Request::ReadList {
+                                        name: "list-auto.txt".into(),
+                                    })
+                                {
+                                    send_ev(WorkerEvent::ListContent { name, content });
+                                }
+                            }
+                            Ok(Response::Error { message }) | Err(message) => {
+                                send_ev(WorkerEvent::Toast(message, true));
+                            }
+                            _ => {}
+                        }
+                    }
+                    WorkerCmd::LoadRunningApps => {
+                        match send_request(&Request::ListRunningApps) {
+                            Ok(Response::RunningApps { items }) => {
+                                send_ev(WorkerEvent::RunningApps(items));
+                            }
+                            Ok(Response::Error { message }) | Err(message) => {
+                                send_ev(WorkerEvent::Toast(message, true));
+                            }
+                            _ => {}
+                        }
+                    }
                     WorkerCmd::ClearLogs => {
                         let _ = send_request(&Request::ClearLogs);
                         send_ev(WorkerEvent::Logs(Vec::new()));
@@ -516,6 +590,10 @@ struct ZapretApp {
     initial_update_checked: bool,
     home_edit_mode: bool,
     daemon_gone: bool,
+    app_split_manual_input: String,
+    app_split_picker_open: bool,
+    app_split_picker_search: String,
+    running_apps: Vec<RunningAppInfo>,
 }
 
 impl ZapretApp {
@@ -555,6 +633,10 @@ impl ZapretApp {
             initial_update_checked: false,
             home_edit_mode: false,
             daemon_gone: false,
+            app_split_manual_input: String::new(),
+            app_split_picker_open: false,
+            app_split_picker_search: String::new(),
+            running_apps: Vec::new(),
         }
     }
 
@@ -628,6 +710,9 @@ impl ZapretApp {
                         false,
                         Instant::now(),
                     ));
+                }
+                WorkerEvent::RunningApps(items) => {
+                    self.running_apps = items;
                 }
                 WorkerEvent::Toast(msg, is_err) => {
                     self.toast = Some((msg, is_err, Instant::now()));
@@ -898,6 +983,52 @@ impl ZapretApp {
             ui.add_space(8.0);
         }
 
+        if !st.external_hosts_warnings.is_empty() {
+            let inner_w = (ui.available_width() - 22.0).max(120.0);
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(54, 42, 18))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(245, 158, 11)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "⚠ Внешние записи в файле hosts ({} шт.) вне секций zapret-lite — пересекаются с включёнными пресетами исключений (файл не изменяется автоматически):",
+                                st.external_hosts_warnings.len()
+                            ))
+                            .color(Color32::from_rgb(253, 224, 71))
+                            .strong(),
+                        )
+                        .wrap(),
+                    );
+                    let preview: Vec<&str> = st
+                        .external_hosts_warnings
+                        .iter()
+                        .take(5)
+                        .map(String::as_str)
+                        .collect();
+                    let extra = st.external_hosts_warnings.len().saturating_sub(5);
+                    let summary = if extra > 0 {
+                        format!("{} (+ ещё {})", preview.join(", "), extra)
+                    } else {
+                        preview.join(", ")
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(summary)
+                                .monospace()
+                                .size(11.5)
+                                .color(Color32::from_rgb(254, 240, 138)),
+                        )
+                        .wrap(),
+                    );
+                });
+            ui.add_space(8.0);
+        }
+
         // Render visible blocks in user-configured order
         let layout = self.draft_settings.home_layout.clone();
         let mut rendered_any = false;
@@ -976,8 +1107,8 @@ impl ZapretApp {
                                 );
                                 Self::status_pill_sized(
                                     ui,
-                                    "Режим",
-                                    st.settings.split_tunnel_mode.label(),
+                                    "Режим фильтрации",
+                                    st.settings.split_tunnel_mode.short_label(),
                                     Color32::from_rgb(56, 189, 248),
                                     pill_w,
                                 );
@@ -998,9 +1129,11 @@ impl ZapretApp {
                                 );
                                 Self::status_pill_sized(
                                     ui,
-                                    "SmartHosts (авто)",
+                                    "SmartHosts",
                                     &st.smart_hosts_status,
-                                    if st.smart_hosts_active {
+                                    if !st.settings.smart_hosts_enabled {
+                                        Color32::from_rgb(148, 163, 184)
+                                    } else if st.smart_hosts_active {
                                         Color32::from_rgb(34, 197, 94)
                                     } else {
                                         Color32::from_rgb(245, 158, 11)
@@ -1129,6 +1262,13 @@ impl ZapretApp {
                                             self.busy,
                                         );
                                     }
+                                    if !block.compact {
+                                        for c in &rep.canaries {
+                                            let mut tagged = c.clone();
+                                            tagged.target = format!("Канарейка: {}", c.target);
+                                            Self::draw_probe_row(ui, &tagged);
+                                        }
+                                    }
                                 } else {
                                     let targets: &[&str] = if block.compact {
                                         &[
@@ -1187,7 +1327,7 @@ impl ZapretApp {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(format!(
-                                        "WinDivert: {}  •  Права: {}  •  Watchdog: {}  •  Стратегий: {}",
+                                        "WinDivert: {}  •  Права: {}  •  Watchdog: {}  •  Программы: {}  •  Стратегий: {}",
                                         if st.windivert_running {
                                             "активен"
                                         } else {
@@ -1199,6 +1339,11 @@ impl ZapretApp {
                                             "обычные"
                                         },
                                         st.watchdog_status,
+                                        if st.app_split_status.is_empty() {
+                                            st.settings.app_split_mode.label()
+                                        } else {
+                                            &st.app_split_status
+                                        },
                                         st.strategies_count,
                                     ))
                                     .size(12.0)
@@ -1405,14 +1550,25 @@ impl ZapretApp {
 
         ui.add_space(10.0);
         Self::card(ui, |ui| {
-            ui.label(RichText::new("Режим обхода и игровые порты").size(15.0).strong());
+            ui.label(
+                RichText::new("Режим фильтрации и игровые порты")
+                    .size(15.0)
+                    .strong(),
+            );
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "«Только домены» применяет обход к спискам доменов и Discord, не затрагивая 33 тыс. общих CDN-подсетей (безопаснее для Spotify, Steam и сторонних программ).",
+                    )
+                    .small()
+                    .weak(),
+                )
+                .wrap(),
+            );
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                for mode in [
-                    SplitTunnelMode::Full,
-                    SplitTunnelMode::Strict,
-                    SplitTunnelMode::GameMode,
-                ] {
+            ui.horizontal_wrapped(|ui| {
+                for mode in SplitTunnelMode::ALL {
                     if ui
                         .radio_value(&mut self.draft_settings.split_tunnel_mode, mode, mode.label())
                         .changed()
@@ -1491,7 +1647,7 @@ impl ZapretApp {
                 });
                 ui.label(
                     RichText::new(
-                        "Ранжирование: доступность YT + Discord → TG + X → число OK → минимальный отклик.",
+                        "Ранжирование: 0 регрессий канареек → доступность YT + Discord → TG + X → число OK → минимальный отклик.",
                     )
                     .small()
                     .weak(),
@@ -1502,12 +1658,13 @@ impl ZapretApp {
                     .max_height(260.0)
                     .show(ui, |ui| {
                         egui::Grid::new("tune_grid")
-                            .num_columns(7)
+                            .num_columns(8)
                             .striped(true)
-                            .spacing([14.0, 4.0])
+                            .spacing([12.0, 4.0])
                             .show(ui, |ui| {
                                 ui.label(RichText::new("Стратегия").weak());
                                 ui.label(RichText::new("Балл").weak());
+                                ui.label(RichText::new("Канарейки").weak());
                                 ui.label(RichText::new("YT").weak());
                                 ui.label(RichText::new("DC").weak());
                                 ui.label(RichText::new("TG").weak());
@@ -1526,6 +1683,36 @@ impl ZapretApp {
                                     };
                                     ui.label(id_text);
                                     ui.label(format!("{}/{}", r.score, r.max_score()));
+                                    let canary_resp = if r.canaries.is_empty() {
+                                        ui.label(RichText::new("—").weak())
+                                    } else if r.canary_regressions > 0 {
+                                        ui.colored_label(
+                                            Color32::from_rgb(239, 68, 68),
+                                            format!("Регрессия ({})", r.canary_regressions),
+                                        )
+                                    } else if r
+                                        .canaries
+                                        .iter()
+                                        .all(|c| c.message.contains("baseline"))
+                                    {
+                                        ui.label(
+                                            RichText::new("Пропущена")
+                                                .color(Color32::from_rgb(148, 163, 184)),
+                                        )
+                                    } else {
+                                        ui.colored_label(
+                                            Color32::from_rgb(34, 197, 94),
+                                            "OK",
+                                        )
+                                    };
+                                    if !r.canaries.is_empty() {
+                                        let details: Vec<String> = r
+                                            .canaries
+                                            .iter()
+                                            .map(|c| format!("{}: {}", c.target, c.message))
+                                            .collect();
+                                        canary_resp.on_hover_text(details.join("\n"));
+                                    }
                                     ui.colored_label(
                                         Self::status_badge_color(r.youtube.status),
                                         r.youtube.status.label(),
@@ -1624,6 +1811,26 @@ impl ZapretApp {
                                 let _ = self
                                     .tx
                                     .send(WorkerCmd::ReadList(self.selected_list.clone()));
+                            }
+                            if self.selected_list == "list-auto.txt" {
+                                if ui
+                                    .add_enabled(
+                                        !self.busy,
+                                        egui::Button::new("Очистить авто-список"),
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = self.tx.send(WorkerCmd::ClearAutoList);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !self.busy,
+                                        egui::Button::new("Вычистить исключения"),
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = self.tx.send(WorkerCmd::PruneAutoList);
+                                }
                             }
                         });
                     });
@@ -1886,20 +2093,35 @@ impl ZapretApp {
             {
                 self.settings_dirty = true;
             }
+            if ui
+                .checkbox(
+                    &mut self.draft_settings.smart_hosts_enabled,
+                    "SmartHosts: синхронизировать списки переадресации (MALW.link + GeoHide) в hosts",
+                )
+                .changed()
+            {
+                self.settings_dirty = true;
+            }
             if let Some(st) = &self.status {
                 ui.label(
-                    RichText::new(format!(
-                        "SmartHosts (авто-режим MALW.link + GeoHide): {}",
-                        st.smart_hosts_status
-                    ))
-                    .size(12.0)
-                    .color(if st.smart_hosts_active {
-                        Color32::from_rgb(34, 197, 94)
-                    } else {
-                        Color32::from_rgb(148, 163, 184)
-                    }),
+                    RichText::new(format!("Статус SmartHosts: {}", st.smart_hosts_status))
+                        .size(12.0)
+                        .color(if !self.draft_settings.smart_hosts_enabled {
+                            Color32::from_rgb(148, 163, 184)
+                        } else if st.smart_hosts_active {
+                            Color32::from_rgb(34, 197, 94)
+                        } else {
+                            Color32::from_rgb(245, 158, 11)
+                        }),
                 );
             }
+            ui.label(
+                RichText::new(
+                    "Точечные домены-исключения для SmartHosts можно задать в файле smarthosts-exclude-user.txt на вкладке «Списки».",
+                )
+                .size(11.5)
+                .weak(),
+            );
             if ui
                 .checkbox(
                     &mut self.draft_settings.notifications_enabled,
@@ -1986,6 +2208,275 @@ impl ZapretApp {
                 .add_enabled(
                     self.settings_dirty && !self.busy,
                     egui::Button::new("Сохранить настройки"),
+                )
+                .clicked()
+            {
+                let _ = self
+                    .tx
+                    .send(WorkerCmd::SaveSettings(self.draft_settings.clone()));
+                self.settings_dirty = false;
+            }
+        });
+
+        ui.add_space(10.0);
+        Self::card(ui, |ui| {
+            ui.label(RichText::new("Пресеты исключений").size(15.0).strong());
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Раздельная защита сторонних сервисов от побочек обхода DPI (winws) и переадресации SmartHosts. Изменения только для SmartHosts применяются без перезапуска движка.",
+                    )
+                    .small()
+                    .weak(),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            egui::Grid::new("exclusion_presets_grid")
+                .num_columns(3)
+                .striped(true)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Сервис").weak());
+                    ui.label(RichText::new("Мимо winws").weak());
+                    ui.label(RichText::new("Мимо SmartHosts").weak());
+                    ui.end_row();
+                    for preset in exclusions::all_presets() {
+                        let mut ov = exclusions::effective_override(&self.draft_settings, preset);
+                        ui.label(RichText::new(preset.name).strong())
+                            .on_hover_text(format!(
+                                "{}\nДомены: {}",
+                                preset.description,
+                                preset.domains.join(", ")
+                            ));
+                        let c1 = ui.checkbox(&mut ov.exclude_winws, "").changed();
+                        let c2 = ui.checkbox(&mut ov.exclude_smart_hosts, "").changed();
+                        if c1 || c2 {
+                            self.draft_settings.exclusion_presets.insert(
+                                preset.id.to_string(),
+                                PresetOverride {
+                                    exclude_winws: ov.exclude_winws,
+                                    exclude_smart_hosts: ov.exclude_smart_hosts,
+                                },
+                            );
+                            self.settings_dirty = true;
+                        }
+                        ui.end_row();
+                    }
+                });
+            ui.add_space(8.0);
+            if ui
+                .add_enabled(
+                    self.settings_dirty && !self.busy,
+                    egui::Button::new("Применить пресеты и настройки"),
+                )
+                .clicked()
+            {
+                let _ = self
+                    .tx
+                    .send(WorkerCmd::SaveSettings(self.draft_settings.clone()));
+                self.settings_dirty = false;
+            }
+        });
+
+        ui.add_space(10.0);
+        Self::card(ui, |ui| {
+            ui.label(
+                RichText::new("Фильтрация по программам")
+                    .size(15.0)
+                    .strong(),
+            );
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Применяется до режима фильтрации поверх WinDivert (Dual-Priority Gate, без дополнительных драйверов). В режиме «Все программы» дополнительный перехват не открывается.",
+                    )
+                    .small()
+                    .weak(),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for mode in AppSplitMode::ALL {
+                    if ui
+                        .radio_value(&mut self.draft_settings.app_split_mode, mode, mode.label())
+                        .on_hover_text(mode.description())
+                        .changed()
+                    {
+                        self.settings_dirty = true;
+                    }
+                }
+            });
+            ui.label(
+                RichText::new(self.draft_settings.app_split_mode.description())
+                    .size(12.0)
+                    .weak(),
+            );
+            if let Some(st) = &self.status {
+                if !st.app_split_status.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Статус фильтра: {}", st.app_split_status))
+                            .size(12.0)
+                            .color(if st.app_split_active {
+                                Color32::from_rgb(34, 197, 94)
+                            } else {
+                                Color32::from_rgb(148, 163, 184)
+                            }),
+                    );
+                }
+            }
+
+            if self.draft_settings.app_split_mode != AppSplitMode::All {
+                ui.add_space(8.0);
+                if self.draft_settings.app_split_mode == AppSplitMode::ExcludeSelected {
+                    let preset_exes = exclusions::winws_preset_exe_names(&self.draft_settings);
+                    if !preset_exes.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Автоматически подтянуто из включённых пресетов исключений: {}",
+                                    preset_exes.join(", ")
+                                ))
+                                .size(12.0)
+                                .color(Color32::from_rgb(125, 211, 252)),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                    }
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label("Добавить .exe:");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.app_split_manual_input)
+                            .hint_text("Spotify.exe или полный путь к .exe")
+                            .desired_width(240.0),
+                    );
+                    let enter =
+                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.button("Добавить").clicked() || enter {
+                        let clean = self
+                            .app_split_manual_input
+                            .trim()
+                            .replace('/', "\\")
+                            .to_ascii_lowercase();
+                        if !clean.is_empty()
+                            && !self.draft_settings.app_split_apps.iter().any(|x| x == &clean)
+                        {
+                            self.draft_settings.app_split_apps.push(clean);
+                            self.settings_dirty = true;
+                        }
+                        self.app_split_manual_input.clear();
+                    }
+                    let picker_label = if self.app_split_picker_open {
+                        "Скрыть запущенные"
+                    } else {
+                        "Выбрать из запущенных"
+                    };
+                    if ui.button(picker_label).clicked() {
+                        self.app_split_picker_open = !self.app_split_picker_open;
+                        if self.app_split_picker_open {
+                            let _ = self.tx.send(WorkerCmd::LoadRunningApps);
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                if self.draft_settings.app_split_apps.is_empty() {
+                    ui.label(
+                        RichText::new("Пользовательский список программ пуст.")
+                            .small()
+                            .weak(),
+                    );
+                } else {
+                    let mut remove_idx: Option<usize> = None;
+                    for (idx, app) in self.draft_settings.app_split_apps.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(app).monospace().size(12.0));
+                            if ui.small_button("Удалить").clicked() {
+                                remove_idx = Some(idx);
+                            }
+                        });
+                    }
+                    if let Some(idx) = remove_idx {
+                        self.draft_settings.app_split_apps.remove(idx);
+                        self.settings_dirty = true;
+                    }
+                }
+
+                if self.app_split_picker_open {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Запущенные процессы:").strong());
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.app_split_picker_search)
+                                .hint_text("Поиск по имени или пути...")
+                                .desired_width(200.0),
+                        );
+                        if ui.button("Обновить список").clicked() {
+                            let _ = self.tx.send(WorkerCmd::LoadRunningApps);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let q = self.app_split_picker_search.trim().to_ascii_lowercase();
+                    egui::ScrollArea::vertical()
+                        .id_salt("running_apps_scroll")
+                        .max_height(180.0)
+                        .show(ui, |ui| {
+                            for app in &self.running_apps {
+                                let name_low = app.exe_name.to_ascii_lowercase();
+                                let path_low = app.full_path.to_ascii_lowercase();
+                                if !q.is_empty() && !name_low.contains(&q) && !path_low.contains(&q)
+                                {
+                                    continue;
+                                }
+                                let already = self
+                                    .draft_settings
+                                    .app_split_apps
+                                    .iter()
+                                    .any(|x| x == &name_low || (!path_low.is_empty() && x == &path_low));
+                                ui.horizontal(|ui| {
+                                    let btn_lbl = if already { "Убрать" } else { "+ Добавить" };
+                                    if ui.small_button(btn_lbl).clicked() {
+                                        if already {
+                                            self.draft_settings.app_split_apps.retain(|x| {
+                                                x != &name_low && (path_low.is_empty() || x != &path_low)
+                                            });
+                                        } else {
+                                            self.draft_settings
+                                                .app_split_apps
+                                                .push(name_low.clone());
+                                        }
+                                        self.settings_dirty = true;
+                                    }
+                                    let lbl = format!("{} ({})", app.exe_name, app.pid_count);
+                                    let r = ui.label(RichText::new(lbl).strong());
+                                    if !app.full_path.is_empty() {
+                                        r.on_hover_text(&app.full_path);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&app.full_path).small().weak(),
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                }
+            }
+
+            ui.add_space(8.0);
+            if ui
+                .add_enabled(
+                    self.settings_dirty && !self.busy,
+                    egui::Button::new("Применить фильтрацию и настройки"),
                 )
                 .clicked()
             {

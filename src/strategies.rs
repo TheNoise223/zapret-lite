@@ -242,15 +242,17 @@ pub fn build_command(root: &Path, settings: &Settings) -> Result<BuiltCommand, S
     let auto_path = settings
         .auto_hostlist_enabled
         .then(|| auto_hostlist_path(&bin_dir));
+    let has_preset_domains = has_nonempty_list(&bin_dir, "presets-exclude-generated.txt");
+    let has_preset_ipsets = has_nonempty_list(&bin_dir, "presets-ipset-exclude-generated.txt");
 
-    let (engine, args) = if is_builtin(&settings.strategy_id) {
+    let (engine, raw_args) = if is_builtin(&settings.strategy_id) {
         let eng = if settings.strategy_id == "zapret2-ru-ultimate" {
             EngineKind::Winws2
         } else {
             EngineKind::Winws
         };
         let built = if eng == EngineKind::Winws2 {
-            build_ru_ultimate_args(auto_path.as_deref())
+            build_ru_ultimate_args(settings.split_tunnel_mode, auto_path.as_deref())
         } else {
             build_flowseal_args(
                 &settings.strategy_id,
@@ -277,6 +279,8 @@ pub fn build_command(root: &Path, settings: &Settings) -> Result<BuiltCommand, S
         (entry.engine, built)
     };
 
+    let args = normalize_engine_args(raw_args, engine, has_preset_domains, has_preset_ipsets);
+
     let exe = bin_dir.join(engine.exe_name());
     if !exe.is_file() {
         return Err(format!("Не найден бинарник движка: {}", exe.display()));
@@ -288,6 +292,263 @@ pub fn build_command(root: &Path, settings: &Settings) -> Result<BuiltCommand, S
         engine,
         args,
     })
+}
+
+fn has_nonempty_list(bin_dir: &Path, filename: &str) -> bool {
+    let path = bin_dir.join("lists").join(filename);
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    raw.lines()
+        .map(str::trim)
+        .any(|l| !l.is_empty() && !l.starts_with('#'))
+}
+
+fn is_block_start_arg(arg: &str) -> bool {
+    arg.starts_with("--template=")
+        || arg.starts_with("--name=")
+        || arg.starts_with("--filter-tcp=")
+        || arg.starts_with("--filter-udp=")
+        || arg.starts_with("--filter-l3=")
+        || arg.starts_with("--filter-l7=")
+        || arg.starts_with("--hostlist=")
+        || arg.starts_with("--hostlist-domains=")
+        || arg.starts_with("--ipset=")
+}
+
+/// Splits engine CLI args into global prefix flags and profile/template blocks.
+/// Each block carries its optional `--new` / `--new=<name>` separator.
+fn split_prefix_and_blocks(args: &[String]) -> (Vec<String>, Vec<(Option<String>, Vec<String>)>) {
+    let mut prefix = Vec::new();
+    let mut blocks: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    let mut in_blocks = false;
+    let mut cur_sep: Option<String> = None;
+    let mut cur_block: Vec<String> = Vec::new();
+
+    for raw in args {
+        if raw == "--new" || raw.starts_with("--new=") {
+            if in_blocks && (!cur_block.is_empty() || cur_sep.is_some()) {
+                blocks.push((cur_sep.take(), std::mem::take(&mut cur_block)));
+            }
+            in_blocks = true;
+            cur_sep = Some(raw.clone());
+        } else if !in_blocks {
+            if is_block_start_arg(raw) {
+                in_blocks = true;
+                cur_sep = None;
+                cur_block.push(raw.clone());
+            } else {
+                prefix.push(raw.clone());
+            }
+        } else {
+            cur_block.push(raw.clone());
+        }
+    }
+
+    if in_blocks && (!cur_block.is_empty() || cur_sep.is_some()) {
+        blocks.push((cur_sep, cur_block));
+    }
+
+    (prefix, blocks)
+}
+
+fn reassemble_prefix_and_blocks(
+    prefix: Vec<String>,
+    blocks: Vec<(Option<String>, Vec<String>)>,
+) -> Vec<String> {
+    let mut out = prefix;
+    let mut emitted_any = false;
+    for (sep, block) in blocks {
+        if block.is_empty() {
+            continue;
+        }
+        if emitted_any {
+            out.push(sep.unwrap_or_else(|| s("--new")));
+        } else if let Some(sep_str) = sep {
+            if sep_str.starts_with("--new=") {
+                out.push(sep_str);
+            }
+        }
+        emitted_any = true;
+        out.extend(block);
+    }
+    out
+}
+
+fn ensure_flag_in_block(block: &mut Vec<String>, flag: &str, after_prefixes: &[&str]) {
+    if block.iter().any(|a| a == flag) {
+        return;
+    }
+    let insert_at = block
+        .iter()
+        .rposition(|a| after_prefixes.iter().any(|p| a.starts_with(p)))
+        .map(|i| i + 1)
+        .unwrap_or(block.len());
+    block.insert(insert_at, flag.to_string());
+}
+
+fn is_non_quic_udp_only_ipset_block(block: &[String]) -> bool {
+    let has_tcp = block.iter().any(|a| a.starts_with("--filter-tcp="));
+    let has_general = block.iter().any(|a| a.contains("list-general.txt"));
+    let has_ipset = block.iter().any(|a| a.contains("ipset-all.txt"));
+    if has_tcp || has_general || !has_ipset {
+        return false;
+    }
+    block.iter().any(|a| {
+        a.strip_prefix("--filter-udp=")
+            .map_or(false, |ports| ports.trim() != "443")
+    })
+}
+
+/// Normalizes built arguments (both builtin and synced registry entries) so that:
+/// 1. User and preset exclusions are never silently dropped on any `list-general.txt` or `ipset-all.txt` block.
+/// 2. `winws2` `--template=i` / `--template=h` receive exclusions without duplicating them into importing blocks.
+/// 3. Discord voice UDP blocks (`19294`) always carry `--filter-l7=discord,stun` and never match arbitrary UDP.
+pub fn normalize_engine_args(
+    args: Vec<String>,
+    engine: EngineKind,
+    has_preset_domains: bool,
+    has_preset_ipsets: bool,
+) -> Vec<String> {
+    let (prefix, mut blocks) = split_prefix_and_blocks(&args);
+
+    let has_tpl_i = blocks
+        .iter()
+        .any(|(_, b)| b.iter().any(|a| a == "--template=i"));
+    let has_tpl_h = blocks
+        .iter()
+        .any(|(_, b)| b.iter().any(|a| a == "--template=h"));
+    let tpl_h_imports_i = blocks.iter().any(|(_, b)| {
+        b.iter().any(|a| a == "--template=h") && b.iter().any(|a| a == "--import=i")
+    });
+
+    const HOST_EXCL_BASE: &str = "--hostlist-exclude=lists/list-exclude.txt";
+    const HOST_EXCL_USER: &str = "--hostlist-exclude=lists/list-exclude-user.txt";
+    const HOST_EXCL_PRESETS: &str = "--hostlist-exclude=lists/presets-exclude-generated.txt";
+    const IPSET_EXCL_BASE: &str = "--ipset-exclude=lists/ipset-exclude.txt";
+    const IPSET_EXCL_USER: &str = "--ipset-exclude=lists/ipset-exclude-user.txt";
+    const IPSET_EXCL_PRESETS: &str = "--ipset-exclude=lists/presets-ipset-exclude-generated.txt";
+
+    for (_, block) in &mut blocks {
+        let is_tpl_i = block.iter().any(|a| a == "--template=i");
+        let is_tpl_h = block.iter().any(|a| a == "--template=h");
+        let is_any_template = block.iter().any(|a| a.starts_with("--template="));
+
+        if is_tpl_i {
+            ensure_flag_in_block(block, IPSET_EXCL_BASE, &["--ipset-exclude=", "--template="]);
+            ensure_flag_in_block(block, IPSET_EXCL_USER, &["--ipset-exclude=", "--template="]);
+            if has_preset_ipsets {
+                ensure_flag_in_block(
+                    block,
+                    IPSET_EXCL_PRESETS,
+                    &["--ipset-exclude=", "--template="],
+                );
+            }
+            continue;
+        }
+        if is_tpl_h {
+            ensure_flag_in_block(
+                block,
+                HOST_EXCL_BASE,
+                &["--hostlist-exclude=", "--template="],
+            );
+            ensure_flag_in_block(
+                block,
+                HOST_EXCL_USER,
+                &["--hostlist-exclude=", "--template="],
+            );
+            if has_preset_domains {
+                ensure_flag_in_block(
+                    block,
+                    HOST_EXCL_PRESETS,
+                    &["--hostlist-exclude=", "--template="],
+                );
+            }
+            continue;
+        }
+        if is_any_template {
+            continue;
+        }
+
+        // 1. Harden Discord voice UDP blocks (ports containing 19294) against blind UDP capture.
+        let has_discord_udp = block
+            .iter()
+            .any(|a| a.starts_with("--filter-udp=") && a.contains("19294"));
+        if has_discord_udp {
+            let l7_arg = block.iter().find(|a| a.starts_with("--filter-l7=")).cloned();
+            let needs_l7_hardening = match l7_arg {
+                None => true,
+                Some(ref val) => val.contains("unknown"),
+            };
+            if needs_l7_hardening {
+                block.retain(|a| !a.starts_with("--filter-l7="));
+                ensure_flag_in_block(block, "--filter-l7=discord,stun", &["--filter-udp="]);
+                match engine {
+                    EngineKind::Winws => {
+                        block.retain(|a| {
+                            a != "--dpi-desync-any-protocol=1"
+                                && !a.starts_with("--dpi-desync-fake-unknown-udp=")
+                        });
+                    }
+                    EngineKind::Winws2 => {
+                        for arg in block.iter_mut() {
+                            if arg == "--payload=all" {
+                                *arg = s("--payload=discord_ip_discovery,stun");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Ensure exclusions on every block that filters list-general.txt or ipset-all.txt.
+        let targets_broad = block
+            .iter()
+            .any(|a| a.contains("list-general.txt") || a.contains("ipset-all.txt"));
+        if !targets_broad {
+            continue;
+        }
+
+        let imports_h = has_tpl_h && block.iter().any(|a| a == "--import=h");
+        let imports_i = has_tpl_i
+            && (block.iter().any(|a| a == "--import=i") || (imports_h && tpl_h_imports_i));
+        let skip_hostlist_exclude = is_non_quic_udp_only_ipset_block(block);
+
+        if !skip_hostlist_exclude && !imports_h {
+            let anchors = &[
+                "--hostlist-exclude=",
+                "--hostlist=",
+                "--ipset=",
+                "--import=",
+                "--filter-tcp=",
+                "--filter-udp=",
+            ];
+            ensure_flag_in_block(block, HOST_EXCL_BASE, anchors);
+            ensure_flag_in_block(block, HOST_EXCL_USER, anchors);
+            if has_preset_domains {
+                ensure_flag_in_block(block, HOST_EXCL_PRESETS, anchors);
+            }
+        }
+
+        if !imports_i {
+            let anchors = &[
+                "--ipset-exclude=",
+                "--hostlist-exclude=",
+                "--ipset=",
+                "--hostlist=",
+                "--import=",
+                "--filter-tcp=",
+                "--filter-udp=",
+            ];
+            ensure_flag_in_block(block, IPSET_EXCL_BASE, anchors);
+            ensure_flag_in_block(block, IPSET_EXCL_USER, anchors);
+            if has_preset_ipsets {
+                ensure_flag_in_block(block, IPSET_EXCL_PRESETS, anchors);
+            }
+        }
+    }
+
+    reassemble_prefix_and_blocks(prefix, blocks)
 }
 
 fn is_builtin(id: &str) -> bool {
@@ -312,46 +573,19 @@ pub fn resolve_template_args(
 ) -> Vec<String> {
     let is_game = mode == SplitTunnelMode::GameMode;
     let is_strict = mode == SplitTunnelMode::Strict;
+    let is_domains_only = mode == SplitTunnelMode::DomainsOnly;
     let game_tcp = sanitize_port_spec(game_filter_tcp);
     let game_udp = sanitize_port_spec(game_filter_udp);
 
-    // Split into global prefix (before first --new / --new=...) and individual profile blocks.
-    let mut prefix = Vec::new();
-    let mut blocks: Vec<(String, Vec<String>)> = Vec::new();
-    let mut cur_sep: Option<String> = None;
-    let mut cur_block: Vec<String> = Vec::new();
-
-    for raw in template {
-        if raw == "--new" || raw.starts_with("--new=") {
-            if let Some(sep) = cur_sep.replace(raw.clone()) {
-                blocks.push((sep, std::mem::take(&mut cur_block)));
-            }
-        } else if cur_sep.is_none() {
-            // Also detect Flowseal v2 `--template=...` placed before the first `--new`.
-            if raw.starts_with("--template=") {
-                cur_sep = Some(String::new());
-                cur_block.push(raw.clone());
-            } else {
-                prefix.push(raw.clone());
-            }
-        } else {
-            cur_block.push(raw.clone());
-        }
-    }
-    if let Some(sep) = cur_sep {
-        blocks.push((sep, cur_block));
-    }
+    let (prefix, blocks) = split_prefix_and_blocks(template);
 
     // Substitute or strip {{GAME_TCP}} / {{GAME_UDP}} in global prefix.
-    let mut out = Vec::with_capacity(template.len() + 4);
-    for arg in prefix {
-        if let Some(sub) = substitute_game_tokens(&arg, is_game, &game_tcp, &game_udp) {
-            out.push(sub);
-        }
-    }
+    let resolved_prefix: Vec<String> = prefix
+        .into_iter()
+        .filter_map(|arg| substitute_game_tokens(&arg, is_game, &game_tcp, &game_udp))
+        .collect();
 
-    // Keep track of whether global prefix itself contains a plain winws section.
-    let mut emitted_any_block = false;
+    let mut kept_blocks: Vec<(Option<String>, Vec<String>)> = Vec::with_capacity(blocks.len());
     for (sep, mut block) in blocks {
         let is_template_def = block.iter().any(|a| a.starts_with("--template="));
         let is_game_block = block
@@ -366,6 +600,12 @@ pub fn resolve_template_args(
                 .iter()
                 .any(|a| a.contains("list-general.txt") || a.contains("ipset-all.txt"));
             if has_general {
+                continue;
+            }
+        }
+        if is_domains_only && !is_template_def {
+            let has_ipset_all = block.iter().any(|a| a.contains("ipset-all.txt"));
+            if has_ipset_all {
                 continue;
             }
         }
@@ -386,15 +626,13 @@ pub fn resolve_template_args(
             }
         }
 
-        if !sep.is_empty() && (emitted_any_block || !out.is_empty()) {
-            out.push(sep);
-        }
-        emitted_any_block = true;
-        out.extend(block);
+        kept_blocks.push((sep, block));
     }
 
+    let mut out = reassemble_prefix_and_blocks(resolved_prefix, kept_blocks);
+
     // Also allow auto_hostlist on single-block strategies (e.g. standalone Lua presets).
-    if !emitted_any_block && !is_strict {
+    if !is_strict && !out.iter().any(|a| a.starts_with("--hostlist-auto=")) {
         if let Some(auto) = auto_path {
             inject_auto_into_block(&mut out, &format!("--hostlist-auto={auto}"));
         }
@@ -457,12 +695,11 @@ fn common_ipset_filters() -> [String; 5] {
 fn discord_udp_block() -> Vec<String> {
     vec![
         s("--filter-udp=19294-19344,50000-65535"),
+        s("--filter-l7=discord,stun"),
         s("--dpi-desync=fake"),
-        s("--dpi-desync-any-protocol=1"),
         s("--dpi-desync-cutoff=n4"),
         s("--dpi-desync-fake-discord=ACTIVE_DISCORD_UDP.bin"),
         s("--dpi-desync-fake-stun=ACTIVE_DISCORD_UDP.bin"),
-        s("--dpi-desync-fake-unknown-udp=ACTIVE_DISCORD_UDP.bin"),
         s("--dpi-desync-repeats=6"),
     ]
 }
@@ -796,6 +1033,8 @@ fn build_flowseal_args(
             vec![
                 format!("--filter-tcp={game_tcp}"),
                 s("--ipset=lists/ipset-all.txt"),
+                s("--hostlist-exclude=lists/list-exclude.txt"),
+                s("--hostlist-exclude=lists/list-exclude-user.txt"),
                 s("--ipset-exclude=lists/ipset-exclude.txt"),
                 s("--ipset-exclude=lists/ipset-exclude-user.txt"),
                 s("--dpi-desync=fake,fakedsplit"),
@@ -827,14 +1066,15 @@ fn build_flowseal_args(
         );
     }
 
-    if is_strict {
+    if is_strict || mode == SplitTunnelMode::DomainsOnly {
+        let drop_general = is_strict;
         let mut kept: Vec<String> = vec![wf_tcp, wf_udp];
         let mut first_block = true;
         for block in split_new_blocks(&args) {
-            let has_general = block
-                .iter()
-                .any(|a| a.contains("list-general.txt") || a.contains("ipset-all.txt"));
-            if !has_general && !block.is_empty() {
+            let should_drop = block.iter().any(|a| {
+                a.contains("ipset-all.txt") || (drop_general && a.contains("list-general.txt"))
+            });
+            if !should_drop && !block.is_empty() {
                 if !first_block {
                     kept.push(s("--new"));
                 }
@@ -909,7 +1149,7 @@ fn inject_auto_into_block(block: &mut Vec<String>, auto_arg: &str) {
     }
 }
 
-fn build_ru_ultimate_args(auto_path: Option<&str>) -> Vec<String> {
+fn build_ru_ultimate_args(mode: SplitTunnelMode, auto_path: Option<&str>) -> Vec<String> {
     let mut args = vec![
         format!("--wf-tcp-out={DEFAULT_WF_TCP}"),
         format!("--wf-udp-out={DEFAULT_WF_UDP}"),
@@ -925,11 +1165,15 @@ fn build_ru_ultimate_args(auto_path: Option<&str>) -> Vec<String> {
         s("--hostlist=lists/list-general.txt"),
         s("--hostlist=lists/list-general-user.txt"),
         s("--hostlist-exclude=lists/list-exclude.txt"),
+        s("--hostlist-exclude=lists/list-exclude-user.txt"),
+        s("--ipset-exclude=lists/ipset-exclude.txt"),
+        s("--ipset-exclude=lists/ipset-exclude-user.txt"),
         s("--payload=quic_initial"),
         s("--lua-desync=fake:blob=quic_google:repeats=11"),
         s("--new=discord_voice"),
         s("--filter-udp=19294-19344,50000-65535"),
-        s("--payload=all"),
+        s("--filter-l7=discord,stun"),
+        s("--payload=discord_ip_discovery,stun"),
         s("--out-range=n1-n4"),
         s("--lua-desync=fake:blob=discord_udp:repeats=6"),
         s("--new=discord_media"),
@@ -951,6 +1195,9 @@ fn build_ru_ultimate_args(auto_path: Option<&str>) -> Vec<String> {
         s("--hostlist=lists/list-general.txt"),
         s("--hostlist=lists/list-general-user.txt"),
         s("--hostlist-exclude=lists/list-exclude.txt"),
+        s("--hostlist-exclude=lists/list-exclude-user.txt"),
+        s("--ipset-exclude=lists/ipset-exclude.txt"),
+        s("--ipset-exclude=lists/ipset-exclude-user.txt"),
         s("--payload=tls_client_hello"),
         s("--out-range=n1-n4"),
         s("--lua-desync=fake:blob=tls_max_ru:repeats=8:tcp_ts=1000"),
@@ -958,6 +1205,10 @@ fn build_ru_ultimate_args(auto_path: Option<&str>) -> Vec<String> {
         s("--new=general_http"),
         s("--filter-tcp=80"),
         s("--hostlist=lists/list-general.txt"),
+        s("--hostlist-exclude=lists/list-exclude.txt"),
+        s("--hostlist-exclude=lists/list-exclude-user.txt"),
+        s("--ipset-exclude=lists/ipset-exclude.txt"),
+        s("--ipset-exclude=lists/ipset-exclude-user.txt"),
         s("--payload=http_req"),
         s("--lua-desync=fake:blob=tls_max_ru:tcp_ts=1000"),
         s("--lua-desync=multisplit:pos=2:seqovl=664:seqovl_pattern=tls_max_ru:tcp_ts=1000"),
@@ -965,6 +1216,9 @@ fn build_ru_ultimate_args(auto_path: Option<&str>) -> Vec<String> {
         s("--filter-tcp=80,443,8443"),
         s("--ipset=lists/ipset-all.txt"),
         s("--hostlist-exclude=lists/list-exclude.txt"),
+        s("--hostlist-exclude=lists/list-exclude-user.txt"),
+        s("--ipset-exclude=lists/ipset-exclude.txt"),
+        s("--ipset-exclude=lists/ipset-exclude-user.txt"),
         s("--payload=tls_client_hello"),
         s("--out-range=n1-n4"),
         s("--lua-desync=fake:blob=tls_max_ru:repeats=8:tcp_ts=1000"),
@@ -972,26 +1226,35 @@ fn build_ru_ultimate_args(auto_path: Option<&str>) -> Vec<String> {
     ];
 
     if let Some(auto) = auto_path {
-        let auto_arg = format!("--hostlist-auto={auto}");
-        insert_after_in_section(
-            &mut args,
-            "general_https",
-            "--hostlist-exclude=lists/list-exclude.txt",
-            &[
-                s("--hostlist-exclude=lists/list-exclude-user.txt"),
-                auto_arg.clone(),
-            ],
-        );
-        insert_after_in_section(
-            &mut args,
-            "general_http",
-            "--hostlist=lists/list-general.txt",
-            &[
-                s("--hostlist-exclude=lists/list-exclude.txt"),
-                s("--hostlist-exclude=lists/list-exclude-user.txt"),
-                auto_arg,
-            ],
-        );
+        if mode != SplitTunnelMode::Strict {
+            let auto_arg = format!("--hostlist-auto={auto}");
+            insert_after_in_section(
+                &mut args,
+                "general_https",
+                "--hostlist-exclude=lists/list-exclude-user.txt",
+                &[auto_arg.clone()],
+            );
+            insert_after_in_section(
+                &mut args,
+                "general_http",
+                "--hostlist-exclude=lists/list-exclude-user.txt",
+                &[auto_arg],
+            );
+        }
+    }
+
+    if mode == SplitTunnelMode::Strict || mode == SplitTunnelMode::DomainsOnly {
+        let drop_general = mode == SplitTunnelMode::Strict;
+        let (prefix, blocks) = split_prefix_and_blocks(&args);
+        let kept = blocks
+            .into_iter()
+            .filter(|(_, b)| {
+                !b.iter().any(|a| {
+                    a.contains("ipset-all.txt") || (drop_general && a.contains("list-general.txt"))
+                })
+            })
+            .collect();
+        args = reassemble_prefix_and_blocks(prefix, kept);
     }
 
     args
@@ -1079,5 +1342,257 @@ mod tests {
         let game = resolve_template_args(&tpl, SplitTunnelMode::GameMode, "27000-27050", "3478", None);
         assert_eq!(game[0], "--wf-tcp-out=80,443,27000-27050");
         assert!(game.iter().any(|a| a == "--filter-tcp=27000-27050"));
+    }
+
+    #[test]
+    fn all_builtin_and_registry_strategies_satisfy_exclusion_and_discord_l7_invariants() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let all = all_strategies(&root);
+        assert!(
+            all.len() >= 100,
+            "Expected 6 builtin + 99 registry strategies, got {}",
+            all.len()
+        );
+
+        for mode in [SplitTunnelMode::Full, SplitTunnelMode::GameMode] {
+            for meta in &all {
+                let settings = Settings {
+                    strategy_id: meta.id.clone(),
+                    split_tunnel_mode: mode,
+                    auto_hostlist_enabled: false,
+                    ..Settings::default()
+                };
+                let cmd = build_command(&root, &settings)
+                    .unwrap_or_else(|e| panic!("build_command failed for {} ({:?}): {e}", meta.id, mode));
+                let (_, blocks) = split_prefix_and_blocks(&cmd.args);
+
+                let has_tpl_i = blocks
+                    .iter()
+                    .any(|(_, b)| b.iter().any(|a| a == "--template=i"));
+                let has_tpl_h = blocks
+                    .iter()
+                    .any(|(_, b)| b.iter().any(|a| a == "--template=h"));
+                let tpl_h_imports_i = blocks.iter().any(|(_, b)| {
+                    b.iter().any(|a| a == "--template=h") && b.iter().any(|a| a == "--import=i")
+                });
+
+                if has_tpl_i {
+                    let tpl_i = blocks
+                        .iter()
+                        .find(|(_, b)| b.iter().any(|a| a == "--template=i"))
+                        .unwrap();
+                    assert!(
+                        tpl_i.1.iter().any(|a| a == "--ipset-exclude=lists/ipset-exclude.txt"),
+                        "{}: --template=i missing base ipset-exclude",
+                        meta.id
+                    );
+                    assert!(
+                        tpl_i
+                            .1
+                            .iter()
+                            .any(|a| a == "--ipset-exclude=lists/ipset-exclude-user.txt"),
+                        "{}: --template=i missing user ipset-exclude",
+                        meta.id
+                    );
+                }
+                if has_tpl_h {
+                    let tpl_h = blocks
+                        .iter()
+                        .find(|(_, b)| b.iter().any(|a| a == "--template=h"))
+                        .unwrap();
+                    assert!(
+                        tpl_h
+                            .1
+                            .iter()
+                            .any(|a| a == "--hostlist-exclude=lists/list-exclude.txt"),
+                        "{}: --template=h missing base hostlist-exclude",
+                        meta.id
+                    );
+                    assert!(
+                        tpl_h
+                            .1
+                            .iter()
+                            .any(|a| a == "--hostlist-exclude=lists/list-exclude-user.txt"),
+                        "{}: --template=h missing user hostlist-exclude",
+                        meta.id
+                    );
+                }
+
+                for (_, b) in &blocks {
+                    if b.iter().any(|a| a.starts_with("--template=")) {
+                        continue;
+                    }
+                    if b.iter()
+                        .any(|a| a.starts_with("--filter-udp=") && a.contains("19294"))
+                    {
+                        assert!(
+                            b.iter().any(|a| a == "--filter-l7=discord,stun"),
+                            "{} ({:?}): Discord UDP block missing --filter-l7=discord,stun: {:?}",
+                            meta.id,
+                            mode,
+                            b
+                        );
+                        assert!(
+                            !b.iter().any(|a| a == "--dpi-desync-any-protocol=1"),
+                            "{} ({:?}): Discord UDP block still has --dpi-desync-any-protocol=1: {:?}",
+                            meta.id,
+                            mode,
+                            b
+                        );
+                        assert!(
+                            !b.iter().any(|a| a == "--payload=all"),
+                            "{} ({:?}): Discord UDP block still has --payload=all: {:?}",
+                            meta.id,
+                            mode,
+                            b
+                        );
+                    }
+
+                    let broad = b
+                        .iter()
+                        .any(|a| a.contains("list-general.txt") || a.contains("ipset-all.txt"));
+                    if !broad {
+                        continue;
+                    }
+
+                    let imports_h = has_tpl_h && b.iter().any(|a| a == "--import=h");
+                    let imports_i = has_tpl_i
+                        && (b.iter().any(|a| a == "--import=i") || (imports_h && tpl_h_imports_i));
+
+                    if !is_non_quic_udp_only_ipset_block(b) && !imports_h {
+                        assert!(
+                            b.iter()
+                                .any(|a| a == "--hostlist-exclude=lists/list-exclude-user.txt"),
+                            "{} ({:?}): broad block missing list-exclude-user.txt: {:?}",
+                            meta.id,
+                            mode,
+                            b
+                        );
+                    }
+                    if !imports_i {
+                        assert!(
+                            b.iter()
+                                .any(|a| a == "--ipset-exclude=lists/ipset-exclude-user.txt"),
+                            "{} ({:?}): broad block missing ipset-exclude-user.txt: {:?}",
+                            meta.id,
+                            mode,
+                            b
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify zapret2-ru-ultimate specifically when auto_hostlist_enabled = false
+        let ru_settings = Settings {
+            strategy_id: "zapret2-ru-ultimate".into(),
+            split_tunnel_mode: SplitTunnelMode::Full,
+            auto_hostlist_enabled: false,
+            ..Settings::default()
+        };
+        let ru_cmd = build_command(&root, &ru_settings).unwrap();
+        assert!(
+            ru_cmd
+                .args
+                .iter()
+                .filter(|a| *a == "--hostlist-exclude=lists/list-exclude-user.txt")
+                .count()
+                >= 4,
+            "zapret2-ru-ultimate should include list-exclude-user.txt on all 4 broad sections"
+        );
+        assert!(
+            ru_cmd
+                .args
+                .iter()
+                .filter(|a| *a == "--ipset-exclude=lists/ipset-exclude-user.txt")
+                .count()
+                >= 4,
+            "zapret2-ru-ultimate should include ipset-exclude-user.txt on all 4 broad sections"
+        );
+
+        // Verify preset generated files are injected into templates without duplication
+        let tpl_args = vec![
+            s("--wf-tcp-out=80,443"),
+            s("--template=i"),
+            s("--ipset-exclude=lists/ipset-exclude.txt"),
+            s("--new"),
+            s("--template=h"),
+            s("--hostlist-exclude=lists/list-exclude.txt"),
+            s("--import=i"),
+            s("--new"),
+            s("--filter-tcp=80,443"),
+            s("--hostlist=lists/list-general.txt"),
+            s("--import=h"),
+        ];
+        let norm = normalize_engine_args(tpl_args, EngineKind::Winws2, true, true);
+        assert_eq!(
+            norm.iter()
+                .filter(|a| *a == "--hostlist-exclude=lists/presets-exclude-generated.txt")
+                .count(),
+            1
+        );
+        assert_eq!(
+            norm.iter()
+                .filter(|a| *a == "--ipset-exclude=lists/presets-ipset-exclude-generated.txt")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn domains_only_strips_ipset_all_and_game_blocks_but_keeps_domains_and_discord() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let all = all_strategies(&root);
+        for meta in &all {
+            let settings = Settings {
+                strategy_id: meta.id.clone(),
+                split_tunnel_mode: SplitTunnelMode::DomainsOnly,
+                game_filter_tcp: "27000-27050".into(),
+                game_filter_udp: "3478".into(),
+                ..Settings::default()
+            };
+            let cmd = build_command(&root, &settings)
+                .unwrap_or_else(|e| panic!("DomainsOnly failed for {}: {e}", meta.id));
+            assert!(
+                !cmd.args.iter().any(|a| a.contains("ipset-all.txt")),
+                "{}: DomainsOnly must strip ipset-all.txt",
+                meta.id
+            );
+            assert!(
+                !cmd.args
+                    .iter()
+                    .any(|a| a.contains("27000-27050") || a.contains("3478") || a.contains("{{GAME_")),
+                "{}: DomainsOnly must not contain game port filters",
+                meta.id
+            );
+            let full_cmd = build_command(
+                &root,
+                &Settings {
+                    strategy_id: meta.id.clone(),
+                    split_tunnel_mode: SplitTunnelMode::Full,
+                    ..Settings::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                cmd.args.iter().any(|a| a.contains("list-general.txt")),
+                "{}: DomainsOnly must preserve list-general.txt",
+                meta.id
+            );
+            if full_cmd.args.iter().any(|a| a.contains("list-google.txt")) {
+                assert!(
+                    cmd.args.iter().any(|a| a.contains("list-google.txt")),
+                    "{}: DomainsOnly must preserve list-google.txt",
+                    meta.id
+                );
+            }
+            assert!(
+                cmd.args
+                    .iter()
+                    .any(|a| a.contains("discord.media") || a.contains("19294")),
+                "{}: DomainsOnly must preserve Discord blocks",
+                meta.id
+            );
+        }
     }
 }
