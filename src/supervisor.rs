@@ -271,12 +271,16 @@ impl Supervisor {
             } else {
                 sh.status_text.clone()
             },
-            youtube_throttle_status: if sh.youtube_status_text.is_empty() {
-                if g.settings.youtube_throttle_enabled {
-                    "Включён (применяется)".to_string()
+            youtube_throttle_status: if !g.settings.youtube_throttle_enabled {
+                if sh.youtube_status_text.starts_with("Выключен") {
+                    sh.youtube_status_text.clone()
                 } else {
                     "Выключен".to_string()
                 }
+            } else if sh.youtube_status_text.is_empty()
+                || sh.youtube_status_text.starts_with("Выключен")
+            {
+                "Включён (применяется)".to_string()
             } else {
                 sh.youtube_status_text.clone()
             },
@@ -487,24 +491,31 @@ impl Supervisor {
         self.spotify_rpc.stop();
     }
 
-    fn refresh_smart_hosts_async_with(&self, settings: &Settings) {
+    fn refresh_smart_hosts_async_with(self: &Arc<Self>, settings: &Settings) {
+        let sup = Arc::clone(self);
         let root_clone = self.root.clone();
         let sh_enabled = settings.smart_hosts_enabled;
         let yt_enabled = settings.youtube_throttle_enabled;
         let excluded = exclusions::smart_hosts_excluded_domains(&self.root, settings);
         let watched = exclusions::watched_hosts_conflict_domains(settings);
         std::thread::spawn(move || {
-            let _ = crate::smart_hosts::refresh_all(
+            let st = crate::smart_hosts::refresh_all(
                 &root_clone,
                 sh_enabled,
                 yt_enabled,
                 &excluded,
                 &watched,
             );
+            if st.youtube_status_text.starts_with("Ошибка") {
+                sup.log(format!("YouTubeThrottle: {}", st.youtube_status_text));
+            }
+            if st.status_text.starts_with("Ошибка") {
+                sup.log(format!("SmartHosts: {}", st.status_text));
+            }
         });
     }
 
-    pub fn refresh_smart_hosts_async(&self) {
+    pub fn refresh_smart_hosts_async(self: &Arc<Self>) {
         let settings = self.inner.lock().unwrap().settings.clone();
         self.refresh_smart_hosts_async_with(&settings);
     }
