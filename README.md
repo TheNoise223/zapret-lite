@@ -28,3 +28,4 @@ cargo build --release
 - Движок: [bol-van/zapret](https://github.com/bol-van/zapret) / [bol-van/zapret2](https://github.com/bol-van/zapret2)
 - Оригинальный GUI-проект: [mqclass/zapret2-gui](https://github.com/mqclass/zapret2-gui)
 - Лицензия: MIT
+- Семикратный тестировщик: t.me/TelescopeMustD1eSafeplace
