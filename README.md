@@ -29,3 +29,4 @@ cargo build --release
 - Оригинальный GUI-проект: [mqclass/zapret2-gui](https://github.com/mqclass/zapret2-gui)
 - ИИ-соавтор (Contributors): Google Gemini ([`gemini-code-assist[bot]`](https://github.com/apps/gemini-code-assist))
 - Лицензия: MIT
+- Семикратный тестировщик: t.me/TelescopeMustD1eSafeplace
