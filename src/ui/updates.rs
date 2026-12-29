@@ -96,7 +96,8 @@ pub fn render_updates_section(
     let active_info = input.update_info.filter(|i| i.channel == selected_channel);
 
     if input.compact {
-        ui.horizontal_wrapped(|ui| {
+        let avail_w = ui.available_width();
+        let draw_left = |ui: &mut egui::Ui| {
             ui.label(RichText::new(tr("Обновления", "Updates")).strong());
             ui.label(
                 RichText::new(format!("v{CURRENT_VERSION}"))
@@ -137,36 +138,68 @@ pub fn render_updates_section(
                         .color(pal.text_muted),
                 );
             }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(
-                        !input.busy && !input.checking,
-                        egui::Button::new(tr("Проверить", "Check")),
-                    )
-                    .on_hover_text(tr(
-                        "Запросить последние релизы на GitHub",
-                        "Fetch latest releases from GitHub",
-                    ))
-                    .clicked()
-                {
-                    check_clicked = true;
-                }
-                egui::ComboBox::from_id_salt(input.combo_id)
-                    .selected_text(selected_channel.short_label())
-                    .width(78.0)
-                    .show_ui(ui, |ui| {
-                        for ch in UpdateChannel::ALL {
-                            if ui
-                                .selectable_value(&mut selected_channel, ch, ch.label())
-                                .changed()
-                            {
-                                channel_changed = true;
-                            }
+        };
+        let draw_right = |ui: &mut egui::Ui,
+                          selected_channel: &mut UpdateChannel,
+                          channel_changed: &mut bool,
+                          check_clicked: &mut bool| {
+            if ui
+                .add_enabled(
+                    !input.busy && !input.checking,
+                    egui::Button::new(tr("Проверить", "Check")),
+                )
+                .on_hover_text(tr(
+                    "Запросить последние релизы на GitHub",
+                    "Fetch latest releases from GitHub",
+                ))
+                .clicked()
+            {
+                *check_clicked = true;
+            }
+            egui::ComboBox::from_id_salt(input.combo_id)
+                .selected_text(selected_channel.short_label())
+                .width(78.0)
+                .show_ui(ui, |ui| {
+                    for ch in UpdateChannel::ALL {
+                        if ui
+                            .selectable_value(selected_channel, ch, ch.label())
+                            .changed()
+                        {
+                            *channel_changed = true;
                         }
+                    }
+                });
+        };
+
+        if avail_w >= 440.0 {
+            let row_h = 26.0;
+            ui.allocate_ui_with_layout(
+                egui::vec2(avail_w, row_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    draw_left(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        draw_right(ui, &mut selected_channel, &mut channel_changed, &mut check_clicked);
                     });
-            });
-        });
+                },
+            );
+        } else {
+            ui.allocate_ui_with_layout(
+                egui::vec2(avail_w, 22.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    draw_left(ui);
+                },
+            );
+            ui.add_space(4.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(avail_w, 26.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    draw_right(ui, &mut selected_channel, &mut channel_changed, &mut check_clicked);
+                },
+            );
+        }
     } else {
         ui.label(
             RichText::new(tr(

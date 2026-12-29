@@ -920,14 +920,16 @@ pub struct AppSplitController {
     active: Option<ActiveGate>,
     status_text: String,
     mode: AppSplitMode,
+    apps_count: usize,
 }
 
 impl Default for AppSplitController {
     fn default() -> Self {
         Self {
             active: None,
-            status_text: "Выкл (все программы)".to_string(),
+            status_text: crate::i18n::tr("Выкл (все программы)", "Off (all apps)").to_string(),
             mode: AppSplitMode::All,
+            apps_count: 0,
         }
     }
 }
@@ -938,18 +940,70 @@ impl AppSplitController {
     }
 
     pub fn status(&self) -> (bool, String) {
-        (self.active.is_some(), self.status_text.clone())
+        let active = self.active.is_some();
+        let text = Self::format_status(active, self.mode, self.apps_count);
+        (active, text)
+    }
+
+    fn format_status(active: bool, mode: AppSplitMode, apps_count: usize) -> String {
+        let en = crate::i18n::is_en();
+        if !active {
+            return match mode {
+                AppSplitMode::All => crate::i18n::tr("Выкл (все программы)", "Off (all apps)").to_string(),
+                AppSplitMode::ExcludeSelected if apps_count == 0 => crate::i18n::tr(
+                    "Кроме выбранных (список пуст — фильтр не требуется)",
+                    "Exclude selected (empty list — no filter needed)",
+                )
+                .to_string(),
+                AppSplitMode::OnlySelected if apps_count == 0 => crate::i18n::tr(
+                    "Только выбранные (список пуст — трафик идёт напрямую)",
+                    "Only selected (empty list — traffic goes direct)",
+                )
+                .to_string(),
+                AppSplitMode::ExcludeSelected => crate::i18n::tr(
+                    "Остановлен (кроме выбранных)",
+                    "Stopped (exclude selected)",
+                )
+                .to_string(),
+                AppSplitMode::OnlySelected => crate::i18n::tr(
+                    "Остановлен (только выбранные)",
+                    "Stopped (only selected)",
+                )
+                .to_string(),
+            };
+        }
+        match mode {
+            AppSplitMode::ExcludeSelected => {
+                if en {
+                    format!("Active: exclude selected ({apps_count} apps)")
+                } else {
+                    format!("Активен: кроме выбранных ({apps_count} прогр.)")
+                }
+            }
+            AppSplitMode::OnlySelected => {
+                if apps_count == 0 {
+                    crate::i18n::tr(
+                        "Активен: только выбранные (0 прогр. — весь трафик мимо)",
+                        "Active: only selected (0 apps — all traffic bypassed)",
+                    )
+                    .to_string()
+                } else if en {
+                    format!("Active: only selected ({apps_count} apps)")
+                } else {
+                    format!("Активен: только выбранные ({apps_count} прогр.)")
+                }
+            }
+            AppSplitMode::All => {
+                crate::i18n::tr("Выкл (все программы)", "Off (all apps)").to_string()
+            }
+        }
     }
 
     pub fn stop(&mut self) {
         if let Some(mut g) = self.active.take() {
             g.shutdown();
         }
-        self.status_text = match self.mode {
-            AppSplitMode::All => "Выкл (все программы)".to_string(),
-            AppSplitMode::ExcludeSelected => "Остановлен (кроме выбранных)".to_string(),
-            AppSplitMode::OnlySelected => "Остановлен (только выбранные)".to_string(),
-        };
+        self.status_text = Self::format_status(false, self.mode, self.apps_count);
     }
 
     pub fn start(
@@ -961,19 +1015,19 @@ impl AppSplitController {
     ) -> Result<(), String> {
         self.stop();
         self.mode = mode;
+        self.apps_count = apps.len();
 
         if mode == AppSplitMode::All {
-            self.status_text = "Выкл (все программы)".to_string();
+            self.status_text = Self::format_status(false, mode, 0);
             return Ok(());
         }
 
         let selected = SelectedApps::from_list(apps);
-        if mode == AppSplitMode::ExcludeSelected && selected.is_empty() {
-            self.status_text = "Кроме выбранных (список пуст — фильтр не требуется)".to_string();
-            return Ok(());
-        }
-        if mode == AppSplitMode::OnlySelected && selected.is_empty() {
-            self.status_text = "Только выбранные (список пуст — трафик идёт напрямую)".to_string();
+        if (mode == AppSplitMode::ExcludeSelected || mode == AppSplitMode::OnlySelected)
+            && selected.is_empty()
+        {
+            self.apps_count = 0;
+            self.status_text = Self::format_status(false, mode, 0);
             return Ok(());
         }
 
@@ -1166,19 +1220,7 @@ impl AppSplitController {
             handles: vec![h_gate_recv, h_gate_bypass, h_sock, h_flow],
             threads,
         });
-        self.status_text = match mode {
-            AppSplitMode::ExcludeSelected => {
-                format!("Активен: кроме выбранных ({} прогр.)", apps.len())
-            }
-            AppSplitMode::OnlySelected => {
-                if apps.is_empty() {
-                    "Активен: только выбранные (0 прогр. — весь трафик мимо)".to_string()
-                } else {
-                    format!("Активен: только выбранные ({} прогр.)", apps.len())
-                }
-            }
-            AppSplitMode::All => "Выкл (все программы)".to_string(),
-        };
+        self.status_text = Self::format_status(true, mode, apps.len());
         Ok(())
     }
 }

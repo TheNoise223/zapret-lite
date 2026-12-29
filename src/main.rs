@@ -177,6 +177,7 @@ impl ZapretApp {
         self.ui_state.lang_mode = mode;
         set_lang_mode(mode);
         let _ = save_ui_state(&self.app_root, &self.ui_state);
+        let _ = self.tx.send(WorkerCmd::SetLang(mode));
     }
 
     fn request_update_check(&mut self, channel: UpdateChannel, silent: bool) {

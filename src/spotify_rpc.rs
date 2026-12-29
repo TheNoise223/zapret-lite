@@ -122,11 +122,11 @@ impl SpotifyRpcController {
 
 fn compute_idle_status(enabled: bool, client_id: &str) -> String {
     if !enabled {
-        "Выключен".to_string()
+        crate::i18n::tr("Выключен", "Disabled").to_string()
     } else if client_id.is_empty() {
-        "Не задан Application ID".to_string()
+        crate::i18n::tr("Не задан Application ID", "Application ID not set").to_string()
     } else {
-        "Запуск...".to_string()
+        crate::i18n::tr("Запуск...", "Starting...").to_string()
     }
 }
 
@@ -198,7 +198,7 @@ fn run_loop(ctrl: Arc<SpotifyRpcController>) {
                     has_active_presence = false;
                     last_sent_track = None;
                 }
-                ctrl.set_status("Ожидание трека Spotify");
+                ctrl.set_status(crate::i18n::tr("Ожидание трека Spotify", "Waiting for Spotify track"));
             }
             Some(tr) => {
                 if discord.is_none() {
@@ -208,7 +208,7 @@ fn run_loop(ctrl: Arc<SpotifyRpcController>) {
                             last_sent_track = None;
                         }
                         Err(_) => {
-                            ctrl.set_status("Ожидание Discord");
+                            ctrl.set_status(crate::i18n::tr("Ожидание Discord", "Waiting for Discord"));
                             wait_poll(&ctrl);
                             continue;
                         }
@@ -241,7 +241,13 @@ fn run_loop(ctrl: Arc<SpotifyRpcController>) {
                             has_active_presence = true;
                             last_sent_track = Some(key);
                             let label = if tr.artist.is_empty() {
-                                format!("Слушает: {}", tr.title)
+                                if crate::i18n::is_en() {
+                                    format!("Listening: {}", tr.title)
+                                } else {
+                                    format!("Слушает: {}", tr.title)
+                                }
+                            } else if crate::i18n::is_en() {
+                                format!("Listening: {} — {}", tr.artist, tr.title)
                             } else {
                                 format!("Слушает: {} — {}", tr.artist, tr.title)
                             };
@@ -251,7 +257,10 @@ fn run_loop(ctrl: Arc<SpotifyRpcController>) {
                             discord = None;
                             has_active_presence = false;
                             last_sent_track = None;
-                            ctrl.set_status("Переподключение к Discord...");
+                            ctrl.set_status(crate::i18n::tr(
+                                "Переподключение к Discord...",
+                                "Reconnecting to Discord...",
+                            ));
                         }
                     }
                 }

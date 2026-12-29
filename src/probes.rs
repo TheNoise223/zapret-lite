@@ -215,21 +215,40 @@ fn probe_url(agent: &ureq::Agent, name: &str, url: &str, deep_body: bool) -> Pro
             let (status, message) = if stalled {
                 (
                     ProbeStatus::Degraded,
-                    format!("Обрыв/зависание тела после {bytes_read} байт ({total_ms} мс)"),
+                    if crate::i18n::is_en() {
+                        format!("Body stalled/dropped after {bytes_read} bytes ({total_ms} ms)")
+                    } else {
+                        format!("Обрыв/зависание тела после {bytes_read} байт ({total_ms} мс)")
+                    },
                 )
             } else if http_ok {
                 if deep_body {
                     (
                         ProbeStatus::Operational,
-                        format!("OK ({total_ms} мс, прочитано {bytes_read} байт)"),
+                        if crate::i18n::is_en() {
+                            format!("OK ({total_ms} ms, read {bytes_read} bytes)")
+                        } else {
+                            format!("OK ({total_ms} мс, прочитано {bytes_read} байт)")
+                        },
                     )
                 } else {
-                    (ProbeStatus::Operational, format!("OK ({elapsed_ms} мс)"))
+                    (
+                        ProbeStatus::Operational,
+                        if crate::i18n::is_en() {
+                            format!("OK ({elapsed_ms} ms)")
+                        } else {
+                            format!("OK ({elapsed_ms} мс)")
+                        },
+                    )
                 }
             } else {
                 (
                     ProbeStatus::Degraded,
-                    format!("HTTP {code} ({elapsed_ms} мс)"),
+                    if crate::i18n::is_en() {
+                        format!("HTTP {code} ({elapsed_ms} ms)")
+                    } else {
+                        format!("HTTP {code} ({elapsed_ms} мс)")
+                    },
                 )
             };
 
@@ -248,7 +267,11 @@ fn probe_url(agent: &ureq::Agent, name: &str, url: &str, deep_body: bool) -> Pro
             latency_ms: Some(elapsed_ms),
             http_status: Some(code),
             bytes_read: 0,
-            message: format!("HTTP {code} ({elapsed_ms} мс)"),
+            message: if crate::i18n::is_en() {
+                format!("HTTP {code} ({elapsed_ms} ms)")
+            } else {
+                format!("HTTP {code} ({elapsed_ms} мс)")
+            },
         },
         Err(e) => ProbeMetric {
             target: name.to_string(),
@@ -256,7 +279,11 @@ fn probe_url(agent: &ureq::Agent, name: &str, url: &str, deep_body: bool) -> Pro
             latency_ms: None,
             http_status: None,
             bytes_read: 0,
-            message: format!("Ошибка TCP/TLS/DPI: {e}"),
+            message: if crate::i18n::is_en() {
+                format!("TCP/TLS/DPI error: {e}")
+            } else {
+                format!("Ошибка TCP/TLS/DPI: {e}")
+            },
         },
     }
 }
@@ -272,7 +299,13 @@ pub fn probe_canary(agent: &ureq::Agent, name: &str, url: &str) -> ProbeMetric {
         Ok(resp) => {
             let code = resp.status();
             let message = if (200..400).contains(&code) {
-                format!("OK ({elapsed_ms} мс)")
+                if crate::i18n::is_en() {
+                    format!("OK ({elapsed_ms} ms)")
+                } else {
+                    format!("OK ({elapsed_ms} мс)")
+                }
+            } else if crate::i18n::is_en() {
+                format!("HTTP {code} (TLS OK, {elapsed_ms} ms)")
             } else {
                 format!("HTTP {code} (TLS OK, {elapsed_ms} мс)")
             };
@@ -291,7 +324,11 @@ pub fn probe_canary(agent: &ureq::Agent, name: &str, url: &str) -> ProbeMetric {
             latency_ms: Some(elapsed_ms),
             http_status: Some(code),
             bytes_read: 0,
-            message: format!("HTTP {code} (TLS OK, {elapsed_ms} мс)"),
+            message: if crate::i18n::is_en() {
+                format!("HTTP {code} (TLS OK, {elapsed_ms} ms)")
+            } else {
+                format!("HTTP {code} (TLS OK, {elapsed_ms} мс)")
+            },
         },
         Err(e) => ProbeMetric {
             target: name.to_string(),
@@ -299,7 +336,11 @@ pub fn probe_canary(agent: &ureq::Agent, name: &str, url: &str) -> ProbeMetric {
             latency_ms: None,
             http_status: None,
             bytes_read: 0,
-            message: format!("Регрессия ({e})"),
+            message: if crate::i18n::is_en() {
+                format!("Regression ({e})")
+            } else {
+                format!("Регрессия ({e})")
+            },
         },
     }
 }
@@ -468,14 +509,29 @@ pub fn probe_googlevideo_cdn(agent: &ureq::Agent) -> ProbeMetric {
                 match parse_report_mapping_summary(&text) {
                     Some((ip, cluster)) => (
                         ProbeStatus::Operational,
-                        format!("OK ({total_ms} мс · {cluster}, {ip})"),
+                        if crate::i18n::is_en() {
+                            format!("OK ({total_ms} ms · {cluster}, {ip})")
+                        } else {
+                            format!("OK ({total_ms} мс · {cluster}, {ip})")
+                        },
                     ),
-                    None => (ProbeStatus::Operational, format!("OK ({total_ms} мс)")),
+                    None => (
+                        ProbeStatus::Operational,
+                        if crate::i18n::is_en() {
+                            format!("OK ({total_ms} ms)")
+                        } else {
+                            format!("OK ({total_ms} мс)")
+                        },
+                    ),
                 }
             } else {
                 (
                     ProbeStatus::Degraded,
-                    format!("HTTP {code} ({elapsed_ms} мс)"),
+                    if crate::i18n::is_en() {
+                        format!("HTTP {code} ({elapsed_ms} ms)")
+                    } else {
+                        format!("HTTP {code} ({elapsed_ms} мс)")
+                    },
                 )
             };
             ProbeMetric {
@@ -493,7 +549,11 @@ pub fn probe_googlevideo_cdn(agent: &ureq::Agent) -> ProbeMetric {
             latency_ms: Some(elapsed_ms),
             http_status: Some(code),
             bytes_read: 0,
-            message: format!("HTTP {code} ({elapsed_ms} мс)"),
+            message: if crate::i18n::is_en() {
+                format!("HTTP {code} ({elapsed_ms} ms)")
+            } else {
+                format!("HTTP {code} ({elapsed_ms} мс)")
+            },
         },
         Err(e) => ProbeMetric {
             target: name.to_string(),
@@ -501,7 +561,11 @@ pub fn probe_googlevideo_cdn(agent: &ureq::Agent) -> ProbeMetric {
             latency_ms: None,
             http_status: None,
             bytes_read: 0,
-            message: format!("Ошибка TCP/TLS/DPI: {e}"),
+            message: if crate::i18n::is_en() {
+                format!("TCP/TLS/DPI error: {e}")
+            } else {
+                format!("Ошибка TCP/TLS/DPI: {e}")
+            },
         },
     }
 }

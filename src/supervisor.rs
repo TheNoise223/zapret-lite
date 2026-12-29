@@ -72,9 +72,13 @@ impl Supervisor {
     pub fn new(root: PathBuf) -> Arc<Self> {
         let settings = load_settings(&root);
         let watchdog_status = if settings.watchdog_enabled {
-            format!("Ожидает (интервал {} мин)", settings.watchdog_interval_minutes)
+            if crate::i18n::is_en() {
+                format!("Waiting (interval {} min)", settings.watchdog_interval_minutes)
+            } else {
+                format!("Ожидает (интервал {} мин)", settings.watchdog_interval_minutes)
+            }
         } else {
-            "Выключен".to_string()
+            crate::i18n::tr("Выключен", "Disabled").to_string()
         };
         let mut logs = VecDeque::with_capacity(MAX_LOG_LINES);
         logs.push_back(format!(
@@ -117,6 +121,11 @@ impl Supervisor {
                 sh_state.external_hosts_warnings = conflicts;
                 crate::smart_hosts::save_state(&root, &sh_state);
             }
+            crate::smart_hosts::localize_state(
+                &mut sh_state,
+                settings.smart_hosts_enabled,
+                settings.youtube_throttle_enabled,
+            );
             sh_state
         };
         let autostart_enabled = is_autostart_enabled();
@@ -332,29 +341,33 @@ impl Supervisor {
             #[cfg(feature = "spotify-rpc")]
             spotify_rpc_status: self.spotify_rpc.status(),
             #[cfg(not(feature = "spotify-rpc"))]
-            spotify_rpc_status: "Не установлено (доступно в установщике)".to_string(),
+            spotify_rpc_status: crate::i18n::tr(
+                "Не установлено (доступно в установщике)",
+                "Not installed (available in installer)",
+            )
+            .to_string(),
             smart_hosts_active: sh.active && settings.smart_hosts_enabled,
             smart_hosts_status: if !settings.smart_hosts_enabled {
                 if sh.status_text.is_empty() {
-                    "Отключён пользователем".to_string()
+                    crate::i18n::tr("Отключён пользователем", "Disabled by user").to_string()
                 } else {
                     sh.status_text.clone()
                 }
             } else if sh.status_text.is_empty() {
-                "Ожидает проверки".to_string()
+                crate::i18n::tr("Ожидает проверки", "Waiting for check").to_string()
             } else {
                 sh.status_text.clone()
             },
             youtube_throttle_status: if !settings.youtube_throttle_enabled {
-                if sh.youtube_status_text.starts_with("Выключен") {
+                if crate::smart_hosts::is_disabled_status(&sh.youtube_status_text) {
                     sh.youtube_status_text.clone()
                 } else {
-                    "Выключен".to_string()
+                    crate::i18n::tr("Выключен", "Disabled").to_string()
                 }
             } else if sh.youtube_status_text.is_empty()
-                || sh.youtube_status_text.starts_with("Выключен")
+                || crate::smart_hosts::is_disabled_status(&sh.youtube_status_text)
             {
-                "Включён (применяется)".to_string()
+                crate::i18n::tr("Включён (применяется)", "Enabled (applying)").to_string()
             } else {
                 sh.youtube_status_text.clone()
             },
@@ -595,14 +608,46 @@ impl Supervisor {
                 &excluded,
                 &watched,
             );
-            if st.youtube_status_text.starts_with("Ошибка") {
+            if crate::smart_hosts::is_hosts_error_status(&st.youtube_status_text) {
                 sup.log(format!("YouTubeThrottle: {}", st.youtube_status_text));
             }
-            if st.status_text.starts_with("Ошибка") {
+            if crate::smart_hosts::is_hosts_error_status(&st.status_text) {
                 sup.log(format!("SmartHosts: {}", st.status_text));
             }
             sup.inner.lock().unwrap().smart_hosts_state = st;
         });
+    }
+
+    pub fn on_language_changed(&self) {
+        let mut g = self.inner.lock().unwrap();
+        let sh_en = g.settings.smart_hosts_enabled;
+        let yt_en = g.settings.youtube_throttle_enabled;
+        crate::smart_hosts::localize_state(&mut g.smart_hosts_state, sh_en, yt_en);
+        g.proxy_warning_checked_at = Instant::now() - Duration::from_secs(60);
+        if g.settings.watchdog_enabled {
+            if g.watchdog_status.starts_with("Ожидает")
+                || g.watchdog_status.starts_with("Waiting")
+                || g.watchdog_status.starts_with("Выключен")
+                || g.watchdog_status.starts_with("Disabled")
+            {
+                g.watchdog_status = if crate::i18n::is_en() {
+                    format!("Waiting (interval {} min)", g.settings.watchdog_interval_minutes)
+                } else {
+                    format!("Ожидает (интервал {} мин)", g.settings.watchdog_interval_minutes)
+                };
+            } else if g.watchdog_status.starts_with("Обход остановлен")
+                || g.watchdog_status.starts_with("Bypass stopped")
+            {
+                g.watchdog_status =
+                    crate::i18n::tr("Обход остановлен", "Bypass stopped").to_string();
+            } else if g.watchdog_status.starts_with("Проверка")
+                || g.watchdog_status.starts_with("Checking")
+            {
+                g.watchdog_status = crate::i18n::tr("Проверка...", "Checking...").to_string();
+            }
+        } else {
+            g.watchdog_status = crate::i18n::tr("Выключен", "Disabled").to_string();
+        }
     }
 
     pub fn refresh_smart_hosts_async(self: &Arc<Self>) {
@@ -659,9 +704,13 @@ impl Supervisor {
             if wd_changed {
                 g.watchdog_gen += 1;
                 g.watchdog_status = if g.settings.watchdog_enabled {
-                    format!("Ожидает (интервал {} мин)", g.settings.watchdog_interval_minutes)
+                    if crate::i18n::is_en() {
+                        format!("Waiting (interval {} min)", g.settings.watchdog_interval_minutes)
+                    } else {
+                        format!("Ожидает (интервал {} мин)", g.settings.watchdog_interval_minutes)
+                    }
                 } else {
-                    "Выключен".to_string()
+                    crate::i18n::tr("Выключен", "Disabled").to_string()
                 };
             }
             (
@@ -1015,7 +1064,7 @@ impl Supervisor {
                 let mins = g.settings.watchdog_interval_minutes.max(1) as u64;
                 let en = g.settings.watchdog_enabled;
                 if !en {
-                    g.watchdog_status = "Выключен".to_string();
+                    g.watchdog_status = crate::i18n::tr("Выключен", "Disabled").to_string();
                 }
                 (Duration::from_secs(mins * 60), g.watchdog_gen, en)
             };
@@ -1044,40 +1093,85 @@ impl Supervisor {
                 g.running.is_some() && !g.auto_tune_running
             };
             if !is_running {
-                sup.inner.lock().unwrap().watchdog_status = "Обход остановлен".to_string();
+                sup.inner.lock().unwrap().watchdog_status =
+                    crate::i18n::tr("Обход остановлен", "Bypass stopped").to_string();
                 continue;
             }
 
-            sup.inner.lock().unwrap().watchdog_status = "Проверка...".to_string();
+            sup.inner.lock().unwrap().watchdog_status =
+                crate::i18n::tr("Проверка...", "Checking...").to_string();
             let (yt, dc) = run_quick_health();
             let ok = yt.status == ProbeStatus::Operational && dc.status == ProbeStatus::Operational;
             if ok {
-                let msg = format!(
-                    "OK ({}) · YT {}мс, DC {}мс",
-                    local_hms(),
-                    yt.latency_ms.unwrap_or(0),
-                    dc.latency_ms.unwrap_or(0)
-                );
+                let msg = if crate::i18n::is_en() {
+                    format!(
+                        "OK ({}) · YT {}ms, DC {}ms",
+                        local_hms(),
+                        yt.latency_ms.unwrap_or(0),
+                        dc.latency_ms.unwrap_or(0)
+                    )
+                } else {
+                    format!(
+                        "OK ({}) · YT {}мс, DC {}мс",
+                        local_hms(),
+                        yt.latency_ms.unwrap_or(0),
+                        dc.latency_ms.unwrap_or(0)
+                    )
+                };
                 sup.inner.lock().unwrap().watchdog_status = msg;
                 sup.log(format!(
-                    "Watchdog: ОК (YT {}мс, DC {}мс)",
+                    "Watchdog: OK (YT {}ms, DC {}ms)",
                     yt.latency_ms.unwrap_or(0),
                     dc.latency_ms.unwrap_or(0)
                 ));
             } else {
-                let warn = format!(
-                    "Деградация ({}) · YT={}, DC={} — автоподбор",
-                    local_hms(),
-                    yt.status.label(),
-                    dc.status.label()
-                );
+                let warn = if crate::i18n::is_en() {
+                    format!(
+                        "Degraded ({}) · YT={}, DC={} — auto-tuning",
+                        local_hms(),
+                        yt.status.label(),
+                        dc.status.label()
+                    )
+                } else {
+                    format!(
+                        "Деградация ({}) · YT={}, DC={} — автоподбор",
+                        local_hms(),
+                        yt.status.label(),
+                        dc.status.label()
+                    )
+                };
                 sup.inner.lock().unwrap().watchdog_status = warn.clone();
                 sup.log(format!("Watchdog: {warn}"));
-                sup.emit_notification("zapret-lite", &format!("Watchdog обнаружил сбой: YT={}, DC={}. Запущен автоподбор.", yt.status.label(), dc.status.label()));
+                let balloon = if crate::i18n::is_en() {
+                    format!(
+                        "Watchdog detected a failure: YT={}, DC={}. Running AutoTune.",
+                        yt.status.label(),
+                        dc.status.label()
+                    )
+                } else {
+                    format!(
+                        "Watchdog обнаружил сбой: YT={}, DC={}. Запущен автоподбор.",
+                        yt.status.label(),
+                        dc.status.label()
+                    )
+                };
+                sup.emit_notification("zapret-lite", &balloon);
                 if let Ok((_, applied)) = sup.run_auto_tune(None) {
                     let after = match applied {
-                        Some(id) => format!("Переключено на {id} ({})", local_hms()),
-                        None => format!("Сбой, рабочая стратегия не найдена ({})", local_hms()),
+                        Some(id) => {
+                            if crate::i18n::is_en() {
+                                format!("Switched to {id} ({})", local_hms())
+                            } else {
+                                format!("Переключено на {id} ({})", local_hms())
+                            }
+                        }
+                        None => {
+                            if crate::i18n::is_en() {
+                                format!("Failed, no working strategy found ({})", local_hms())
+                            } else {
+                                format!("Сбой, рабочая стратегия не найдена ({})", local_hms())
+                            }
+                        }
                     };
                     sup.inner.lock().unwrap().watchdog_status = after;
                 }

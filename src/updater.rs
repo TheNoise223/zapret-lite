@@ -178,20 +178,45 @@ pub fn check_for_update(channel: UpdateChannel) -> Result<UpdateInfo, String> {
         .set("User-Agent", &format!("zapret-lite/{CURRENT_VERSION}"))
         .set("Accept", "application/vnd.github+json")
         .call()
-        .map_err(|e| format!("Не удалось проверить обновления на GitHub: {e}"))?;
+        .map_err(|e| {
+            if crate::i18n::is_en() {
+                format!("Failed to check GitHub updates: {e}")
+            } else {
+                format!("Не удалось проверить обновления на GitHub: {e}")
+            }
+        })?;
 
-    let body = resp
-        .into_string()
-        .map_err(|e| format!("Ошибка чтения ответа GitHub API: {e}"))?;
+    let body = resp.into_string().map_err(|e| {
+        if crate::i18n::is_en() {
+            format!("Failed to read GitHub API response: {e}")
+        } else {
+            format!("Ошибка чтения ответа GitHub API: {e}")
+        }
+    })?;
 
     let rel: GithubRelease = match channel {
-        UpdateChannel::Stable => serde_json::from_str(&body)
-            .map_err(|e| format!("Некорректный JSON от GitHub Releases: {e}"))?,
+        UpdateChannel::Stable => serde_json::from_str(&body).map_err(|e| {
+            if crate::i18n::is_en() {
+                format!("Invalid JSON from GitHub Releases: {e}")
+            } else {
+                format!("Некорректный JSON от GitHub Releases: {e}")
+            }
+        })?,
         UpdateChannel::Beta => {
-            let releases: Vec<GithubRelease> = serde_json::from_str(&body)
-                .map_err(|e| format!("Некорректный JSON от GitHub Releases: {e}"))?;
-            select_release_for_channel(releases, channel)
-                .ok_or_else(|| "На GitHub пока нет подходящих релизов".to_string())?
+            let releases: Vec<GithubRelease> = serde_json::from_str(&body).map_err(|e| {
+                if crate::i18n::is_en() {
+                    format!("Invalid JSON from GitHub Releases: {e}")
+                } else {
+                    format!("Некорректный JSON от GitHub Releases: {e}")
+                }
+            })?;
+            select_release_for_channel(releases, channel).ok_or_else(|| {
+                crate::i18n::tr(
+                    "На GitHub пока нет подходящих релизов",
+                    "No matching releases found on GitHub yet",
+                )
+                .to_string()
+            })?
         }
     };
 
@@ -224,14 +249,29 @@ pub fn download_and_launch_installer(download_url: &str) -> Result<PathBuf, Stri
         .get(download_url)
         .set("User-Agent", &format!("zapret-lite/{CURRENT_VERSION}"))
         .call()
-        .map_err(|e| format!("Ошибка скачивания установщика: {e}"))?;
+        .map_err(|e| {
+            if crate::i18n::is_en() {
+                format!("Failed to download installer: {e}")
+            } else {
+                format!("Ошибка скачивания установщика: {e}")
+            }
+        })?;
 
     let out_path = std::env::temp_dir().join("zapret-lite-update-setup.exe");
-    let mut file = fs::File::create(&out_path)
-        .map_err(|e| format!("Не удалось создать {}: {e}", out_path.display()))?;
+    let mut file = fs::File::create(&out_path).map_err(|e| {
+        if crate::i18n::is_en() {
+            format!("Failed to create {}: {e}", out_path.display())
+        } else {
+            format!("Не удалось создать {}: {e}", out_path.display())
+        }
+    })?;
     let total = std::io::copy(&mut resp.into_reader(), &mut file).map_err(|e| {
         let _ = fs::remove_file(&out_path);
-        format!("Ошибка загрузки файла установщика: {e}")
+        if crate::i18n::is_en() {
+            format!("Failed to download installer file: {e}")
+        } else {
+            format!("Ошибка загрузки файла установщика: {e}")
+        }
     })?;
     drop(file);
 
@@ -243,15 +283,25 @@ pub fn download_and_launch_installer(download_url: &str) -> Result<PathBuf, Stri
 
     if total < 512 * 1024 || !magic_ok {
         let _ = fs::remove_file(&out_path);
-        return Err(format!(
-            "Скачанный файл не похож на валидный установщик Windows ({total} байт)"
-        ));
+        return Err(if crate::i18n::is_en() {
+            format!("Downloaded file is not a valid Windows installer ({total} bytes)")
+        } else {
+            format!(
+                "Скачанный файл не похож на валидный установщик Windows ({total} байт)"
+            )
+        });
     }
 
     Command::new(&out_path)
         .arg("--update")
         .spawn()
-        .map_err(|e| format!("Не удалось запустить установщик {}: {e}", out_path.display()))?;
+        .map_err(|e| {
+            if crate::i18n::is_en() {
+                format!("Failed to launch installer {}: {e}", out_path.display())
+            } else {
+                format!("Не удалось запустить установщик {}: {e}", out_path.display())
+            }
+        })?;
 
     Ok(out_path)
 }

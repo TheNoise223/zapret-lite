@@ -30,10 +30,18 @@ fn lists_dir(root: &Path) -> PathBuf {
 
 fn resolve_allowed(root: &Path, name: &str, require_writable: bool) -> Result<PathBuf, String> {
     let Some((fname, _, editable)) = LISTS.iter().find(|(n, _, _)| *n == name) else {
-        return Err(format!("Недопустимое имя списка: {name}"));
+        return Err(if crate::i18n::is_en() {
+            format!("Invalid list name: {name}")
+        } else {
+            format!("Недопустимое имя списка: {name}")
+        });
     };
     if require_writable && !*editable {
-        return Err(format!("Список {fname} доступен только для чтения"));
+        return Err(if crate::i18n::is_en() {
+            format!("List {fname} is read-only")
+        } else {
+            format!("Список {fname} доступен только для чтения")
+        });
     }
     Ok(lists_dir(root).join(fname))
 }

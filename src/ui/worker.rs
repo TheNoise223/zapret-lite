@@ -7,7 +7,7 @@ use eframe::egui;
 
 use zapret_lite::app_split::RunningAppInfo;
 use zapret_lite::config::{Settings, UpdateChannel};
-use zapret_lite::i18n::{is_en, tr};
+use zapret_lite::i18n::{is_en, tr, LangMode};
 use zapret_lite::ipc::{is_daemon_alive, send_request, Request, Response, StatusPayload};
 use zapret_lite::lists::ListMeta;
 use zapret_lite::probes::{DiagnosticsReport, StrategyProbeResult};
@@ -43,6 +43,7 @@ pub enum WorkerCmd {
     ClearLogs,
     RepairDriver,
     SetAutostart(bool),
+    SetLang(LangMode),
     ShutdownDaemon,
     SetLogsPolling(bool),
     SetWindowState {
@@ -653,6 +654,15 @@ pub fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEv
                                 _ => {}
                             }
                             send_ev(WorkerEvent::Busy(false));
+                        }
+                        WorkerCmd::SetLang(mode) => {
+                            if let Ok(Response::Status(st)) =
+                                send_request(&Request::SetLanguage { mode })
+                            {
+                                emit_status_if_changed(st, true, &mut last_status_fp, win_focused);
+                            } else if let Some(st) = fetch_status() {
+                                emit_status_if_changed(st, true, &mut last_status_fp, win_focused);
+                            }
                         }
                         WorkerCmd::ShutdownDaemon => {
                             let _ = send_request(&Request::Shutdown);

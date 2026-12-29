@@ -298,9 +298,17 @@ pub fn repair_windivert_service() -> Result<String, String> {
                 let code = GetLastError();
                 let _ = CloseServiceHandle(scm);
                 if code == ERROR_SERVICE_DOES_NOT_EXIST {
-                    return Ok("Служба WinDivert не зарегистрирована (чистое состояние).".into());
+                    return Ok(crate::i18n::tr(
+                        "Служба WinDivert не зарегистрирована (чистое состояние).",
+                        "WinDivert service is not registered (clean state).",
+                    )
+                    .into());
                 }
-                return Err(format!("OpenServiceW(WinDivert): код {}", code.0));
+                return Err(if crate::i18n::is_en() {
+                    format!("OpenServiceW(WinDivert): code {}", code.0)
+                } else {
+                    format!("OpenServiceW(WinDivert): код {}", code.0)
+                });
             }
         };
 
@@ -325,9 +333,17 @@ pub fn repair_windivert_service() -> Result<String, String> {
         let _ = CloseServiceHandle(scm);
 
         match del_res {
-            Ok(()) => Ok("Служба WinDivert остановлена и удалена; движок пересоздаст её при следующем запуске.".into()),
+            Ok(()) => Ok(crate::i18n::tr(
+                "Служба WinDivert остановлена и удалена; движок пересоздаст её при следующем запуске.",
+                "WinDivert service stopped and removed; the engine will recreate it on next start.",
+            )
+            .into()),
             Err(_) if del_err == ERROR_SERVICE_MARKED_FOR_DELETE => {
-                Ok("WinDivert уже помечена к удалению (полностью очистится после перезагрузки).".into())
+                Ok(crate::i18n::tr(
+                    "WinDivert уже помечена к удалению (полностью очистится после перезагрузки).",
+                    "WinDivert is already marked for deletion (completes after reboot).",
+                )
+                .into())
             }
             Err(e) => Err(format!("DeleteService(WinDivert): {e}")),
         }

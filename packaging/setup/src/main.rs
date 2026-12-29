@@ -163,6 +163,101 @@ extern "system" {
     fn GetStockObject(i: i32) -> *mut c_void;
 }
 
+extern "system" {
+    fn GetUserDefaultUILanguage() -> u16;
+}
+
+const ID_BTN_LANG: usize = 3;
+
+static LANG_EN: AtomicBool = AtomicBool::new(false);
+static LANG_INIT: std::sync::Once = std::sync::Once::new();
+static DIALOG_HWND_HEADER: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static DIALOG_HWND_OK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static DIALOG_HWND_CANCEL: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static DIALOG_HWND_LANG: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static DIALOG_DESC_HWNDS: std::sync::Mutex<Vec<(usize, isize)>> = std::sync::Mutex::new(Vec::new());
+
+fn init_default_lang() {
+    LANG_INIT.call_once(|| {
+        let langid = unsafe { GetUserDefaultUILanguage() };
+        LANG_EN.store((langid & 0x03FF) != 0x19, Ordering::Relaxed);
+    });
+}
+
+fn set_en(en: bool) {
+    LANG_INIT.call_once(|| {});
+    LANG_EN.store(en, Ordering::Relaxed);
+}
+
+#[inline]
+fn is_en() -> bool {
+    init_default_lang();
+    LANG_EN.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn tr(ru: &'static str, en: &'static str) -> &'static str {
+    if is_en() {
+        en
+    } else {
+        ru
+    }
+}
+
+fn apply_dialog_lang(hwnd: *mut c_void) {
+    unsafe {
+        let title = wide(tr("Установка zapret-lite", "zapret-lite Setup"));
+        let _ = SetWindowTextW(hwnd, title.as_ptr());
+        let h = DIALOG_HWND_HEADER.load(Ordering::Relaxed) as *mut c_void;
+        if !h.is_null() {
+            let t = wide(tr(
+                "Выберите дополнительные настройки и модули:",
+                "Choose optional settings and modules:",
+            ));
+            let _ = SetWindowTextW(h, t.as_ptr());
+        }
+        let ok = DIALOG_HWND_OK.load(Ordering::Relaxed) as *mut c_void;
+        if !ok.is_null() {
+            let t = wide(tr("Установить", "Install"));
+            let _ = SetWindowTextW(ok, t.as_ptr());
+        }
+        let cancel = DIALOG_HWND_CANCEL.load(Ordering::Relaxed) as *mut c_void;
+        if !cancel.is_null() {
+            let t = wide(tr("Отмена", "Cancel"));
+            let _ = SetWindowTextW(cancel, t.as_ptr());
+        }
+        let lang = DIALOG_HWND_LANG.load(Ordering::Relaxed) as *mut c_void;
+        if !lang.is_null() {
+            let t = wide(if is_en() { "RU" } else { "EN" });
+            let _ = SetWindowTextW(lang, t.as_ptr());
+        }
+        if let Ok(chks) = DIALOG_CHECKBOXES.lock() {
+            for &(idx, chk_hwnd) in chks.iter() {
+                if let Some(addon) = CATALOG_ADDONS.get(idx) {
+                    let t = wide(if is_en() { addon.title_en } else { addon.title });
+                    let _ = SetWindowTextW(chk_hwnd as *mut c_void, t.as_ptr());
+                }
+            }
+        }
+        if let Ok(descs) = DIALOG_DESC_HWNDS.lock() {
+            for &(idx, desc_hwnd) in descs.iter() {
+                if let Some(addon) = CATALOG_ADDONS.get(idx) {
+                    let t = wide(if is_en() {
+                        addon.description_en
+                    } else {
+                        addon.description
+                    });
+                    let _ = SetWindowTextW(desc_hwnd as *mut c_void, t.as_ptr());
+                }
+            }
+        }
+    }
+}
+
+extern "system" {
+    fn SetWindowTextW(hwnd: *mut c_void, lpstring: *const u16) -> i32;
+}
+
 static DIALOG_ACCEPTED: AtomicBool = AtomicBool::new(false);
 static DIALOG_CHECKBOXES: std::sync::Mutex<Vec<(usize, isize)>> = std::sync::Mutex::new(Vec::new());
 static DIALOG_SELECTED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
@@ -197,6 +292,10 @@ unsafe extern "system" fn dialog_wnd_proc(
                 DIALOG_ACCEPTED.store(false, Ordering::SeqCst);
                 let _ = DestroyWindow(hwnd);
                 return 0;
+            } else if id == ID_BTN_LANG {
+                set_en(!is_en());
+                apply_dialog_lang(hwnd);
+                return 0;
             }
         }
         WM_CLOSE => {
@@ -226,11 +325,19 @@ fn show_msg(title: &str, msg: &str, flags: u32) {
 }
 
 fn show_error(msg: &str) {
-    show_msg("zapret-lite — ошибка установки", msg, MB_ICONERROR);
+    show_msg(
+        tr("zapret-lite — ошибка установки", "zapret-lite — Setup error"),
+        msg,
+        MB_ICONERROR,
+    );
 }
 
 fn show_warning(msg: &str) {
-    show_msg("zapret-lite — дополнения", msg, MB_ICONWARNING);
+    show_msg(
+        tr("zapret-lite — дополнения", "zapret-lite — Add-ons"),
+        msg,
+        MB_ICONWARNING,
+    );
 }
 
 /// Shows a minimal native Win32 dialog generated directly from `CATALOG_ADDONS`.
@@ -267,7 +374,7 @@ fn show_options_dialog(initial: &BTreeSet<String>) -> Option<BTreeSet<String>> {
     let x = (screen_w - width) / 2;
     let y = (screen_h - height) / 2;
 
-    let title = wide("Установка zapret-lite");
+    let title = wide(tr("Установка zapret-lite", "zapret-lite Setup"));
     let hwnd = unsafe {
         CreateWindowExW(
             0,
@@ -292,7 +399,10 @@ fn show_options_dialog(initial: &BTreeSet<String>) -> Option<BTreeSet<String>> {
     let static_cls = wide("STATIC");
     let button_cls = wide("BUTTON");
 
-    let header_txt = wide("Выберите дополнительные настройки и модули:");
+    let header_txt = wide(tr(
+        "Выберите дополнительные настройки и модули:",
+        "Choose optional settings and modules:",
+    ));
     let h_header = unsafe {
         CreateWindowExW(
             0,
@@ -309,14 +419,16 @@ fn show_options_dialog(initial: &BTreeSet<String>) -> Option<BTreeSet<String>> {
             std::ptr::null_mut(),
         )
     };
+    DIALOG_HWND_HEADER.store(h_header as isize, Ordering::Relaxed);
     unsafe {
         let _ = SendMessageW(h_header, WM_SETFONT, font as usize, 1);
     }
 
     let mut checkboxes = Vec::with_capacity(CATALOG_ADDONS.len());
+    let mut desc_hwnds = Vec::with_capacity(CATALOG_ADDONS.len());
     for (idx, addon) in CATALOG_ADDONS.iter().enumerate() {
         let top = 44 + (idx as i32 * row_h);
-        let label = wide(addon.title);
+        let label = wide(if is_en() { addon.title_en } else { addon.title });
         let chk = unsafe {
             CreateWindowExW(
                 0,
@@ -333,7 +445,11 @@ fn show_options_dialog(initial: &BTreeSet<String>) -> Option<BTreeSet<String>> {
                 std::ptr::null_mut(),
             )
         };
-        let desc = wide(addon.description);
+        let desc = wide(if is_en() {
+            addon.description_en
+        } else {
+            addon.description
+        });
         let h_desc = unsafe {
             CreateWindowExW(
                 0,
@@ -358,14 +474,35 @@ fn show_options_dialog(initial: &BTreeSet<String>) -> Option<BTreeSet<String>> {
             }
         }
         checkboxes.push((idx, chk as isize));
+        desc_hwnds.push((idx, h_desc as isize));
     }
     if let Ok(mut chks) = DIALOG_CHECKBOXES.lock() {
         *chks = checkboxes;
     }
+    if let Ok(mut descs) = DIALOG_DESC_HWNDS.lock() {
+        *descs = desc_hwnds;
+    }
 
     let btn_y = height - 76;
-    let ok_txt = wide("Установить");
-    let cancel_txt = wide("Отмена");
+    let lang_txt = wide(if is_en() { "RU" } else { "EN" });
+    let btn_lang = unsafe {
+        CreateWindowExW(
+            0,
+            button_cls.as_ptr(),
+            lang_txt.as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            18,
+            btn_y,
+            46,
+            28,
+            hwnd,
+            ID_BTN_LANG as *mut c_void,
+            hinst,
+            std::ptr::null_mut(),
+        )
+    };
+    let ok_txt = wide(tr("Установить", "Install"));
+    let cancel_txt = wide(tr("Отмена", "Cancel"));
     let btn_ok = unsafe {
         CreateWindowExW(
             0,
@@ -398,7 +535,11 @@ fn show_options_dialog(initial: &BTreeSet<String>) -> Option<BTreeSet<String>> {
             std::ptr::null_mut(),
         )
     };
+    DIALOG_HWND_OK.store(btn_ok as isize, Ordering::Relaxed);
+    DIALOG_HWND_CANCEL.store(btn_cancel as isize, Ordering::Relaxed);
+    DIALOG_HWND_LANG.store(btn_lang as isize, Ordering::Relaxed);
     unsafe {
+        let _ = SendMessageW(btn_lang, WM_SETFONT, font as usize, 1);
         let _ = SendMessageW(btn_ok, WM_SETFONT, font as usize, 1);
         let _ = SendMessageW(btn_cancel, WM_SETFONT, font as usize, 1);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -414,6 +555,9 @@ fn show_options_dialog(initial: &BTreeSet<String>) -> Option<BTreeSet<String>> {
     }
     if let Ok(mut chks) = DIALOG_CHECKBOXES.lock() {
         chks.clear();
+    }
+    if let Ok(mut descs) = DIALOG_DESC_HWNDS.lock() {
+        descs.clear();
     }
 
     if DIALOG_ACCEPTED.load(Ordering::SeqCst) {
@@ -471,20 +615,34 @@ fn parse_args() -> Result<Options, String> {
             "--extract-to" => {
                 let p = it
                     .next()
-                    .ok_or_else(|| "Для --extract-to требуется путь".to_string())?;
+                    .ok_or_else(|| {
+                        tr(
+                            "Для --extract-to требуется путь",
+                            "--extract-to requires a path",
+                        )
+                        .to_string()
+                    })?;
                 target_dir = PathBuf::from(p);
             }
             "--no-launch" => launch = false,
             "--no-shortcut" => shortcut = false,
             "--update" => update_mode = true,
             "--silent" => silent = true,
+            "--lang=en" | "--lang=EN" => set_en(true),
+            "--lang=ru" | "--lang=RU" => set_en(false),
             "--with-spotify-rpc" => {
                 force_enable.insert("spotify-rpc".to_string());
             }
             "--with-addon" => {
                 let id = it
                     .next()
-                    .ok_or_else(|| "Для --with-addon требуется идентификатор".to_string())?;
+                    .ok_or_else(|| {
+                        tr(
+                            "Для --with-addon требуется идентификатор",
+                            "--with-addon requires an ID",
+                        )
+                        .to_string()
+                    })?;
                 force_enable.insert(id);
             }
             other if other.starts_with("--no-") => {
@@ -492,10 +650,20 @@ fn parse_args() -> Result<Options, String> {
                 if CATALOG_ADDONS.iter().any(|a| a.id == id) {
                     force_disable.insert(id.to_string());
                 } else {
-                    return Err(format!("Неизвестный параметр: {other}"));
+                    return Err(if is_en() {
+                        format!("Unknown argument: {other}")
+                    } else {
+                        format!("Неизвестный параметр: {other}")
+                    });
                 }
             }
-            other => return Err(format!("Неизвестный параметр: {other}")),
+            other => {
+                return Err(if is_en() {
+                    format!("Unknown argument: {other}")
+                } else {
+                    format!("Неизвестный параметр: {other}")
+                });
+            }
         }
     }
     Ok(Options {
@@ -600,11 +768,20 @@ fn confirm_close_blocking_processes(blocking: &[(u32, String)]) -> bool {
         .map(|(pid, name)| format!("• {name} (PID {pid})"))
         .collect::<Vec<_>>()
         .join("\n");
-    let body = format!(
-        "Следующие процессы занимают файлы установки:\n\n{list}\n\nЗакрыть их и продолжить установку?"
-    );
+    let body = if is_en() {
+        format!(
+            "The following processes are using installation files:\n\n{list}\n\nClose them and continue installation?"
+        )
+    } else {
+        format!(
+            "Следующие процессы занимают файлы установки:\n\n{list}\n\nЗакрыть их и продолжить установку?"
+        )
+    };
     let t = wide(&body);
-    let c = wide("zapret-lite — закрытие процессов");
+    let c = wide(tr(
+        "zapret-lite — закрытие процессов",
+        "zapret-lite — Close processes",
+    ));
     let res = unsafe {
         MessageBoxW(
             std::ptr::null_mut(),
@@ -744,7 +921,11 @@ fn copy_file_retry(src: &Path, dst: &Path, dst_root: &Path) -> Result<(), String
             }
         }
     }
-    Err(format!("Не удалось записать файл ({last_err})"))
+    Err(if is_en() {
+        format!("Failed to write file ({last_err})")
+    } else {
+        format!("Не удалось записать файл ({last_err})")
+    })
 }
 
 fn copy_tree(stage_root: &Path, cur: &Path, dst_root: &Path) -> Result<(), String> {
@@ -793,10 +974,17 @@ fn create_start_menu_shortcut(target_dir: &Path) -> Result<(), String> {
         .output()
         .map_err(|e| format!("shortcut powershell: {e}"))?;
     if !out.status.success() {
-        return Err(format!(
-            "Не удалось создать ярлык в меню Пуск: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return Err(if is_en() {
+            format!(
+                "Failed to create Start Menu shortcut: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+        } else {
+            format!(
+                "Не удалось создать ярлык в меню Пуск: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+        });
     }
     Ok(())
 }
@@ -909,10 +1097,17 @@ fn download_file(url: &str, dst: &Path) -> Result<(), String> {
         .output()
         .map_err(|e| format!("curl.exe: {e}"))?;
     if !out.status.success() {
-        return Err(format!(
-            "Ошибка скачивания {url}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return Err(if is_en() {
+            format!(
+                "Download failed for {url}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+        } else {
+            format!(
+                "Ошибка скачивания {url}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+        });
     }
     Ok(())
 }
@@ -937,17 +1132,35 @@ fn install_selected_binary_addons(
         &format!("{base_url}/zapret-lite-addons-manifest.json"),
         &manifest_path,
     ) {
-        return (BTreeSet::new(), vec![format!("Не удалось загрузить манифест дополнений: {e}")]);
+        return (
+            BTreeSet::new(),
+            vec![if is_en() {
+                format!("Failed to download add-ons manifest: {e}")
+            } else {
+                format!("Не удалось загрузить манифест дополнений: {e}")
+            }],
+        );
     }
     let Ok(manifest_raw) = fs::read_to_string(&manifest_path) else {
-        return (BTreeSet::new(), vec!["Не удалось прочитать манифест дополнений".to_string()]);
+        return (
+            BTreeSet::new(),
+            vec![tr(
+                "Не удалось прочитать манифест дополнений",
+                "Failed to read add-ons manifest",
+            )
+            .to_string()],
+        );
     };
 
     let mut installed = BTreeSet::new();
     let mut warnings = Vec::new();
     for addon in wanted {
         let Some((asset, expected_sha)) = find_manifest_sha256(&manifest_raw, addon.id) else {
-            warnings.push(format!("Дополнение {} не найдено в манифесте {release_tag}", addon.id));
+            warnings.push(if is_en() {
+                format!("Add-on {} not found in manifest {release_tag}", addon.id)
+            } else {
+                format!("Дополнение {} не найдено в манифесте {release_tag}", addon.id)
+            });
             continue;
         };
         let archive_path = tmp_base.join(&asset);
@@ -958,21 +1171,36 @@ fn install_selected_binary_addons(
         match sha256::sha256_file_hex(&archive_path) {
             Ok(actual) if actual == expected_sha => {}
             Ok(actual) => {
-                warnings.push(format!(
-                    "{}: несовпадение SHA-256 (ожидался {expected_sha}, получен {actual})",
-                    addon.id
-                ));
+                warnings.push(if is_en() {
+                    format!(
+                        "{}: SHA-256 mismatch (expected {expected_sha}, got {actual})",
+                        addon.id
+                    )
+                } else {
+                    format!(
+                        "{}: несовпадение SHA-256 (ожидался {expected_sha}, получен {actual})",
+                        addon.id
+                    )
+                });
                 continue;
             }
             Err(e) => {
-                warnings.push(format!("{}: ошибка SHA-256: {e}", addon.id));
+                warnings.push(if is_en() {
+                    format!("{}: SHA-256 error: {e}", addon.id)
+                } else {
+                    format!("{}: ошибка SHA-256: {e}", addon.id)
+                });
                 continue;
             }
         }
         let addon_stage = tmp_base.join(format!("addon_stage_{}", addon.id));
         let _ = fs::remove_dir_all(&addon_stage);
         if fs::create_dir_all(&addon_stage).is_err() {
-            warnings.push(format!("{}: не удалось создать временную папку", addon.id));
+            warnings.push(if is_en() {
+                format!("{}: failed to create temp folder", addon.id)
+            } else {
+                format!("{}: не удалось создать временную папку", addon.id)
+            });
             continue;
         }
         let out = Command::new(system32("tar.exe"))
@@ -985,7 +1213,11 @@ fn install_selected_binary_addons(
             .creation_flags(CREATE_NO_WINDOW)
             .output();
         if !matches!(out, Ok(o) if o.status.success()) {
-            warnings.push(format!("{}: ошибка распаковки архива", addon.id));
+            warnings.push(if is_en() {
+                format!("{}: archive extraction failed", addon.id)
+            } else {
+                format!("{}: ошибка распаковки архива", addon.id)
+            });
             continue;
         }
         let dst_dir = match addon.install_mode {
@@ -994,7 +1226,11 @@ fn install_selected_binary_addons(
             InstallMode::None => continue,
         };
         if let Err(e) = copy_tree(&addon_stage, &addon_stage, &dst_dir) {
-            warnings.push(format!("{}: ошибка копирования: {e}", addon.id));
+            warnings.push(if is_en() {
+                format!("{}: copy failed: {e}", addon.id)
+            } else {
+                format!("{}: ошибка копирования: {e}", addon.id)
+            });
             continue;
         }
         installed.insert(addon.id.to_string());
@@ -1060,12 +1296,25 @@ fn run() -> Result<(), String> {
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .map_err(|e| format!("Не удалось запустить tar.exe: {e}"))?;
+            .map_err(|e| {
+                if is_en() {
+                    format!("Failed to run tar.exe: {e}")
+                } else {
+                    format!("Не удалось запустить tar.exe: {e}")
+                }
+            })?;
         if !out.status.success() {
-            return Err(format!(
-                "Ошибка распаковки архива: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+            return Err(if is_en() {
+                format!(
+                    "Archive extraction failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )
+            } else {
+                format!(
+                    "Ошибка распаковки архива: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )
+            });
         }
 
         let release_tag = fs::read_to_string(stage.join("version.txt"))
@@ -1081,8 +1330,13 @@ fn run() -> Result<(), String> {
 
         stop_existing_if_matching(&opts.target_dir);
         stop_windivert_drivers();
-        fs::create_dir_all(&opts.target_dir)
-            .map_err(|e| format!("Не удалось создать {}: {e}", opts.target_dir.display()))?;
+        fs::create_dir_all(&opts.target_dir).map_err(|e| {
+            if is_en() {
+                format!("Failed to create {}: {e}", opts.target_dir.display())
+            } else {
+                format!("Не удалось создать {}: {e}", opts.target_dir.display())
+            }
+        })?;
         copy_tree(&stage, &stage, &opts.target_dir)?;
 
         if !opts.update_mode {
@@ -1098,10 +1352,17 @@ fn run() -> Result<(), String> {
             save_installed_addons(&opts.target_dir, &release_tag, &installed_bin_addons);
         }
         if !addon_warnings.is_empty() && !opts.silent {
-            show_warning(&format!(
-                "Базовая установка выполнена, но часть дополнений не установилась:\n\n{}",
-                addon_warnings.join("\n")
-            ));
+            show_warning(&if is_en() {
+                format!(
+                    "Core installation completed, but some add-ons failed to install:\n\n{}",
+                    addon_warnings.join("\n")
+                )
+            } else {
+                format!(
+                    "Базовая установка выполнена, но часть дополнений не установилась:\n\n{}",
+                    addon_warnings.join("\n")
+                )
+            });
         }
 
         if opts.shortcut {
@@ -1113,7 +1374,13 @@ fn run() -> Result<(), String> {
             Command::new(&exe)
                 .current_dir(&opts.target_dir)
                 .spawn()
-                .map_err(|e| format!("Не удалось запустить {}: {e}", exe.display()))?;
+                .map_err(|e| {
+                    if is_en() {
+                        format!("Failed to launch {}: {e}", exe.display())
+                    } else {
+                        format!("Не удалось запустить {}: {e}", exe.display())
+                    }
+                })?;
         }
         Ok(())
     })();

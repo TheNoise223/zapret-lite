@@ -111,7 +111,9 @@ fn main() {
     code.push_str("pub struct CatalogAddon {\n");
     code.push_str("    pub id: &'static str,\n");
     code.push_str("    pub title: &'static str,\n");
+    code.push_str("    pub title_en: &'static str,\n");
     code.push_str("    pub description: &'static str,\n");
+    code.push_str("    pub description_en: &'static str,\n");
     code.push_str("    pub kind: AddonKind,\n");
     code.push_str("    pub install_mode: InstallMode,\n");
     code.push_str("    pub setting_key: &'static str,\n");
@@ -123,7 +125,9 @@ fn main() {
     for obj in objs {
         let id = extract_str(obj, "id").expect("addon missing id");
         let title = extract_str(obj, "title").expect("addon missing title");
+        let title_en = extract_str(obj, "title_en").unwrap_or_else(|| title.clone());
         let desc = extract_str(obj, "description").unwrap_or_default();
+        let desc_en = extract_str(obj, "description_en").unwrap_or_else(|| desc.clone());
         let kind_s = extract_str(obj, "kind").expect("addon missing kind");
         let default_enabled = extract_bool(obj, "default_enabled").unwrap_or(false);
         let (kind, install_mode, setting_key, asset) = match kind_s.as_str() {
@@ -143,7 +147,7 @@ fn main() {
             other => panic!("unknown addon kind for {id}: {other}"),
         };
         code.push_str(&format!(
-            "    CatalogAddon {{ id: {id:?}, title: {title:?}, description: {desc:?}, kind: {kind}, install_mode: {install_mode}, setting_key: {setting_key:?}, asset: {asset:?}, default_enabled: {default_enabled} }},\n"
+            "    CatalogAddon {{ id: {id:?}, title: {title:?}, title_en: {title_en:?}, description: {desc:?}, description_en: {desc_en:?}, kind: {kind}, install_mode: {install_mode}, setting_key: {setting_key:?}, asset: {asset:?}, default_enabled: {default_enabled} }},\n"
         ));
     }
     code.push_str("];\n");

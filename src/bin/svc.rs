@@ -214,10 +214,10 @@ fn request_tray_refresh() {
     }
 }
 
-fn show_context_menu(hwnd: HWND, ts: &TrayState) {
-    // Sync tray menu language lazily from configs/ui_state.json when user right-clicks.
-    if let Ok(raw) = std::fs::read_to_string(ts.sup.root().join("configs").join("ui_state.json")) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{FEFF}')) {
+fn sync_lang_from_ui_state(root: &std::path::Path) {
+    if let Ok(raw) = std::fs::read_to_string(root.join("configs").join("ui_state.json")) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{FEFF}'))
+        {
             if let Some(m) = v.get("lang_mode").and_then(|x| x.as_str()) {
                 let mode = match m {
                     "ru" => zapret_lite::i18n::LangMode::Ru,
@@ -228,6 +228,11 @@ fn show_context_menu(hwnd: HWND, ts: &TrayState) {
             }
         }
     }
+}
+
+fn show_context_menu(hwnd: HWND, ts: &TrayState) {
+    // Sync tray menu language lazily from configs/ui_state.json when user right-clicks.
+    sync_lang_from_ui_state(ts.sup.root());
     let (running, _, _, strategy_id, _) = ts.sup.tray_snapshot();
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
@@ -628,6 +633,12 @@ fn handle_request(sup: &Arc<Supervisor>, req: Request) -> (Response, bool) {
                 false,
             ),
         },
+        Request::SetLanguage { mode } => {
+            zapret_lite::i18n::set_lang_mode(mode);
+            sup.on_language_changed();
+            request_tray_refresh();
+            (Response::Status(sup.status()), false)
+        }
         Request::Shutdown => (Response::Ok, true),
     }
 }
@@ -641,6 +652,7 @@ fn is_fast_read_only_request(req: &Request) -> bool {
             | Request::ListStrategies
             | Request::ListRunningApps
             | Request::CancelAutoTune
+            | Request::SetLanguage { .. }
     )
 }
 
@@ -716,6 +728,7 @@ fn main() {
     };
 
     let root = resolve_app_root();
+    sync_lang_from_ui_state(&root);
     let sup = Supervisor::new(root);
 
     // Kick off engine start immediately before tray/UI setup so winws captures

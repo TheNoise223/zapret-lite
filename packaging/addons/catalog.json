@@ -5,7 +5,9 @@
     {
       "id": "spotify-rpc",
       "title": "Spotify RPC (статус трека в Discord)",
+      "title_en": "Spotify RPC (track status in Discord)",
       "description": "Подключает опциональный модуль интеграции со Spotify через Discord RPC.",
+      "description_en": "Installs the optional Spotify-to-Discord RPC integration module.",
       "kind": "binary_addon",
       "install_mode": "replace_core",
       "cargo_feature": "spotify-rpc",
@@ -15,7 +17,9 @@
     {
       "id": "youtube-throttle",
       "title": "YouTubeThrottle (блокировка замедленных нод)",
+      "title_en": "YouTubeThrottle (block throttled CDN nodes)",
       "description": "Перенаправляет заведомо замедленные ноды googlevideo через hosts.",
+      "description_en": "Redirects known throttled googlevideo nodes via hosts.",
       "kind": "config_toggle",
       "setting_key": "youtube_throttle_enabled",
       "default_enabled": true
@@ -23,7 +27,9 @@
     {
       "id": "smart-hosts",
       "title": "SmartHosts (внешние списки маршрутизации)",
+      "title_en": "SmartHosts (external routing lists)",
       "description": "Синхронизирует проверенные списки переадресации в hosts.",
+      "description_en": "Syncs verified routing redirect lists into hosts.",
       "kind": "config_toggle",
       "setting_key": "smart_hosts_enabled",
       "default_enabled": true

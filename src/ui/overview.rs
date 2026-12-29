@@ -579,21 +579,22 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
             }
             HomeBlockId::QuickStrategy => {
                 card(ui, pal, |ui| {
-                    let combo_w = (ui.available_width() - 320.0).clamp(150.0, 340.0);
+                    let avail_w = ui.available_width();
+                    let combo_w = (avail_w - 320.0).clamp(150.0, 340.0);
                     let current_name = cx
                         .strategies
                         .iter()
                         .find(|m| m.id == st.strategy_id)
                         .map(|m| format!("{} [{}]", m.name, m.engine.label()))
                         .unwrap_or_else(|| st.strategy_id.clone());
-                    ui.horizontal_wrapped(|ui| {
+                    let draw_row = |ui: &mut egui::Ui, action: &mut OverviewAction| {
                         ui.label(
                             RichText::new(tr("Быстрый выбор стратегии", "Quick strategy picker"))
                                 .strong(),
                         );
                         let mut selected_id = st.strategy_id.clone();
                         egui::ComboBox::from_id_salt("home_quick_strategy")
-                            .selected_text(current_name)
+                            .selected_text(current_name.clone())
                             .width(combo_w)
                             .show_ui(ui, |ui| {
                                 for meta in cx.strategies {
@@ -605,7 +606,7 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                                         )
                                         .changed()
                                     {
-                                        action = OverviewAction::SetStrategy(selected_id.clone());
+                                        *action = OverviewAction::SetStrategy(selected_id.clone());
                                     }
                                 }
                             });
@@ -618,7 +619,7 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                             })
                             .clicked()
                         {
-                            action = OverviewAction::CopyText(
+                            *action = OverviewAction::CopyText(
                                 st.strategy_id.clone(),
                                 tr("ID стратегии скопирован", "Strategy ID copied"),
                             );
@@ -634,9 +635,18 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                             ))
                             .clicked()
                         {
-                            action = OverviewAction::AutoTuneFast;
+                            *action = OverviewAction::AutoTuneFast;
                         }
-                    });
+                    };
+                    if avail_w >= 540.0 {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(avail_w, 26.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| draw_row(ui, &mut action),
+                        );
+                    } else {
+                        ui.horizontal_wrapped(|ui| draw_row(ui, &mut action));
+                    }
                     if !block.compact {
                         ui.add_space(4.0);
                         ui.label(
