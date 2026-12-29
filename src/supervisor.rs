@@ -285,6 +285,9 @@ impl Supervisor {
                 sh.youtube_status_text.clone()
             },
             external_hosts_warnings: sh.external_hosts_warnings,
+            system_proxy_warning: crate::smart_hosts::detect_system_proxy_youtube_warning(
+                g.settings.youtube_throttle_enabled,
+            ),
             app_split_active,
             app_split_status,
             auto_tune_running: g.auto_tune_running,
@@ -596,13 +599,12 @@ impl Supervisor {
         self.log("Запуск проверки доступности...");
         let report = run_full_diagnostics();
         self.log(format!(
-            "Проверка завершена: YT={} ({}мс), DC={} ({}мс), TG={}, X={}, CF={}",
+            "Проверка завершена: YT={} ({}мс), DC={} ({}мс), TG={}, CF={}",
             report.youtube.status.label(),
             report.youtube.latency_ms.unwrap_or(0),
             report.discord.status.label(),
             report.discord.latency_ms.unwrap_or(0),
             report.telegram.status.label(),
-            report.twitter.status.label(),
             report.cloudflare.status.label(),
         ));
         self.inner.lock().unwrap().last_probe = Some(report.clone());
@@ -717,13 +719,8 @@ impl Supervisor {
                 .as_ref()
                 .map(|m| m.status.label())
                 .unwrap_or("—");
-            let tw_lbl = res
-                .twitter
-                .as_ref()
-                .map(|m| m.status.label())
-                .unwrap_or("—");
             self.log(format!(
-                "Автоподбор [{}/{} {}]: {}/{}, регр.канареек={}, YT={}, DC={}, TG={}, X={}, ср.={}мс",
+                "Автоподбор [{}/{} {}]: {}/{}, регр.канареек={}, YT={}, DC={}, TG={}, ср.={}мс",
                 idx + 1,
                 candidates.len(),
                 meta.id,
@@ -733,7 +730,6 @@ impl Supervisor {
                 res.youtube.status.label(),
                 res.discord.status.label(),
                 tg_lbl,
-                tw_lbl,
                 res.average_ms.unwrap_or(0)
             ));
             results.push(res);
@@ -853,7 +849,7 @@ impl Supervisor {
 
         let active_owned = active_canaries.to_vec();
         let canary_handle = std::thread::spawn(move || run_canary_probes(&active_owned));
-        let (yt, dc, tg, tw) = run_strategy_probe();
+        let (yt, dc, tg) = run_strategy_probe();
         let mut canaries = canary_handle.join().unwrap_or_default();
 
         let canary_regressions = canaries
@@ -872,8 +868,8 @@ impl Supervisor {
             });
         }
 
-        let score = yt.status.score() + dc.status.score() + tg.status.score() + tw.status.score();
-        let lats: Vec<u64> = [yt.latency_ms, dc.latency_ms, tg.latency_ms, tw.latency_ms]
+        let score = yt.status.score() + dc.status.score() + tg.status.score();
+        let lats: Vec<u64> = [yt.latency_ms, dc.latency_ms, tg.latency_ms]
             .into_iter()
             .flatten()
             .collect();
@@ -885,7 +881,7 @@ impl Supervisor {
             youtube: yt,
             discord: dc,
             telegram: Some(tg),
-            twitter: Some(tw),
+            twitter: None,
             canary_regressions,
             canaries,
             score,

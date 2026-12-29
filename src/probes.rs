@@ -5,6 +5,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const DEEP_TARGET_BYTES: u64 = 48 * 1024;
 const DEEP_PASS_BYTES: u64 = 32 * 1024;
 const DEEP_DEADLINE: Duration = Duration::from_secs(10);
+pub const GOOGLEVIDEO_REPORT_MAPPING_URL: &str =
+    "https://redirector.googlevideo.com/report_mapping";
+const REPORT_MAPPING_READ_BYTES: usize = 512;
 
 /// Everyday non-blocked HTTPS endpoints used as AutoTune canaries to detect
 /// strategies that break normal services (e.g. via broad CDN IP filters).
@@ -54,10 +57,13 @@ pub struct ProbeMetric {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticsReport {
     pub youtube: ProbeMetric,
+    #[serde(default)]
+    pub googlevideo: Option<ProbeMetric>,
     pub discord: ProbeMetric,
     pub discord_voice: ProbeMetric,
     pub telegram: ProbeMetric,
-    pub twitter: ProbeMetric,
+    #[serde(default)]
+    pub twitter: Option<ProbeMetric>,
     pub cloudflare: ProbeMetric,
     #[serde(default)]
     pub malw_link: Option<ProbeMetric>,
@@ -133,7 +139,7 @@ impl StrategyProbeResult {
     }
 
     /// Higher tuple is better: zero canary regressions first, then core (YT+DC) availability,
-    /// total availability (YT+DC+TG+X), count of truly Operational endpoints, then lowest latency.
+    /// total availability (YT+DC+TG), count of truly Operational endpoints, then lowest latency.
     pub fn rank_key(
         &self,
     ) -> (
@@ -369,15 +375,14 @@ pub fn run_quick_health() -> (ProbeMetric, ProbeMetric) {
     (yt, dc)
 }
 
-/// Probes YouTube (deep 48 KB), Discord Gateway, Telegram Web, and X in parallel
+/// Probes YouTube (deep 48 KB), Discord Gateway, and Telegram Web in parallel
 /// for scoring auto-tune candidates on availability + latency.
-pub fn run_strategy_probe() -> (ProbeMetric, ProbeMetric, ProbeMetric, ProbeMetric) {
+pub fn run_strategy_probe() -> (ProbeMetric, ProbeMetric, ProbeMetric) {
     let a = agent();
-    let specs: [(&str, &str, bool); 4] = [
+    let specs: [(&str, &str, bool); 3] = [
         ("YouTube (deep 48 KB)", "https://www.youtube.com/", true),
         ("Discord Gateway", "https://discord.com/api/v10/gateway", false),
         ("Telegram Web", "https://web.telegram.org", false),
-        ("X (Twitter)", "https://x.com", false),
     ];
 
     let handles: Vec<_> = specs
@@ -402,21 +407,106 @@ pub fn run_strategy_probe() -> (ProbeMetric, ProbeMetric, ProbeMetric, ProbeMetr
         })
         .collect();
 
-    let twitter = results.pop().unwrap();
     let telegram = results.pop().unwrap();
     let discord = results.pop().unwrap();
     let youtube = results.pop().unwrap();
-    (youtube, discord, telegram, twitter)
+    (youtube, discord, telegram)
+}
+
+/// Parses the first line of `redirector.googlevideo.com/report_mapping`
+/// (`"<ip> => <cluster> (<cidr>)"`) into `(ip, cluster)`.
+pub fn parse_report_mapping_summary(body: &str) -> Option<(String, String)> {
+    let first = body.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let (ip, rest) = first.split_once("=>")?;
+    let ip = ip.trim();
+    let cluster = rest.split_whitespace().next()?;
+    if ip.is_empty() || cluster.is_empty() {
+        return None;
+    }
+    Some((ip.to_string(), cluster.to_string()))
+}
+
+/// Probes `redirector.googlevideo.com/report_mapping` reading only the first
+/// 512 bytes so diagnostics surface the active GGC cluster and egress IP.
+pub fn probe_googlevideo_cdn(agent: &ureq::Agent) -> ProbeMetric {
+    let name = "YouTube GGC (googlevideo)";
+    let start = Instant::now();
+    let res = agent.get(GOOGLEVIDEO_REPORT_MAPPING_URL).call();
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+
+    match res {
+        Ok(resp) => {
+            let code = resp.status();
+            let http_ok = (200..400).contains(&code);
+            let mut buf = [0u8; REPORT_MAPPING_READ_BYTES];
+            let mut read = 0usize;
+            if http_ok {
+                let mut reader = resp.into_reader();
+                while read < buf.len() {
+                    match reader.read(&mut buf[read..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            read += n;
+                            if buf[..read].contains(&b'\n') {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let total_ms = start.elapsed().as_millis() as u64;
+            let text = String::from_utf8_lossy(&buf[..read]);
+            let (status, message) = if http_ok {
+                match parse_report_mapping_summary(&text) {
+                    Some((ip, cluster)) => (
+                        ProbeStatus::Operational,
+                        format!("OK ({total_ms} мс · {cluster}, {ip})"),
+                    ),
+                    None => (ProbeStatus::Operational, format!("OK ({total_ms} мс)")),
+                }
+            } else {
+                (
+                    ProbeStatus::Degraded,
+                    format!("HTTP {code} ({elapsed_ms} мс)"),
+                )
+            };
+            ProbeMetric {
+                target: name.to_string(),
+                status,
+                latency_ms: Some(total_ms),
+                http_status: Some(code),
+                bytes_read: read as u64,
+                message,
+            }
+        }
+        Err(ureq::Error::Status(code, _)) => ProbeMetric {
+            target: name.to_string(),
+            status: ProbeStatus::Degraded,
+            latency_ms: Some(elapsed_ms),
+            http_status: Some(code),
+            bytes_read: 0,
+            message: format!("HTTP {code} ({elapsed_ms} мс)"),
+        },
+        Err(e) => ProbeMetric {
+            target: name.to_string(),
+            status: ProbeStatus::Blocked,
+            latency_ms: None,
+            http_status: None,
+            bytes_read: 0,
+            message: format!("Ошибка TCP/TLS/DPI: {e}"),
+        },
+    }
 }
 
 pub fn run_full_diagnostics() -> DiagnosticsReport {
     let a = agent();
-    let specs: [(&str, &str, bool); 8] = [
+    let gv_agent = a.clone();
+    let gv_handle = std::thread::spawn(move || probe_googlevideo_cdn(&gv_agent));
+    let specs: [(&str, &str, bool); 7] = [
         ("YouTube (deep 48 KB)", "https://www.youtube.com/", true),
         ("Discord Gateway", "https://discord.com/api/v10/gateway", false),
         ("Discord Voice", "https://discord.com/api/v10/voice/regions", false),
         ("Telegram Web", "https://web.telegram.org", false),
-        ("X (Twitter)", "https://x.com", false),
         ("Cloudflare", "https://1.1.1.1", false),
         ("MALW.link (SmartHosts)", crate::smart_hosts::MALW_HOSTS_URL, false),
         ("GeoHide (SmartHosts)", crate::smart_hosts::GEOHIDE_HOSTS_URL, false),
@@ -447,11 +537,18 @@ pub fn run_full_diagnostics() -> DiagnosticsReport {
         .collect();
 
     let canaries = canary_handle.join().unwrap_or_default();
+    let googlevideo = gv_handle.join().unwrap_or_else(|_| ProbeMetric {
+        target: "YouTube GGC (googlevideo)".into(),
+        status: ProbeStatus::Blocked,
+        latency_ms: None,
+        http_status: None,
+        bytes_read: 0,
+        message: "Поток проверки GGC упал".into(),
+    });
 
     let geohide = results.pop().unwrap();
     let malw_link = results.pop().unwrap();
     let cloudflare = results.pop().unwrap();
-    let twitter = results.pop().unwrap();
     let telegram = results.pop().unwrap();
     let discord_voice = results.pop().unwrap();
     let discord = results.pop().unwrap();
@@ -459,10 +556,11 @@ pub fn run_full_diagnostics() -> DiagnosticsReport {
 
     DiagnosticsReport {
         youtube,
+        googlevideo: Some(googlevideo),
         discord,
         discord_voice,
         telegram,
-        twitter,
+        twitter: None,
         cloudflare,
         malw_link: Some(malw_link),
         geohide: Some(geohide),
@@ -509,6 +607,33 @@ mod tests {
     }
 
     #[test]
+    fn parse_report_mapping_summary_extracts_ip_and_cluster() {
+        let sample = "77.34.191.40 => rostelecom-vvo4 (77.34.160.0/19)\n\nDebug Info:\nabc";
+        assert_eq!(
+            parse_report_mapping_summary(sample),
+            Some(("77.34.191.40".into(), "rostelecom-vvo4".into()))
+        );
+        assert_eq!(parse_report_mapping_summary(""), None);
+        assert_eq!(parse_report_mapping_summary("no arrow here"), None);
+    }
+
+    #[test]
+    fn real_googlevideo_cdn_probe_responds() {
+        let a = agent();
+        let m = probe_googlevideo_cdn(&a);
+        assert!(
+            m.http_status.is_some() && m.status == ProbeStatus::Operational,
+            "Expected real HTTPS response from redirector.googlevideo.com/report_mapping, got: {:?}",
+            m
+        );
+        assert!(
+            m.bytes_read > 0 && !m.message.contains("=>"),
+            "Unexpected GGC probe payload: {:?}",
+            m
+        );
+    }
+
+    #[test]
     fn real_canary_probes_respond_over_https() {
         let a = agent();
         for &(name, url) in &[
@@ -531,10 +656,9 @@ mod tests {
                   canary_regressions: u32,
                   yt: (ProbeStatus, Option<u64>),
                   dc: (ProbeStatus, Option<u64>),
-                  tg: (ProbeStatus, Option<u64>),
-                  tw: (ProbeStatus, Option<u64>)| {
-            let score = yt.0.score() + dc.0.score() + tg.0.score() + tw.0.score();
-            let lats: Vec<u64> = [yt.1, dc.1, tg.1, tw.1].into_iter().flatten().collect();
+                  tg: (ProbeStatus, Option<u64>)| {
+            let score = yt.0.score() + dc.0.score() + tg.0.score();
+            let lats: Vec<u64> = [yt.1, dc.1, tg.1].into_iter().flatten().collect();
             let avg = (!lats.is_empty()).then(|| lats.iter().sum::<u64>() / lats.len() as u64);
             StrategyProbeResult {
                 strategy_id: id.into(),
@@ -542,7 +666,7 @@ mod tests {
                 youtube: mk_metric("yt", yt.0, yt.1),
                 discord: mk_metric("dc", dc.0, dc.1),
                 telegram: Some(mk_metric("tg", tg.0, tg.1)),
-                twitter: Some(mk_metric("x", tw.0, tw.1)),
+                twitter: None,
                 canary_regressions,
                 canaries: Vec::new(),
                 score,
@@ -557,17 +681,17 @@ mod tests {
 
         // Full availability with lowest latency beats slower full availability and partial faster ones.
         let list = vec![
-            mk("partial_fast", 0, ok(40), ok(40), ok(40), blk),
-            mk("full_slow", 0, ok(400), ok(400), ok(400), ok(400)),
-            mk("full_fast", 0, ok(150), ok(150), ok(150), ok(150)),
-            mk("no_yt_fast", 0, blk, ok(50), ok(50), ok(50)),
+            mk("partial_fast", 0, ok(40), ok(40), blk),
+            mk("full_slow", 0, ok(400), ok(400), ok(400)),
+            mk("full_fast", 0, ok(150), ok(150), ok(150)),
+            mk("no_yt_fast", 0, blk, ok(50), ok(50)),
         ];
         assert_eq!(pick_winner(&list).unwrap().strategy_id, "full_fast");
 
         // Zero canary regressions beats faster candidate with 1 regression.
         let canary_pref = vec![
-            mk("fast_breaks_spotify", 1, ok(50), ok(50), ok(50), ok(50)),
-            mk("slower_clean", 0, ok(320), ok(320), ok(320), ok(320)),
+            mk("fast_breaks_spotify", 1, ok(50), ok(50), ok(50)),
+            mk("slower_clean", 0, ok(320), ok(320), ok(320)),
         ];
         assert_eq!(
             pick_winner(&canary_pref).unwrap().strategy_id,
@@ -576,22 +700,22 @@ mod tests {
 
         // If all strategies regress canaries, least regressions wins.
         let all_regress = vec![
-            mk("two_reg", 2, ok(50), ok(50), ok(50), ok(50)),
-            mk("one_reg", 1, ok(250), ok(250), ok(250), ok(250)),
+            mk("two_reg", 2, ok(50), ok(50), ok(50)),
+            mk("one_reg", 1, ok(250), ok(250), ok(250)),
         ];
         assert_eq!(pick_winner(&all_regress).unwrap().strategy_id, "one_reg");
 
         // Core YT+DC working beats broken YT even when total score ties.
         let core_tie = vec![
-            mk("broken_yt", 0, blk, ok(50), ok(50), ok(50)),
-            mk("core_ok", 0, ok(300), ok(300), ok(300), blk),
+            mk("broken_yt", 0, blk, ok(50), ok(50)),
+            mk("core_ok", 0, ok(300), ok(300), blk),
         ];
         assert_eq!(pick_winner(&core_tie).unwrap().strategy_id, "core_ok");
 
         // Truly Operational endpoint beats two Degraded endpoints with the same score.
         let deg_tie = vec![
-            mk("two_degraded", 0, deg(80), deg(80), blk, blk),
-            mk("one_ok", 0, ok(500), blk, blk, blk),
+            mk("two_degraded", 0, deg(80), deg(80), blk),
+            mk("one_ok", 0, ok(500), blk, blk),
         ];
         assert_eq!(pick_winner(&deg_tie).unwrap().strategy_id, "one_ok");
     }

@@ -15,6 +15,10 @@
 
 Скачайте `zapret-lite-setup.exe` из раздела [Releases](https://github.com/TheNoise223/zapret-lite/releases) и запустите установщик.
 
+## Нашли баг/ошибку?
+
+Создайте [Issue](https://github.com/TheNoise223/zapret-lite/issues/new?template=bug_report.yml) или для тех кому лень создавать аккаунт в Github:[Написать Разработчику](https://t.me/The_Noise223)
+
 ## Сборка из исходников
 
 ```powershell
@@ -27,6 +31,5 @@ cargo build --release
 
 - Движок: [bol-van/zapret](https://github.com/bol-van/zapret) / [bol-van/zapret2](https://github.com/bol-van/zapret2)
 - Оригинальный GUI-проект: [mqclass/zapret2-gui](https://github.com/mqclass/zapret2-gui)
-- ИИ-соавтор (Contributors): Google Gemini ([`gemini-code-assist[bot]`](https://github.com/apps/gemini-code-assist))
+- Семикратный тестировщик: [Телескопище](https://t.me/TelescopeMustD1eSafeplace)
 - Лицензия: MIT
-- Семикратный тестировщик: t.me/TelescopeMustD1eSafeplace
