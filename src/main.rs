@@ -1029,6 +1029,28 @@ impl ZapretApp {
             ui.add_space(8.0);
         }
 
+        if let Some(proxy_warn) = &st.system_proxy_warning {
+            let inner_w = (ui.available_width() - 22.0).max(120.0);
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(54, 42, 18))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(245, 158, 11)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("⚠ {proxy_warn}"))
+                                .color(Color32::from_rgb(253, 224, 71))
+                                .size(12.0),
+                        )
+                        .wrap(),
+                    );
+                });
+            ui.add_space(8.0);
+        }
+
         // Render visible blocks in user-configured order
         let layout = self.draft_settings.home_layout.clone();
         let mut rendered_any = false;
@@ -1237,6 +1259,15 @@ impl ZapretApp {
                                 ui.end_row();
                                 if let Some(rep) = &self.probe {
                                     Self::draw_probe_row(ui, &rep.youtube);
+                                    if let Some(gv) = &rep.googlevideo {
+                                        Self::draw_probe_row(ui, gv);
+                                    } else {
+                                        Self::draw_probe_skeleton_row(
+                                            ui,
+                                            "YouTube GGC (googlevideo)",
+                                            self.busy,
+                                        );
+                                    }
                                     Self::draw_probe_row(ui, &rep.discord);
                                     if !block.compact {
                                         Self::draw_probe_row(ui, &rep.discord_voice);
@@ -1273,6 +1304,7 @@ impl ZapretApp {
                                     let targets: &[&str] = if block.compact {
                                         &[
                                             "YouTube (deep 48 KB)",
+                                            "YouTube GGC (googlevideo)",
                                             "Discord Gateway",
                                             "MALW.link (SmartHosts)",
                                             "GeoHide (SmartHosts)",
@@ -1280,6 +1312,7 @@ impl ZapretApp {
                                     } else {
                                         &[
                                             "YouTube (deep 48 KB)",
+                                            "YouTube GGC (googlevideo)",
                                             "Discord Gateway",
                                             "Discord Voice",
                                             "Telegram Web",

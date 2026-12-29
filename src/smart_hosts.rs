@@ -327,6 +327,102 @@ pub fn scan_external_hosts_conflicts(watched_domains: &[String]) -> Vec<String> 
     detect_external_hosts_conflicts(&existing, watched_domains)
 }
 
+/// Pure formatter for the warning when a system HTTP proxy is enabled while
+/// `YouTubeThrottle` relies on `hosts` (`127.0.0.2`), which proxies may bypass.
+pub fn format_proxy_youtube_throttle_warning(
+    proxy_enable: bool,
+    proxy_server: &str,
+    youtube_throttle_enabled: bool,
+) -> Option<String> {
+    let server = proxy_server.trim();
+    if !youtube_throttle_enabled || !proxy_enable || server.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Включён системный прокси ({server}): приложения, работающие через него, могут обходить hosts-блокировку YouTubeThrottle (127.0.0.2)."
+    ))
+}
+
+#[cfg(windows)]
+fn read_hkcu_internet_settings_proxy() -> Option<(bool, String)> {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const ERROR_SUCCESS: i32 = 0;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    let subkey = crate::win32::to_wide_null(
+        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+    );
+    let enable_name = crate::win32::to_wide_null("ProxyEnable");
+    let mut enable_val: u32 = 0;
+    let mut enable_size: u32 = std::mem::size_of::<u32>() as u32;
+    let st = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            enable_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut enable_val as *mut u32).cast::<c_void>(),
+            &mut enable_size,
+        )
+    };
+    if st != ERROR_SUCCESS || enable_val == 0 {
+        return Some((false, String::new()));
+    }
+
+    let server_name = crate::win32::to_wide_null("ProxyServer");
+    let mut buf = vec![0u16; 260];
+    let mut buf_bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
+    let st2 = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            server_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr().cast::<c_void>(),
+            &mut buf_bytes,
+        )
+    };
+    if st2 != ERROR_SUCCESS {
+        return Some((true, String::new()));
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some((true, String::from_utf16_lossy(&buf[..len])))
+}
+
+#[cfg(not(windows))]
+fn read_hkcu_internet_settings_proxy() -> Option<(bool, String)> {
+    None
+}
+
+/// Checks WinINET system proxy settings when `youtube_throttle_enabled` is true.
+/// Zero overhead when `YouTubeThrottle` is disabled.
+pub fn detect_system_proxy_youtube_warning(youtube_throttle_enabled: bool) -> Option<String> {
+    if !youtube_throttle_enabled {
+        return None;
+    }
+    let (enabled, server) = read_hkcu_internet_settings_proxy()?;
+    format_proxy_youtube_throttle_warning(enabled, &server, true)
+}
+
 /// Filters `(ip, domain)` entries removing any domain (or subdomain) listed in `excluded_domains`.
 pub fn filter_hosts_entries(
     entries: Vec<(String, String)>,
@@ -601,5 +697,28 @@ mod tests {
                 "217.60.179.6 encore.scdn.co",
             ]
         );
+    }
+
+    #[test]
+    fn format_proxy_youtube_throttle_warning_cases() {
+        assert!(format_proxy_youtube_throttle_warning(false, "127.0.0.1:10809", true).is_none());
+        assert!(format_proxy_youtube_throttle_warning(true, "   ", true).is_none());
+        assert!(format_proxy_youtube_throttle_warning(true, "127.0.0.1:10809", false).is_none());
+        let w = format_proxy_youtube_throttle_warning(true, "127.0.0.1:10809", true).unwrap();
+        assert!(w.contains("127.0.0.1:10809"));
+        assert!(w.contains("127.0.0.2"));
+        assert!(detect_system_proxy_youtube_warning(false).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_hkcu_proxy_matches_system_setting() {
+        // Real WinINET registry read; verifies RegGetValueW succeeds without crashing.
+        let res = read_hkcu_internet_settings_proxy();
+        assert!(res.is_some());
+        if let Some((true, srv)) = res {
+            let w = detect_system_proxy_youtube_warning(true);
+            assert_eq!(w.is_some(), !srv.trim().is_empty());
+        }
     }
 }

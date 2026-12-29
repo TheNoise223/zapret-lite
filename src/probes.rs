@@ -5,6 +5,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const DEEP_TARGET_BYTES: u64 = 48 * 1024;
 const DEEP_PASS_BYTES: u64 = 32 * 1024;
 const DEEP_DEADLINE: Duration = Duration::from_secs(10);
+pub const GOOGLEVIDEO_REPORT_MAPPING_URL: &str =
+    "https://redirector.googlevideo.com/report_mapping";
+const REPORT_MAPPING_READ_BYTES: usize = 512;
 
 /// Everyday non-blocked HTTPS endpoints used as AutoTune canaries to detect
 /// strategies that break normal services (e.g. via broad CDN IP filters).
@@ -54,6 +57,8 @@ pub struct ProbeMetric {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticsReport {
     pub youtube: ProbeMetric,
+    #[serde(default)]
+    pub googlevideo: Option<ProbeMetric>,
     pub discord: ProbeMetric,
     pub discord_voice: ProbeMetric,
     pub telegram: ProbeMetric,
@@ -409,8 +414,95 @@ pub fn run_strategy_probe() -> (ProbeMetric, ProbeMetric, ProbeMetric, ProbeMetr
     (youtube, discord, telegram, twitter)
 }
 
+/// Parses the first line of `redirector.googlevideo.com/report_mapping`
+/// (`"<ip> => <cluster> (<cidr>)"`) into `(ip, cluster)`.
+pub fn parse_report_mapping_summary(body: &str) -> Option<(String, String)> {
+    let first = body.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let (ip, rest) = first.split_once("=>")?;
+    let ip = ip.trim();
+    let cluster = rest.split_whitespace().next()?;
+    if ip.is_empty() || cluster.is_empty() {
+        return None;
+    }
+    Some((ip.to_string(), cluster.to_string()))
+}
+
+/// Probes `redirector.googlevideo.com/report_mapping` reading only the first
+/// 512 bytes so diagnostics surface the active GGC cluster and egress IP.
+pub fn probe_googlevideo_cdn(agent: &ureq::Agent) -> ProbeMetric {
+    let name = "YouTube GGC (googlevideo)";
+    let start = Instant::now();
+    let res = agent.get(GOOGLEVIDEO_REPORT_MAPPING_URL).call();
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+
+    match res {
+        Ok(resp) => {
+            let code = resp.status();
+            let http_ok = (200..400).contains(&code);
+            let mut buf = [0u8; REPORT_MAPPING_READ_BYTES];
+            let mut read = 0usize;
+            if http_ok {
+                let mut reader = resp.into_reader();
+                while read < buf.len() {
+                    match reader.read(&mut buf[read..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            read += n;
+                            if buf[..read].contains(&b'\n') {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let total_ms = start.elapsed().as_millis() as u64;
+            let text = String::from_utf8_lossy(&buf[..read]);
+            let (status, message) = if http_ok {
+                match parse_report_mapping_summary(&text) {
+                    Some((ip, cluster)) => (
+                        ProbeStatus::Operational,
+                        format!("OK ({total_ms} мс · {cluster}, {ip})"),
+                    ),
+                    None => (ProbeStatus::Operational, format!("OK ({total_ms} мс)")),
+                }
+            } else {
+                (
+                    ProbeStatus::Degraded,
+                    format!("HTTP {code} ({elapsed_ms} мс)"),
+                )
+            };
+            ProbeMetric {
+                target: name.to_string(),
+                status,
+                latency_ms: Some(total_ms),
+                http_status: Some(code),
+                bytes_read: read as u64,
+                message,
+            }
+        }
+        Err(ureq::Error::Status(code, _)) => ProbeMetric {
+            target: name.to_string(),
+            status: ProbeStatus::Degraded,
+            latency_ms: Some(elapsed_ms),
+            http_status: Some(code),
+            bytes_read: 0,
+            message: format!("HTTP {code} ({elapsed_ms} мс)"),
+        },
+        Err(e) => ProbeMetric {
+            target: name.to_string(),
+            status: ProbeStatus::Blocked,
+            latency_ms: None,
+            http_status: None,
+            bytes_read: 0,
+            message: format!("Ошибка TCP/TLS/DPI: {e}"),
+        },
+    }
+}
+
 pub fn run_full_diagnostics() -> DiagnosticsReport {
     let a = agent();
+    let gv_agent = a.clone();
+    let gv_handle = std::thread::spawn(move || probe_googlevideo_cdn(&gv_agent));
     let specs: [(&str, &str, bool); 8] = [
         ("YouTube (deep 48 KB)", "https://www.youtube.com/", true),
         ("Discord Gateway", "https://discord.com/api/v10/gateway", false),
@@ -447,6 +539,14 @@ pub fn run_full_diagnostics() -> DiagnosticsReport {
         .collect();
 
     let canaries = canary_handle.join().unwrap_or_default();
+    let googlevideo = gv_handle.join().unwrap_or_else(|_| ProbeMetric {
+        target: "YouTube GGC (googlevideo)".into(),
+        status: ProbeStatus::Blocked,
+        latency_ms: None,
+        http_status: None,
+        bytes_read: 0,
+        message: "Поток проверки GGC упал".into(),
+    });
 
     let geohide = results.pop().unwrap();
     let malw_link = results.pop().unwrap();
@@ -459,6 +559,7 @@ pub fn run_full_diagnostics() -> DiagnosticsReport {
 
     DiagnosticsReport {
         youtube,
+        googlevideo: Some(googlevideo),
         discord,
         discord_voice,
         telegram,
@@ -504,6 +605,33 @@ mod tests {
         assert!(
             m.http_status.is_some(),
             "Expected real HTTPS response from 1.1.1.1, got: {:?}",
+            m
+        );
+    }
+
+    #[test]
+    fn parse_report_mapping_summary_extracts_ip_and_cluster() {
+        let sample = "77.34.191.40 => rostelecom-vvo4 (77.34.160.0/19)\n\nDebug Info:\nabc";
+        assert_eq!(
+            parse_report_mapping_summary(sample),
+            Some(("77.34.191.40".into(), "rostelecom-vvo4".into()))
+        );
+        assert_eq!(parse_report_mapping_summary(""), None);
+        assert_eq!(parse_report_mapping_summary("no arrow here"), None);
+    }
+
+    #[test]
+    fn real_googlevideo_cdn_probe_responds() {
+        let a = agent();
+        let m = probe_googlevideo_cdn(&a);
+        assert!(
+            m.http_status.is_some() && m.status == ProbeStatus::Operational,
+            "Expected real HTTPS response from redirector.googlevideo.com/report_mapping, got: {:?}",
+            m
+        );
+        assert!(
+            m.bytes_read > 0 && !m.message.contains("=>"),
+            "Unexpected GGC probe payload: {:?}",
             m
         );
     }

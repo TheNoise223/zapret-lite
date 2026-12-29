@@ -281,6 +281,9 @@ impl Supervisor {
                 sh.youtube_status_text.clone()
             },
             external_hosts_warnings: sh.external_hosts_warnings,
+            system_proxy_warning: crate::smart_hosts::detect_system_proxy_youtube_warning(
+                g.settings.youtube_throttle_enabled,
+            ),
             app_split_active,
             app_split_status,
             auto_tune_running: g.auto_tune_running,

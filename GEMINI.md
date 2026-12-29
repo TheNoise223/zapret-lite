@@ -5,7 +5,7 @@
 ## 1. GitHub и релизный цикл
 
 - **Репозиторий:** `TheNoise223/zapret-lite` (форк `mqclass/zapret2-gui`, remote `mqclass` указывает на `https://github.com/mqclass/zapret2-gui.git` — переименован из `upstream`, чтобы вкладка PR в T3 Code работала с `origin`).
-- **Версия:** `1.9.0-beta.1` (`Cargo.toml`), текущий релиз: `v1.9.0-beta.1-lite` (pre-release, стабильный: `v1.8.1-lite`; приложен статический установщик `dist/zapret-lite-setup.exe`; установщик останавливает и выгружает драйвер `WinDivert`/`WinDivert14` и пропускает побайтно идентичные файлы, чтобы не падать с `os error 32` на `WinDivert64.sys`).
+- **Версия:** `1.9.0-beta.2` (`Cargo.toml`), текущий релиз: `v1.9.0-beta.2-lite` (pre-release, стабильный: `v1.8.1-lite`; приложен статический установщик `dist/zapret-lite-setup.exe`; установщик останавливает и выгружает драйвер `WinDivert`/`WinDivert14` и пропускает побайтно идентичные файлы, чтобы не падать с `os error 32` на `WinDivert64.sys`).
 - **Авторство ИИ и release notes:** в [README.md](README.md) и описаниях релизов обязательно сохранять явное примечание `AI-Assisted / Vibe-Coded Project` со ссылками на `mqclass/zapret2-gui` и `bol-van/zapret2`. **Не добавлять** в описания релизов секцию/пункты про тесты.
 - **Защита репозитория (Rulesets):**
   - `Protect main branch` — запрещает удаление и `force push` в `main` (прямой пуш владельца и автоматизации разрешён).
@@ -27,6 +27,7 @@
 - **YouTubeThrottle:** включён по умолчанию (`Settings.youtube_throttle_enabled = true`), переключатель в «Настройках». Берёт список замедленных CDN-нод `googlevideo.com` из `bin/lists/youtube-bad-nodes.txt` и записывает их на `127.0.0.2` в помеченную секцию `# >>> zapret-lite YouTubeThrottle >>>` системного `hosts`.
 - **SmartHosts:** управляется переключателем `Settings.smart_hosts_enabled` (по умолчанию `true`) и поддерживает исключения доменов из пресетов (`exclude_smart_hosts`) и пользовательского файла `bin/lists/smarthosts-exclude-user.txt` (редактируется на вкладке «Списки»). При отключении удаляется только секция `# >>> zapret-lite SmartHosts >>>`, без перезапуска `winws` и без затрагивания `YouTubeThrottle` и пользовательских строк. Если оба источника (`MALW.link` и `GeoHide`) не отвечают более 3 дней (`SMART_HOSTS_STALE_SECS`), секция автоматически удаляется.
 - **Детектор внешних конфликтов `hosts`:** `detect_external_hosts_conflicts()` проверяет активные записи вне секций `zapret-lite`, пересекающиеся с доменами включённых пресетов исключений, и выводит предупреждение через `StatusPayload.external_hosts_warnings` (ничего не удаляет автоматически).
+- **Предупреждение о системном прокси:** `detect_system_proxy_youtube_warning()` читает `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` (`ProxyEnable`/`ProxyServer`) через `RegGetValueW` (только когда `youtube_throttle_enabled = true`, при выключенном — нулевой оверхед) и выводит баннер через `StatusPayload.system_proxy_warning`, если системный прокси может обходить `hosts`-блокировку `YouTubeThrottle` (`127.0.0.2`).
 - `scripts/build_dist.ps1` и `scripts/verify_release.ps1` включают `bin/lists/youtube-bad-nodes.txt` в базовые списки и запрещают утечку пользовательских и генерируемых (`presets-*-generated.txt`) списков в `dist/`.
 - Состояние сохраняется в `configs/smart_hosts_state.json`, передаётся в GUI через `StatusPayload` (`smart_hosts_active`, `smart_hosts_status`, `youtube_throttle_status`, `external_hosts_warnings`).
 
@@ -51,7 +52,7 @@
   - 6 настраиваемых блоков (`HomeBlockId`): `Status`, `QuickStrategy`, `Probes`, `Updates`, `Telemetry`, `MiniLogs` (`Updates` включён по умолчанию в компактном режиме и автоматически добавляется в сохранённые старые макеты).
   - Для каждого блока настраиваются: видимость, порядок (`↑`/`↓`), режим (**Компактный** / **Подробный**) + кнопка «Сбросить по умолчанию». Изменения сохраняются в `configs/settings.json` мгновенно без перезапуска движка.
 - **Визуальная иерархия:** критичные предупреждения (нет UAC, неактивный WinDivert, ошибка службы) выносятся красной плашкой сверху; статус защиты — крупный hero-блок; активные модули (`Стратегия`, `Режим`, `YouTubeThrottle`, `SmartHosts`) — ровная 2×2 сетка статус-плашек по 50% ширины с `.truncate()` и тултипами; техническая телеметрия — приглушённо.
-- **Проверка доступности:** таблица сразу показывает скелет всех 8 хостов (`YouTube`, `Discord Gateway`, `Discord Voice`, `Telegram Web`, `X`, `Cloudflare`, `MALW.link`, `GeoHide`) с заглушками `Ожидание` / `Проверка...` до завершения пробы.
+- **Проверка доступности:** таблица сразу показывает скелет всех 9 хостов (`YouTube`, `YouTube GGC (googlevideo)`, `Discord Gateway`, `Discord Voice`, `Telegram Web`, `X`, `Cloudflare`, `MALW.link`, `GeoHide`) с заглушками `Ожидание` / `Проверка...` до завершения пробы. `probe_googlevideo_cdn()` опрашивает `https://redirector.googlevideo.com/report_mapping` (читает только первые 512 байт), показывая активный GGC-кластер и IP выхода.
 
 ## 3. Тестирование и автоматизация
 

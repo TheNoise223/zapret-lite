@@ -70,6 +70,8 @@ pub struct StatusPayload {
     #[serde(default)]
     pub external_hosts_warnings: Vec<String>,
     #[serde(default)]
+    pub system_proxy_warning: Option<String>,
+    #[serde(default)]
     pub app_split_active: bool,
     #[serde(default)]
     pub app_split_status: String,
