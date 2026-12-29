@@ -17,8 +17,10 @@ use std::time::{Duration, Instant};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PIPE_NAME: &str = r"\\.\pipe\zapret-lite-svc";
 const MB_OK: u32 = 0x0000_0000;
+const MB_YESNO: u32 = 0x0000_0004;
 const MB_ICONERROR: u32 = 0x0000_0010;
 const MB_ICONWARNING: u32 = 0x0000_0030;
+const IDYES: i32 = 6;
 
 const WS_OVERLAPPED: u32 = 0x0000_0000;
 const WS_CAPTION: u32 = 0x00C0_0000;
@@ -121,6 +123,38 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+    fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+    fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+    fn QueryFullProcessImageNameW(
+        proc_handle: *mut c_void,
+        flags: u32,
+        exe_name: *mut u16,
+        size: *mut u32,
+    ) -> i32;
+    fn TerminateProcess(proc_handle: *mut c_void, exit_code: u32) -> i32;
+    fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+}
+
+const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+const PROCESS_TERMINATE: u32 = 0x0001;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+#[repr(C)]
+struct ProcessEntry32W {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_process_id: u32,
+    th32_default_heap_id: usize,
+    th32_module_id: u32,
+    cnt_threads: u32,
+    th32_parent_process_id: u32,
+    pc_pri_class_base: i32,
+    dw_flags: u32,
+    sz_exe_file: [u16; 260],
 }
 
 #[link(name = "gdi32")]
@@ -484,27 +518,139 @@ fn pipe_exchange(req: &str) -> Option<String> {
     Some(line)
 }
 
-fn stop_existing_if_matching(target_dir: &Path) {
-    let Some(status) = pipe_exchange(r#"{"cmd":"status"}"#) else {
-        return;
-    };
-    let escaped = target_dir
-        .to_string_lossy()
-        .replace('\\', "\\\\")
-        .to_lowercase();
-    let needle = format!("\"app_root\":\"{escaped}\"");
-    if !status.to_lowercase().contains(&needle) {
-        return;
-    }
-    let _ = pipe_exchange(r#"{"cmd":"shutdown"}"#);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if OpenOptions::new().read(true).write(true).open(PIPE_NAME).is_err() {
-            break;
+/// Returns `(pid, exe_name)` for target executables running out of `target_dir`.
+fn find_processes_in_dir(target_dir: &Path) -> Vec<(u32, String)> {
+    let target_prefix = format!(
+        "{}\\",
+        target_dir
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .to_lowercase()
+    );
+    let me = std::process::id();
+    let targets = [
+        "zapret-lite.exe",
+        "zapret-lite-svc.exe",
+        "winws.exe",
+        "winws2.exe",
+    ];
+    let mut found = Vec::new();
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return found;
         }
-        std::thread::sleep(Duration::from_millis(120));
+        let mut entry = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0u16; 260],
+        };
+        let mut ok = Process32FirstW(snap, &mut entry);
+        while ok != 0 {
+            let pid = entry.th32_process_id;
+            if pid != 0 && pid != me {
+                let len = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                let raw_name = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
+                let exe_low = raw_name.to_lowercase();
+                if targets.contains(&exe_low.as_str()) {
+                    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                    if !h.is_null() {
+                        let mut buf = [0u16; 1024];
+                        let mut sz = buf.len() as u32;
+                        let same_dir = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut sz)
+                            != 0
+                            && String::from_utf16_lossy(&buf[..sz as usize])
+                                .replace('/', "\\")
+                                .to_lowercase()
+                                .starts_with(&target_prefix);
+                        let _ = CloseHandle(h);
+                        if same_dir {
+                            found.push((pid, raw_name));
+                        }
+                    }
+                }
+            }
+            ok = Process32NextW(snap, &mut entry);
+        }
+        let _ = CloseHandle(snap);
     }
-    std::thread::sleep(Duration::from_millis(350));
+    found
+}
+
+fn confirm_close_blocking_processes(blocking: &[(u32, String)]) -> bool {
+    if blocking.is_empty() {
+        return true;
+    }
+    let list = blocking
+        .iter()
+        .map(|(pid, name)| format!("• {name} (PID {pid})"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let body = format!(
+        "Следующие процессы занимают файлы установки:\n\n{list}\n\nЗакрыть их и продолжить установку?"
+    );
+    let t = wide(&body);
+    let c = wide("zapret-lite — закрытие процессов");
+    let res = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            t.as_ptr(),
+            c.as_ptr(),
+            MB_YESNO | MB_ICONWARNING,
+        )
+    };
+    res == IDYES
+}
+
+/// Terminates target executables running out of `target_dir` so they don't block replacement (`os error 32`).
+fn stop_processes_in_dir(target_dir: &Path) {
+    for (pid, _) in find_processes_in_dir(target_dir) {
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !h.is_null() {
+                let _ = TerminateProcess(h, 0);
+                let _ = WaitForSingleObject(h, 3000);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+fn stop_existing_if_matching(target_dir: &Path) {
+    if let Some(status) = pipe_exchange(r#"{"cmd":"status"}"#) {
+        let escaped = target_dir
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .to_lowercase();
+        let needle = format!("\"app_root\":\"{escaped}\"");
+        if status.to_lowercase().contains(&needle) {
+            let _ = pipe_exchange(r#"{"cmd":"shutdown"}"#);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if OpenOptions::new().read(true).write(true).open(PIPE_NAME).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        }
+    }
+    // Always close GUI / lingering engine processes running from `target_dir`
+    // (stopping the daemon over IPC does not close an already-open `zapret-lite.exe`).
+    stop_processes_in_dir(target_dir);
+    std::thread::sleep(Duration::from_millis(250));
 }
 
 fn is_preserved_user_file(rel: &Path) -> bool {
@@ -564,23 +710,32 @@ fn files_identical(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn copy_file_retry(src: &Path, dst: &Path) -> Result<(), String> {
+fn copy_file_retry(src: &Path, dst: &Path, dst_root: &Path) -> Result<(), String> {
     if dst.exists() && files_identical(src, dst) {
         return Ok(());
     }
-    let is_windivert = dst
+    let fname = dst
         .file_name()
         .and_then(|n| n.to_str())
-        .map(|n| n.eq_ignore_ascii_case("WinDivert64.sys") || n.eq_ignore_ascii_case("WinDivert.dll"))
-        .unwrap_or(false);
+        .map(|n| n.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_windivert = fname == "windivert64.sys" || fname == "windivert.dll";
+    let is_app_bin = matches!(
+        fname.as_str(),
+        "zapret-lite.exe" | "zapret-lite-svc.exe" | "winws.exe" | "winws2.exe" | "cygwin1.dll"
+    );
     let mut last_err = String::new();
     for attempt in 0..10 {
         match fs::copy(src, dst) {
             Ok(_) => return Ok(()),
             Err(e) => {
                 last_err = format!("{} -> {}: {e}", src.display(), dst.display());
-                if is_windivert && attempt == 2 {
-                    stop_windivert_drivers();
+                if attempt == 2 {
+                    if is_windivert {
+                        stop_windivert_drivers();
+                    } else if is_app_bin {
+                        stop_processes_in_dir(dst_root);
+                    }
                 }
                 if attempt < 9 {
                     std::thread::sleep(Duration::from_millis(250));
@@ -611,7 +766,7 @@ fn copy_tree(stage_root: &Path, cur: &Path, dst_root: &Path) -> Result<(), Strin
             if dst.exists() && is_preserved_user_file(rel) {
                 continue;
             }
-            copy_file_retry(&src, &dst)?;
+            copy_file_retry(&src, &dst, dst_root)?;
         }
     }
     Ok(())
@@ -915,6 +1070,13 @@ fn run() -> Result<(), String> {
         let release_tag = fs::read_to_string(stage.join("version.txt"))
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
+
+        if !opts.update_mode && !opts.silent {
+            let blocking = find_processes_in_dir(&opts.target_dir);
+            if !confirm_close_blocking_processes(&blocking) {
+                return Ok(());
+            }
+        }
 
         stop_existing_if_matching(&opts.target_dir);
         stop_windivert_drivers();

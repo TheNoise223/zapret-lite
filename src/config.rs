@@ -494,4 +494,20 @@ mod tests {
         );
         assert!(def.engine_affecting_diff(&app_split));
     }
+
+    #[test]
+    fn legacy_settings_preserve_spotify_rpc_fields_regardless_of_feature() {
+        let json = r#"{
+            "split_tunnel_mode": "domains_only",
+            "strategy_id": "flowseal-alt",
+            "spotify_rpc_enabled": true,
+            "spotify_rpc_client_id": "123456789012345678"
+        }"#;
+        let parsed = serde_json::from_str::<Settings>(json).unwrap().normalized();
+        assert!(parsed.spotify_rpc_enabled);
+        assert_eq!(parsed.spotify_rpc_client_id, "123456789012345678");
+        let back = serde_json::to_string(&parsed).unwrap();
+        assert!(back.contains("\"spotify_rpc_enabled\":true"));
+        assert!(back.contains("\"spotify_rpc_client_id\":\"123456789012345678\""));
+    }
 }

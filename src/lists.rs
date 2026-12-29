@@ -303,4 +303,14 @@ youtube.com
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn is_same_or_subdomain_handles_edge_cases() {
+        assert!(is_same_or_subdomain("spotify.com", "spotify.com"));
+        assert!(is_same_or_subdomain("api.spotify.com", "spotify.com"));
+        assert!(is_same_or_subdomain("a.b.spotify.com", "spotify.com"));
+        assert!(!is_same_or_subdomain("notspotify.com", "spotify.com"));
+        assert!(!is_same_or_subdomain("spotify.com.evil", "spotify.com"));
+        assert!(domain_matches_excluded(".API.Spotify.COM.", "spotify.com"));
+    }
 }

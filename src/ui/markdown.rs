@@ -252,7 +252,7 @@ fn spans_to_layout_job(
                 egui::TextFormat {
                     font_id: prop_font.clone(),
                     color: p.hyperlink,
-                    underline: Stroke::new(1.0, p.hyperlink),
+                    underline: Stroke::new(1.0_f32, p.hyperlink),
                     ..Default::default()
                 },
             ),
@@ -324,7 +324,7 @@ pub fn render_release_notes_cached(
     }
     egui::Frame::new()
         .fill(p.bg_card_subtle)
-        .stroke(Stroke::new(1.0, p.border))
+        .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
@@ -380,7 +380,7 @@ pub fn render_release_notes_cached(
                             MdBlock::Quote(spans) => {
                                 egui::Frame::new()
                                     .fill(p.bg_control)
-                                    .stroke(Stroke::new(1.0, p.border))
+                                    .stroke(Stroke::new(1.0_f32, p.border))
                                     .corner_radius(CornerRadius::same(4))
                                     .inner_margin(egui::Margin::symmetric(8, 4))
                                     .show(ui, |ui| {
@@ -390,7 +390,7 @@ pub fn render_release_notes_cached(
                             MdBlock::CodeBlock(code) => {
                                 egui::Frame::new()
                                     .fill(p.bg_extreme)
-                                    .stroke(Stroke::new(1.0, p.border))
+                                    .stroke(Stroke::new(1.0_f32, p.border))
                                     .corner_radius(CornerRadius::same(4))
                                     .inner_margin(egui::Margin::same(6))
                                     .show(ui, |ui| {

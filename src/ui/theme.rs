@@ -262,7 +262,7 @@ pub fn card<R>(ui: &mut egui::Ui, p: Palette, add: impl FnOnce(&mut egui::Ui) ->
     let w = ui.available_width();
     egui::Frame::new()
         .fill(p.bg_card)
-        .stroke(Stroke::new(1.0, p.border))
+        .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
@@ -291,12 +291,12 @@ pub fn warn_triangle(ui: &mut egui::Ui, color: Color32) {
     painter.add(egui::Shape::convex_polygon(
         vec![top, right, left],
         Color32::TRANSPARENT,
-        Stroke::new(1.4, color),
+        Stroke::new(1.4_f32, color),
     ));
     let bar_x = rect.center().x;
     painter.line_segment(
         [Pos2::new(bar_x, rect.top() + 5.2), Pos2::new(bar_x, rect.top() + 9.0)],
-        Stroke::new(1.4, color),
+        Stroke::new(1.4_f32, color),
     );
     painter.circle_filled(Pos2::new(bar_x, rect.bottom() - 3.3), 0.9, color);
 }
@@ -321,7 +321,7 @@ pub fn status_pill_sized(
 ) {
     egui::Frame::new()
         .fill(p.bg_card_subtle)
-        .stroke(Stroke::new(1.0, p.border))
+        .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {

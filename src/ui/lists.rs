@@ -1,0 +1,165 @@
+use eframe::egui::{self, RichText, Vec2};
+
+use zapret_lite::lists::ListMeta;
+
+use super::theme::{card, Palette};
+
+pub enum ListsAction {
+    None,
+    SelectList(String),
+    Save,
+    Refresh,
+    PruneAuto,
+    RequestClearAuto,
+}
+
+pub fn render_lists(
+    ui: &mut egui::Ui,
+    lists: &[ListMeta],
+    selected_list: &str,
+    list_text: &mut String,
+    list_editable: bool,
+    list_dirty: &mut bool,
+    busy: bool,
+    pal: Palette,
+) -> ListsAction {
+    let mut action = ListsAction::None;
+    let total_w = ui.available_width();
+    let stacked = total_w < 560.0;
+    let left_w = 230.0_f32.min((total_w * 0.34).max(165.0));
+    let gap = ui.spacing().item_spacing.x;
+    let right_w = if stacked {
+        total_w
+    } else {
+        (total_w - left_w - gap).max(200.0)
+    };
+
+    let render_sidebar = |ui: &mut egui::Ui, action: &mut ListsAction| {
+        card(ui, pal, |ui| {
+            ui.label(RichText::new("Списки (bin/lists)").strong());
+            ui.add_space(4.0);
+            if lists.is_empty() {
+                ui.label(RichText::new("Загрузка списков...").small().color(pal.text_muted));
+                return;
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("lists_sidebar_scroll")
+                .max_height(360.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for item in lists {
+                        let active = selected_list == item.name;
+                        let text = format!(
+                            "{} ({}){}",
+                            item.name,
+                            item.entries,
+                            if item.editable { "" } else { " [RO]" }
+                        );
+                        let resp = ui.add(
+                            egui::Button::new(RichText::new(&text).size(12.5))
+                                .selected(active)
+                                .truncate(),
+                        );
+                        if resp.on_hover_text(&item.label).clicked() && !active {
+                            *action = ListsAction::SelectList(item.name.clone());
+                        }
+                    }
+                });
+        });
+    };
+
+    let render_editor = |ui: &mut egui::Ui,
+                         list_text: &mut String,
+                         list_dirty: &mut bool,
+                         action: &mut ListsAction| {
+        card(ui, pal, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let title = if *list_dirty {
+                    format!("{selected_list} •")
+                } else {
+                    selected_list.to_string()
+                };
+                ui.label(RichText::new(title).strong());
+                if !list_editable {
+                    ui.label(
+                        RichText::new("только чтение")
+                            .small()
+                            .color(pal.text_muted),
+                    );
+                }
+                if list_editable
+                    && ui
+                        .add_enabled(!busy && *list_dirty, egui::Button::new("Сохранить"))
+                        .on_hover_text("Сохранить текущий файл списка (Ctrl+S)")
+                        .clicked()
+                {
+                    *action = ListsAction::Save;
+                }
+                if ui
+                    .button("Обновить")
+                    .on_hover_text("Перечитать список с диска (F5)")
+                    .clicked()
+                {
+                    *action = ListsAction::Refresh;
+                }
+                if selected_list == "list-auto.txt" {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Вычистить исключения"))
+                        .on_hover_text("Удалить из авто-списка домены, входящие в пресеты и исключения")
+                        .clicked()
+                    {
+                        *action = ListsAction::PruneAuto;
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Очистить авто-список"))
+                        .on_hover_text("Полностью очистить list-auto.txt с сохранением комментариев")
+                        .clicked()
+                    {
+                        *action = ListsAction::RequestClearAuto;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            let rows = ((ui.ctx().screen_rect().height() - 210.0) / 16.0).clamp(12.0, 32.0) as usize;
+            let mut editor = egui::TextEdit::multiline(list_text)
+                .font(egui::TextStyle::Monospace)
+                .desired_width(f32::INFINITY)
+                .desired_rows(rows);
+            if !list_editable {
+                editor = editor.interactive(false);
+            }
+            if ui.add(editor).changed() {
+                *list_dirty = true;
+            }
+        });
+    };
+
+    if stacked {
+        render_sidebar(ui, &mut action);
+        ui.add_space(8.0);
+        render_editor(ui, list_text, list_dirty, &mut action);
+    } else {
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_min_width(left_w);
+                    ui.set_max_width(left_w);
+                    render_sidebar(ui, &mut action);
+                },
+            );
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_min_width(right_w);
+                    ui.set_max_width(right_w);
+                    render_editor(ui, list_text, list_dirty, &mut action);
+                },
+            );
+        });
+    }
+
+    action
+}

@@ -1619,4 +1619,19 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn count_and_find_in_match_all_strategies() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let all = all_strategies(&root);
+        assert_eq!(count(&root), all.len());
+        for sample in [all.first(), all.get(all.len() / 2), all.last()] {
+            if let Some(meta) = sample {
+                let found = find_in(&root, &meta.id).expect("find_in must find strategy");
+                assert_eq!(found.id, meta.id);
+                assert_eq!(found.engine, meta.engine);
+            }
+        }
+        assert!(find_in(&root, "non-existent-strategy-id-xyz").is_none());
+    }
 }
