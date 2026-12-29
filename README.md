@@ -27,6 +27,5 @@ cargo build --release
 
 - Движок: [bol-van/zapret](https://github.com/bol-van/zapret) / [bol-van/zapret2](https://github.com/bol-van/zapret2)
 - Оригинальный GUI-проект: [mqclass/zapret2-gui](https://github.com/mqclass/zapret2-gui)
-- ИИ-соавтор (Contributors): Google Gemini ([`gemini-code-assist[bot]`](https://github.com/apps/gemini-code-assist))
-- Лицензия: MIT
 - Семикратный тестировщик: [Телескопище](https://t.me/TelescopeMustD1eSafeplace)
+- Лицензия: MIT
