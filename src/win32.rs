@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED,
-    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE, HANDLE, HLOCAL,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED,
+    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE, HANDLE,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -176,8 +176,13 @@ pub fn is_elevated() -> bool {
 /// Returns `(working_set_mb, private_commit_mb)` for a given PID.
 pub fn get_process_memory_mb(pid: u32) -> (f32, f32) {
     unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return (0.0, 0.0);
+        let (handle, should_close) = if pid == std::process::id() {
+            (GetCurrentProcess(), false)
+        } else {
+            let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return (0.0, 0.0);
+            };
+            (h, true)
         };
         let mut pmc = PROCESS_MEMORY_COUNTERS_EX::default();
         pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
@@ -187,7 +192,9 @@ pub fn get_process_memory_mb(pid: u32) -> (f32, f32) {
             pmc.cb,
         )
         .is_ok();
-        let _ = CloseHandle(handle);
+        if should_close {
+            let _ = CloseHandle(handle);
+        }
         if ok {
             let mb = 1024.0 * 1024.0;
             (
@@ -291,9 +298,17 @@ pub fn repair_windivert_service() -> Result<String, String> {
                 let code = GetLastError();
                 let _ = CloseServiceHandle(scm);
                 if code == ERROR_SERVICE_DOES_NOT_EXIST {
-                    return Ok("Служба WinDivert не зарегистрирована (чистое состояние).".into());
+                    return Ok(crate::i18n::tr(
+                        "Служба WinDivert не зарегистрирована (чистое состояние).",
+                        "WinDivert service is not registered (clean state).",
+                    )
+                    .into());
                 }
-                return Err(format!("OpenServiceW(WinDivert): код {}", code.0));
+                return Err(if crate::i18n::is_en() {
+                    format!("OpenServiceW(WinDivert): code {}", code.0)
+                } else {
+                    format!("OpenServiceW(WinDivert): код {}", code.0)
+                });
             }
         };
 
@@ -318,9 +333,17 @@ pub fn repair_windivert_service() -> Result<String, String> {
         let _ = CloseServiceHandle(scm);
 
         match del_res {
-            Ok(()) => Ok("Служба WinDivert остановлена и удалена; движок пересоздаст её при следующем запуске.".into()),
+            Ok(()) => Ok(crate::i18n::tr(
+                "Служба WinDivert остановлена и удалена; движок пересоздаст её при следующем запуске.",
+                "WinDivert service stopped and removed; the engine will recreate it on next start.",
+            )
+            .into()),
             Err(_) if del_err == ERROR_SERVICE_MARKED_FOR_DELETE => {
-                Ok("WinDivert уже помечена к удалению (полностью очистится после перезагрузки).".into())
+                Ok(crate::i18n::tr(
+                    "WinDivert уже помечена к удалению (полностью очистится после перезагрузки).",
+                    "WinDivert is already marked for deletion (completes after reboot).",
+                )
+                .into())
             }
             Err(e) => Err(format!("DeleteService(WinDivert): {e}")),
         }
@@ -334,9 +357,12 @@ pub struct PipeServer {
 
 unsafe impl Send for PipeServer {}
 
-impl PipeServer {
-    pub fn create(pipe_name: &str) -> io::Result<Self> {
-        let name_w = to_wide_null(pipe_name);
+struct CachedSecurityDescriptor(usize);
+
+fn cached_pipe_sd() -> io::Result<PSECURITY_DESCRIPTOR> {
+    use std::sync::OnceLock;
+    static SD: OnceLock<Result<CachedSecurityDescriptor, i32>> = OnceLock::new();
+    let res = SD.get_or_init(|| {
         // Built-in Admins (BA) and SYSTEM (SY) get full access; unprivileged accounts blocked.
         let sddl_w = to_wide_null("D:P(A;;GA;;;BA)(A;;GA;;;SY)");
         let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -349,8 +375,23 @@ impl PipeServer {
             )
         };
         if ok.is_err() {
-            return Err(io::Error::last_os_error());
+            let err = unsafe { GetLastError().0 as i32 };
+            Err(err)
+        } else {
+            // Intentionally kept alive for process lifetime (single allocation).
+            Ok(CachedSecurityDescriptor(sd.0 as usize))
         }
+    });
+    match res {
+        Ok(c) => Ok(PSECURITY_DESCRIPTOR(c.0 as *mut c_void)),
+        Err(code) => Err(io::Error::from_raw_os_error(*code)),
+    }
+}
+
+impl PipeServer {
+    pub fn create(pipe_name: &str) -> io::Result<Self> {
+        let name_w = to_wide_null(pipe_name);
+        let sd = cached_pipe_sd()?;
 
         let sa = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -370,10 +411,6 @@ impl PipeServer {
                 Some(&sa),
             )
         };
-
-        unsafe {
-            let _ = LocalFree(HLOCAL(sd.0));
-        }
 
         if handle.is_invalid() || handle.0.is_null() {
             return Err(io::Error::last_os_error());

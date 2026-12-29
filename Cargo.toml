@@ -17,6 +17,15 @@ path = "src/bin/svc.rs"
 name = "zapret-lite"
 path = "src/main.rs"
 
+[features]
+default = []
+spotify-rpc = [
+    "windows/Foundation",
+    "windows/Foundation_Collections",
+    "windows/Media_Control",
+    "windows/Win32_System_Com",
+]
+
 [build-dependencies]
 embed-resource = "2.5"
 
@@ -29,15 +38,11 @@ ureq = { version = "2.12", default-features = false, features = ["tls"] }
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
 features = [
-    "Foundation",
-    "Foundation_Collections",
-    "Media_Control",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
-    "Win32_System_Com",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_JobObjects",
@@ -53,7 +58,7 @@ features = [
 
 [profile.release]
 opt-level = "s"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"

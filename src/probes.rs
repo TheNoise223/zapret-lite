@@ -38,8 +38,8 @@ impl ProbeStatus {
     pub fn label(self) -> &'static str {
         match self {
             Self::Operational => "OK",
-            Self::Degraded => "Медленно/обрыв",
-            Self::Blocked => "Недоступно",
+            Self::Degraded => crate::i18n::tr("Медленно/обрыв", "Slow/drop"),
+            Self::Blocked => crate::i18n::tr("Недоступно", "Unavailable"),
         }
     }
 }
@@ -215,21 +215,40 @@ fn probe_url(agent: &ureq::Agent, name: &str, url: &str, deep_body: bool) -> Pro
             let (status, message) = if stalled {
                 (
                     ProbeStatus::Degraded,
-                    format!("Обрыв/зависание тела после {bytes_read} байт ({total_ms} мс)"),
+                    if crate::i18n::is_en() {
+                        format!("Body stalled/dropped after {bytes_read} bytes ({total_ms} ms)")
+                    } else {
+                        format!("Обрыв/зависание тела после {bytes_read} байт ({total_ms} мс)")
+                    },
                 )
             } else if http_ok {
                 if deep_body {
                     (
                         ProbeStatus::Operational,
-                        format!("OK ({total_ms} мс, прочитано {bytes_read} байт)"),
+                        if crate::i18n::is_en() {
+                            format!("OK ({total_ms} ms, read {bytes_read} bytes)")
+                        } else {
+                            format!("OK ({total_ms} мс, прочитано {bytes_read} байт)")
+                        },
                     )
                 } else {
-                    (ProbeStatus::Operational, format!("OK ({elapsed_ms} мс)"))
+                    (
+                        ProbeStatus::Operational,
+                        if crate::i18n::is_en() {
+                            format!("OK ({elapsed_ms} ms)")
+                        } else {
+                            format!("OK ({elapsed_ms} мс)")
+                        },
+                    )
                 }
             } else {
                 (
                     ProbeStatus::Degraded,
-                    format!("HTTP {code} ({elapsed_ms} мс)"),
+                    if crate::i18n::is_en() {
+                        format!("HTTP {code} ({elapsed_ms} ms)")
+                    } else {
+                        format!("HTTP {code} ({elapsed_ms} мс)")
+                    },
                 )
             };
 
@@ -244,15 +263,15 @@ fn probe_url(agent: &ureq::Agent, name: &str, url: &str, deep_body: bool) -> Pro
         }
         Err(ureq::Error::Status(code, _)) => ProbeMetric {
             target: name.to_string(),
-            status: if (200..500).contains(&code) && name == "Discord Voice" {
-                ProbeStatus::Degraded
-            } else {
-                ProbeStatus::Degraded
-            },
+            status: ProbeStatus::Degraded,
             latency_ms: Some(elapsed_ms),
             http_status: Some(code),
             bytes_read: 0,
-            message: format!("HTTP {code} ({elapsed_ms} мс)"),
+            message: if crate::i18n::is_en() {
+                format!("HTTP {code} ({elapsed_ms} ms)")
+            } else {
+                format!("HTTP {code} ({elapsed_ms} мс)")
+            },
         },
         Err(e) => ProbeMetric {
             target: name.to_string(),
@@ -260,7 +279,11 @@ fn probe_url(agent: &ureq::Agent, name: &str, url: &str, deep_body: bool) -> Pro
             latency_ms: None,
             http_status: None,
             bytes_read: 0,
-            message: format!("Ошибка TCP/TLS/DPI: {e}"),
+            message: if crate::i18n::is_en() {
+                format!("TCP/TLS/DPI error: {e}")
+            } else {
+                format!("Ошибка TCP/TLS/DPI: {e}")
+            },
         },
     }
 }
@@ -276,7 +299,13 @@ pub fn probe_canary(agent: &ureq::Agent, name: &str, url: &str) -> ProbeMetric {
         Ok(resp) => {
             let code = resp.status();
             let message = if (200..400).contains(&code) {
-                format!("OK ({elapsed_ms} мс)")
+                if crate::i18n::is_en() {
+                    format!("OK ({elapsed_ms} ms)")
+                } else {
+                    format!("OK ({elapsed_ms} мс)")
+                }
+            } else if crate::i18n::is_en() {
+                format!("HTTP {code} (TLS OK, {elapsed_ms} ms)")
             } else {
                 format!("HTTP {code} (TLS OK, {elapsed_ms} мс)")
             };
@@ -295,7 +324,11 @@ pub fn probe_canary(agent: &ureq::Agent, name: &str, url: &str) -> ProbeMetric {
             latency_ms: Some(elapsed_ms),
             http_status: Some(code),
             bytes_read: 0,
-            message: format!("HTTP {code} (TLS OK, {elapsed_ms} мс)"),
+            message: if crate::i18n::is_en() {
+                format!("HTTP {code} (TLS OK, {elapsed_ms} ms)")
+            } else {
+                format!("HTTP {code} (TLS OK, {elapsed_ms} мс)")
+            },
         },
         Err(e) => ProbeMetric {
             target: name.to_string(),
@@ -303,16 +336,22 @@ pub fn probe_canary(agent: &ureq::Agent, name: &str, url: &str) -> ProbeMetric {
             latency_ms: None,
             http_status: None,
             bytes_read: 0,
-            message: format!("Регрессия ({e})"),
+            message: if crate::i18n::is_en() {
+                format!("Regression ({e})")
+            } else {
+                format!("Регрессия ({e})")
+            },
         },
     }
 }
 
-pub fn run_canary_probes(targets: &[(&'static str, &'static str)]) -> Vec<ProbeMetric> {
+pub fn run_canary_probes_with(
+    a: &ureq::Agent,
+    targets: &[(&'static str, &'static str)],
+) -> Vec<ProbeMetric> {
     if targets.is_empty() {
         return Vec::new();
     }
-    let a = agent();
     let handles: Vec<_> = targets
         .iter()
         .map(|&(name, url)| {
@@ -335,6 +374,13 @@ pub fn run_canary_probes(targets: &[(&'static str, &'static str)]) -> Vec<ProbeM
             })
         })
         .collect()
+}
+
+pub fn run_canary_probes(targets: &[(&'static str, &'static str)]) -> Vec<ProbeMetric> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    run_canary_probes_with(&agent(), targets)
 }
 
 /// Runs a baseline canary check (with `winws` stopped) and returns:
@@ -377,8 +423,7 @@ pub fn run_quick_health() -> (ProbeMetric, ProbeMetric) {
 
 /// Probes YouTube (deep 48 KB), Discord Gateway, and Telegram Web in parallel
 /// for scoring auto-tune candidates on availability + latency.
-pub fn run_strategy_probe() -> (ProbeMetric, ProbeMetric, ProbeMetric) {
-    let a = agent();
+pub fn run_strategy_probe_with(a: &ureq::Agent) -> (ProbeMetric, ProbeMetric, ProbeMetric) {
     let specs: [(&str, &str, bool); 3] = [
         ("YouTube (deep 48 KB)", "https://www.youtube.com/", true),
         ("Discord Gateway", "https://discord.com/api/v10/gateway", false),
@@ -411,6 +456,10 @@ pub fn run_strategy_probe() -> (ProbeMetric, ProbeMetric, ProbeMetric) {
     let discord = results.pop().unwrap();
     let youtube = results.pop().unwrap();
     (youtube, discord, telegram)
+}
+
+pub fn run_strategy_probe() -> (ProbeMetric, ProbeMetric, ProbeMetric) {
+    run_strategy_probe_with(&agent())
 }
 
 /// Parses the first line of `redirector.googlevideo.com/report_mapping`
@@ -460,14 +509,29 @@ pub fn probe_googlevideo_cdn(agent: &ureq::Agent) -> ProbeMetric {
                 match parse_report_mapping_summary(&text) {
                     Some((ip, cluster)) => (
                         ProbeStatus::Operational,
-                        format!("OK ({total_ms} мс · {cluster}, {ip})"),
+                        if crate::i18n::is_en() {
+                            format!("OK ({total_ms} ms · {cluster}, {ip})")
+                        } else {
+                            format!("OK ({total_ms} мс · {cluster}, {ip})")
+                        },
                     ),
-                    None => (ProbeStatus::Operational, format!("OK ({total_ms} мс)")),
+                    None => (
+                        ProbeStatus::Operational,
+                        if crate::i18n::is_en() {
+                            format!("OK ({total_ms} ms)")
+                        } else {
+                            format!("OK ({total_ms} мс)")
+                        },
+                    ),
                 }
             } else {
                 (
                     ProbeStatus::Degraded,
-                    format!("HTTP {code} ({elapsed_ms} мс)"),
+                    if crate::i18n::is_en() {
+                        format!("HTTP {code} ({elapsed_ms} ms)")
+                    } else {
+                        format!("HTTP {code} ({elapsed_ms} мс)")
+                    },
                 )
             };
             ProbeMetric {
@@ -485,7 +549,11 @@ pub fn probe_googlevideo_cdn(agent: &ureq::Agent) -> ProbeMetric {
             latency_ms: Some(elapsed_ms),
             http_status: Some(code),
             bytes_read: 0,
-            message: format!("HTTP {code} ({elapsed_ms} мс)"),
+            message: if crate::i18n::is_en() {
+                format!("HTTP {code} ({elapsed_ms} ms)")
+            } else {
+                format!("HTTP {code} ({elapsed_ms} мс)")
+            },
         },
         Err(e) => ProbeMetric {
             target: name.to_string(),
@@ -493,7 +561,11 @@ pub fn probe_googlevideo_cdn(agent: &ureq::Agent) -> ProbeMetric {
             latency_ms: None,
             http_status: None,
             bytes_read: 0,
-            message: format!("Ошибка TCP/TLS/DPI: {e}"),
+            message: if crate::i18n::is_en() {
+                format!("TCP/TLS/DPI error: {e}")
+            } else {
+                format!("Ошибка TCP/TLS/DPI: {e}")
+            },
         },
     }
 }
@@ -520,7 +592,9 @@ pub fn run_full_diagnostics() -> DiagnosticsReport {
         })
         .collect();
 
-    let canary_handle = std::thread::spawn(|| run_canary_probes(CANARY_TARGETS));
+    let canary_agent = a.clone();
+    let canary_handle =
+        std::thread::spawn(move || run_canary_probes_with(&canary_agent, CANARY_TARGETS));
 
     let mut results: Vec<ProbeMetric> = handles
         .into_iter()

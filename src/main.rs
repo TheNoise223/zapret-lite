@@ -1,582 +1,62 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::sync::mpsc::{self, Receiver, Sender};
+mod ui;
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Stroke, Vec2,
+use eframe::egui::{self, CornerRadius, Key, RichText, Stroke, Vec2};
+
+use ui::lists::{render_lists, ListsAction};
+use ui::logs::{render_logs, LogsAction};
+use ui::markdown::MdCache;
+use ui::overview::{render_overview, OverviewAction, OverviewCtx};
+use ui::settings::{render_settings, SettingsAction, SettingsCtx};
+use ui::simple::{
+    render_simple_overview, render_simple_settings, SimpleOverviewAction, SimpleOverviewCtx,
+    SimpleSettingsAction, SimpleSettingsCtx,
 };
+use ui::state::{load_ui_state, save_ui_state, ThemeMode, UiState, MIN_HEIGHT, MIN_WIDTH};
+use ui::strategies::{render_strategies, StrategiesAction, StrategiesCtx, StrategyFilterCache};
+use ui::theme::{
+    apply_palette, load_windows_fonts, status_dot, toggle_button, window_icon_for_palette, Palette,
+};
+use ui::updates::UpdatesAction;
+use ui::worker::{spawn_worker, WorkerCmd, WorkerEvent};
+use ui::{ConfirmAction, Tab, ToastItem};
 
 use zapret_lite::app_split::RunningAppInfo;
-use zapret_lite::config::{
-    default_home_layout, AppSplitMode, HomeBlockId, PresetOverride, Settings, SplitTunnelMode,
-    UpdateChannel,
-};
-use zapret_lite::exclusions;
-use zapret_lite::ipc::{is_daemon_alive, send_request, Request, Response, StatusPayload};
+use zapret_lite::config::{resolve_app_root, HomeBlockId, Settings, UiMode, UpdateChannel};
+use zapret_lite::i18n::{is_en, set_lang_mode, tr, LangMode};
+use zapret_lite::ipc::StatusPayload;
 use zapret_lite::lists::ListMeta;
-use zapret_lite::probes::{DiagnosticsReport, ProbeMetric, ProbeStatus, StrategyProbeResult};
+use zapret_lite::probes::{DiagnosticsReport, StrategyProbeResult};
 use zapret_lite::strategies::{builtin_strategies, StrategyMeta, StrategySource};
-use zapret_lite::updater::{
-    check_for_update, download_and_launch_installer, UpdateInfo, CURRENT_VERSION,
-};
-use zapret_lite::win32::{spawn_sibling_exe, SingleInstanceMutex};
-
-#[derive(PartialEq, Eq, Clone, Copy)]
-enum Tab {
-    Overview,
-    Strategies,
-    Lists,
-    Settings,
-    Logs,
-}
-
-enum WorkerCmd {
-    RefreshStatus,
-    RefreshLogs,
-    Start,
-    Stop,
-    Restart,
-    SetStrategy(String),
-    SaveSettings(Settings),
-    RunProbe,
-    AutoTune(Option<Vec<String>>),
-    CancelAutoTune,
-    LoadStrategies,
-    SyncStrategies,
-    LoadListMeta,
-    ReadList(String),
-    SaveList(String, String),
-    PruneAutoList,
-    ClearAutoList,
-    LoadRunningApps,
-    ClearLogs,
-    RepairDriver,
-    SetAutostart(bool),
-    ShutdownDaemon,
-    SetLogsPolling(bool),
-    CheckAppUpdate {
-        silent: bool,
-        channel: UpdateChannel,
-    },
-    InstallAppUpdate(String),
-}
-
-enum WorkerEvent {
-    Status(StatusPayload),
-    Logs(Vec<String>),
-    Probe(DiagnosticsReport),
-    AutoTune {
-        results: Vec<StrategyProbeResult>,
-        applied: Option<String>,
-    },
-    Strategies(Vec<StrategyMeta>),
-    ListMeta(Vec<ListMeta>),
-    ListContent {
-        name: String,
-        content: String,
-    },
-    ListSaved {
-        name: String,
-        entries: usize,
-    },
-    RunningApps(Vec<RunningAppInfo>),
-    Toast(String, bool),
-    UpdateChecked {
-        info: UpdateInfo,
-        silent: bool,
-    },
-    UpdateCheckError {
-        error: String,
-        channel: UpdateChannel,
-        silent: bool,
-    },
-    DaemonShutdown,
-    Busy(bool),
-}
-
-fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEvent>) {
-    let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
-    let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
-
-    std::thread::spawn(move || {
-        let mut poll_logs = false;
-        let mut last_poll = Instant::now() - Duration::from_secs(10);
-
-        let send_ev = |ev: WorkerEvent| {
-            let _ = ev_tx.send(ev);
-            ctx.request_repaint();
-        };
-
-        let fetch_status = || match send_request(&Request::Status) {
-            Ok(Response::Status(st)) => Some(st),
-            _ => None,
-        };
-
-        loop {
-            match cmd_rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(cmd) => match cmd {
-                    WorkerCmd::SetLogsPolling(on) => {
-                        poll_logs = on;
-                    }
-                    WorkerCmd::RefreshStatus => {
-                        if let Some(st) = fetch_status() {
-                            send_ev(WorkerEvent::Status(st));
-                        }
-                    }
-                    WorkerCmd::RefreshLogs => {
-                        if let Ok(Response::Logs { lines }) = send_request(&Request::GetLogs) {
-                            send_ev(WorkerEvent::Logs(lines));
-                        }
-                    }
-                    WorkerCmd::Start => {
-                        send_ev(WorkerEvent::Busy(true));
-                        match send_request(&Request::Start) {
-                            Ok(Response::Status(st)) => {
-                                send_ev(WorkerEvent::Status(st));
-                                send_ev(WorkerEvent::Toast("Обход запущен".into(), false));
-                            }
-                            Ok(Response::Error { message }) | Err(message) => {
-                                send_ev(WorkerEvent::Toast(message, true));
-                            }
-                            _ => {}
-                        }
-                        send_ev(WorkerEvent::Busy(false));
-                    }
-                    WorkerCmd::Stop => {
-                        send_ev(WorkerEvent::Busy(true));
-                        match send_request(&Request::Stop) {
-                            Ok(Response::Status(st)) => {
-                                send_ev(WorkerEvent::Status(st));
-                                send_ev(WorkerEvent::Toast("Обход остановлен".into(), false));
-                            }
-                            Ok(Response::Error { message }) | Err(message) => {
-                                send_ev(WorkerEvent::Toast(message, true));
-                            }
-                            _ => {}
-                        }
-                        send_ev(WorkerEvent::Busy(false));
-                    }
-                    WorkerCmd::Restart => {
-                        send_ev(WorkerEvent::Busy(true));
-                        match send_request(&Request::Restart) {
-                            Ok(Response::Status(st)) => {
-                                send_ev(WorkerEvent::Status(st));
-                                send_ev(WorkerEvent::Toast("Обход перезапущен".into(), false));
-                            }
-                            Ok(Response::Error { message }) | Err(message) => {
-                                send_ev(WorkerEvent::Toast(message, true));
-                            }
-                            _ => {}
-                        }
-                        send_ev(WorkerEvent::Busy(false));
-                    }
-                    WorkerCmd::SetStrategy(id) => {
-                        send_ev(WorkerEvent::Busy(true));
-                        match send_request(&Request::SetStrategy {
-                            strategy_id: id.clone(),
-                        }) {
-                            Ok(Response::Status(st)) => {
-                                send_ev(WorkerEvent::Status(st));
-                                send_ev(WorkerEvent::Toast(
-                                    format!("Стратегия переключена: {id}"),
-                                    false,
-                                ));
-                            }
-                            Ok(Response::Error { message }) | Err(message) => {
-                                send_ev(WorkerEvent::Toast(message, true));
-                            }
-                            _ => {}
-                        }
-                        send_ev(WorkerEvent::Busy(false));
-                    }
-                    WorkerCmd::SaveSettings(settings) => {
-                        send_ev(WorkerEvent::Busy(true));
-                        match send_request(&Request::SetSettings { settings }) {
-                            Ok(Response::Status(st)) => {
-                                send_ev(WorkerEvent::Status(st));
-                                send_ev(WorkerEvent::Toast("Настройки сохранены".into(), false));
-                            }
-                            Ok(Response::Error { message }) | Err(message) => {
-                                send_ev(WorkerEvent::Toast(message, true));
-                            }
-                            _ => {}
-                        }
-                        send_ev(WorkerEvent::Busy(false));
-                    }
-                    WorkerCmd::RunProbe => {
-                        send_ev(WorkerEvent::Busy(true));
-                        match send_request(&Request::RunProbe) {
-                            Ok(Response::Probe { report }) => {
-                                send_ev(WorkerEvent::Probe(report));
-                                if let Some(st) = fetch_status() {
-                                    send_ev(WorkerEvent::Status(st));
-                                }
-                            }
-                            Ok(Response::Error { message }) | Err(message) => {
-                                send_ev(WorkerEvent::Toast(message, true));
-                            }
-                            _ => {}
-                        }
-                        send_ev(WorkerEvent::Busy(false));
-                    }
-                    WorkerCmd::AutoTune(strategy_ids) => {
-                        // Spawn off the worker loop so status polling (progress) and cancel stay live.
-                        let ev_tx_bg = ev_tx.clone();
-                        let ctx_bg = ctx.clone();
-                        std::thread::spawn(move || {
-                            let emit = |ev: WorkerEvent| {
-                                let _ = ev_tx_bg.send(ev);
-                                ctx_bg.request_repaint();
-                            };
-                            emit(WorkerEvent::Busy(true));
-                            match send_request(&Request::AutoTune { strategy_ids }) {
-                                Ok(Response::AutoTuneResult {
-                                    results,
-                                    applied_strategy,
-                                }) => {
-                                    let summary = applied_strategy.as_ref().and_then(|id| {
-                                        results
-                                            .iter()
-                                            .find(|r| &r.strategy_id == id)
-                                            .map(|r| {
-                                                format!(
-                                                    "Лучшая стратегия: {id} ({}/{}, ср. {} мс)",
-                                                    r.score,
-                                                    r.max_score(),
-                                                    r.average_ms.unwrap_or(0)
-                                                )
-                                            })
-                                    });
-                                    emit(WorkerEvent::AutoTune {
-                                        results,
-                                        applied: applied_strategy.clone(),
-                                    });
-                                    if let Ok(Response::Status(st)) = send_request(&Request::Status)
-                                    {
-                                        emit(WorkerEvent::Status(st));
-                                    }
-                                    let msg = summary.unwrap_or_else(|| match applied_strategy {
-                                        Some(id) => format!("Автоподбор применил: {id}"),
-                                        None => "Рабочая стратегия не найдена".into(),
-                                    });
-                                    emit(WorkerEvent::Toast(msg, false));
-                                }
-                                Ok(Response::Error { message }) | Err(message) => {
-                                    emit(WorkerEvent::Toast(message, true));
-                                }
-                                _ => {}
-                            }
-                            emit(WorkerEvent::Busy(false));
-                        });
-                    }
-                    WorkerCmd::CancelAutoTune => {
-                        let _ = send_request(&Request::CancelAutoTune);
-                        send_ev(WorkerEvent::Toast(
-                            "Запрошена остановка автоподбора...".into(),
-                            false,
-                        ));
-                    }
-                    WorkerCmd::LoadStrategies => {
-                        if let Ok(Response::Strategies { items }) =
-                            send_request(&Request::ListStrategies)
-                        {
-                            send_ev(WorkerEvent::Strategies(items));
-                        }
-                    }
-                    WorkerCmd::SyncStrategies => {
-                        send_ev(WorkerEvent::Busy(true));
-                        match send_request(&Request::SyncStrategies) {
-                            Ok(Response::SyncDone { report, items }) => {
-                                send_ev(WorkerEvent::Strategies(items));
-                                if let Some(st) = fetch_status() {
-                                    send_ev(WorkerEvent::Status(st));
-                                }
-                                send_ev(WorkerEvent::Toast(
-                                    format!(
-                                        "Синхронизировано: {} (FV1 {}, FV2 {}, kinlay0 {}, Lua {})",
-                                        report.total,
-                                        report.flowseal_v1,
-                                        report.flowseal_v2,
-                                        report.kinlay0_v2,
-                                        report.zapret2_lua
-                                    ),
-                                    false,
-                                ));
-                            }
-                            Ok(Response::Error { message }) | Err(message) => {
-                                send_ev(WorkerEvent::Toast(message, true));
-                            }
-                            _ => {}
-                        }
-                        send_ev(WorkerEvent::Busy(false));
-                    }
-                    WorkerCmd::LoadListMeta => {
-                        if let Ok(Response::Lists { items }) = send_request(&Request::ListMeta) {
-                            send_ev(WorkerEvent::ListMeta(items));
-                        }
-                    }
-                    WorkerCmd::ReadList(name) => {
-                        match send_request(&Request::ReadList { name: name.clone() }) {
-                            Ok(Response::ListContent { name, content }) => {
-                                send_ev(WorkerEvent::ListContent { name, content });
-                            }
-                            Ok(Response::Error { message }) | Err(message) => {
-                                send_ev(WorkerEvent::Toast(message, true));
-                            }
-                            _ => {}
-                        }
-                    }
-                    WorkerCmd::SaveList(name, content) => {
-                        match send_request(&Request::WriteList { name, content }) {
-                            Ok(Response::ListSaved { name, entries }) => {
-                                send_ev(WorkerEvent::ListSaved { name, entries });
-                                if let Ok(Response::Lists { items }) =
-                                    send_request(&Request::ListMeta)
-                                {
-                                    send_ev(WorkerEvent::ListMeta(items));
-                                }
-                            }
-                            Ok(Response::Error { message }) | Err(message) => {
-                                send_ev(WorkerEvent::Toast(message, true));
-                            }
-                            _ => {}
-                        }
-                    }
-                    WorkerCmd::PruneAutoList => {
-                        match send_request(&Request::PruneAutoList) {
-                            Ok(Response::AutoListUpdated { removed, remaining }) => {
-                                send_ev(WorkerEvent::Toast(
-                                    format!(
-                                        "Авто-список очищен от исключений: удалено {removed}, осталось {remaining}"
-                                    ),
-                                    false,
-                                ));
-                                if let Ok(Response::Lists { items }) =
-                                    send_request(&Request::ListMeta)
-                                {
-                                    send_ev(WorkerEvent::ListMeta(items));
-                                }
-                                if let Ok(Response::ListContent { name, content }) =
-                                    send_request(&Request::ReadList {
-                                        name: "list-auto.txt".into(),
-                                    })
-                                {
-                                    send_ev(WorkerEvent::ListContent { name, content });
-                                }
-                            }
-                            Ok(Response::Error { message }) | Err(message) => {
-                                send_ev(WorkerEvent::Toast(message, true));
-                            }
-                            _ => {}
-                        }
-                    }
-                    WorkerCmd::ClearAutoList => {
-                        match send_request(&Request::ClearAutoList) {
-                            Ok(Response::AutoListUpdated { removed, remaining }) => {
-                                send_ev(WorkerEvent::Toast(
-                                    format!(
-                                        "Авто-список очищен: удалено {removed}, осталось {remaining}"
-                                    ),
-                                    false,
-                                ));
-                                if let Ok(Response::Lists { items }) =
-                                    send_request(&Request::ListMeta)
-                                {
-                                    send_ev(WorkerEvent::ListMeta(items));
-                                }
-                                if let Ok(Response::ListContent { name, content }) =
-                                    send_request(&Request::ReadList {
-                                        name: "list-auto.txt".into(),
-                                    })
-                                {
-                                    send_ev(WorkerEvent::ListContent { name, content });
-                                }
-                            }
-                            Ok(Response::Error { message }) | Err(message) => {
-                                send_ev(WorkerEvent::Toast(message, true));
-                            }
-                            _ => {}
-                        }
-                    }
-                    WorkerCmd::LoadRunningApps => {
-                        match send_request(&Request::ListRunningApps) {
-                            Ok(Response::RunningApps { items }) => {
-                                send_ev(WorkerEvent::RunningApps(items));
-                            }
-                            Ok(Response::Error { message }) | Err(message) => {
-                                send_ev(WorkerEvent::Toast(message, true));
-                            }
-                            _ => {}
-                        }
-                    }
-                    WorkerCmd::ClearLogs => {
-                        let _ = send_request(&Request::ClearLogs);
-                        send_ev(WorkerEvent::Logs(Vec::new()));
-                    }
-                    WorkerCmd::RepairDriver => {
-                        send_ev(WorkerEvent::Busy(true));
-                        match send_request(&Request::RepairDriver) {
-                            Ok(Response::DriverRepaired { message }) => {
-                                send_ev(WorkerEvent::Toast(message, false));
-                                if let Some(st) = fetch_status() {
-                                    send_ev(WorkerEvent::Status(st));
-                                }
-                            }
-                            Ok(Response::Error { message }) | Err(message) => {
-                                send_ev(WorkerEvent::Toast(message, true));
-                            }
-                            _ => {}
-                        }
-                        send_ev(WorkerEvent::Busy(false));
-                    }
-                    WorkerCmd::SetAutostart(enabled) => {
-                        send_ev(WorkerEvent::Busy(true));
-                        match send_request(&Request::SetAutostart { enabled }) {
-                            Ok(Response::Status(st)) => {
-                                send_ev(WorkerEvent::Status(st));
-                                send_ev(WorkerEvent::Toast(
-                                    if enabled {
-                                        "Автозапуск Windows включён".into()
-                                    } else {
-                                        "Автозапуск Windows выключен".into()
-                                    },
-                                    false,
-                                ));
-                            }
-                            Ok(Response::Error { message }) | Err(message) => {
-                                send_ev(WorkerEvent::Toast(message, true));
-                            }
-                            _ => {}
-                        }
-                        send_ev(WorkerEvent::Busy(false));
-                    }
-                    WorkerCmd::ShutdownDaemon => {
-                        let _ = send_request(&Request::Shutdown);
-                        send_ev(WorkerEvent::DaemonShutdown);
-                        break;
-                    }
-                    WorkerCmd::CheckAppUpdate { silent, channel } => {
-                        if !silent {
-                            send_ev(WorkerEvent::Busy(true));
-                        }
-                        match check_for_update(channel) {
-                            Ok(info) => {
-                                send_ev(WorkerEvent::UpdateChecked { info, silent });
-                            }
-                            Err(error) => {
-                                send_ev(WorkerEvent::UpdateCheckError {
-                                    error: error.clone(),
-                                    channel,
-                                    silent,
-                                });
-                                if !silent {
-                                    send_ev(WorkerEvent::Toast(error, true));
-                                }
-                            }
-                        }
-                        if !silent {
-                            send_ev(WorkerEvent::Busy(false));
-                        }
-                    }
-                    WorkerCmd::InstallAppUpdate(url) => {
-                        send_ev(WorkerEvent::Busy(true));
-                        send_ev(WorkerEvent::Toast(
-                            "Скачивание обновления zapret-lite...".into(),
-                            false,
-                        ));
-                        match download_and_launch_installer(&url) {
-                            Ok(_) => {
-                                let _ = send_request(&Request::Shutdown);
-                                send_ev(WorkerEvent::DaemonShutdown);
-                                break;
-                            }
-                            Err(e) => {
-                                send_ev(WorkerEvent::Toast(e, true));
-                                send_ev(WorkerEvent::Busy(false));
-                            }
-                        }
-                    }
-                },
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-
-            if last_poll.elapsed() >= Duration::from_secs(2) {
-                last_poll = Instant::now();
-                if let Some(st) = fetch_status() {
-                    send_ev(WorkerEvent::Status(st));
-                }
-                if poll_logs {
-                    if let Ok(Response::Logs { lines }) = send_request(&Request::GetLogs) {
-                        send_ev(WorkerEvent::Logs(lines));
-                    }
-                }
-            }
-        }
-    });
-
-    (cmd_tx, ev_rx)
-}
-
-fn configure_fonts_and_theme(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf")
-        .or_else(|_| std::fs::read(r"C:\Windows\Fonts\arial.ttf"))
-    {
-        fonts
-            .font_data
-            .insert("win_ui".to_owned(), FontData::from_owned(bytes).into());
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, "win_ui".to_owned());
-    }
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
-        fonts
-            .font_data
-            .insert("win_mono".to_owned(), FontData::from_owned(bytes).into());
-        fonts
-            .families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .insert(0, "win_mono".to_owned());
-    }
-    ctx.set_fonts(fonts);
-
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = Color32::from_rgb(18, 20, 24);
-    visuals.panel_fill = Color32::from_rgb(18, 20, 24);
-    visuals.extreme_bg_color = Color32::from_rgb(13, 15, 19);
-    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(26, 29, 35);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(44, 49, 58));
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(33, 37, 45);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(45, 51, 62);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(56, 63, 77);
-    visuals.selection.bg_fill = Color32::from_rgb(34, 128, 86);
-    visuals.window_corner_radius = CornerRadius::same(6);
-    ctx.set_visuals(visuals);
-    ctx.style_mut(|style| {
-        style.spacing.scroll = egui::style::ScrollStyle::solid();
-    });
-}
+use zapret_lite::updater::UpdateInfo;
+use zapret_lite::win32::SingleInstanceMutex;
 
 struct ZapretApp {
+    app_root: PathBuf,
+    ui_state: UiState,
+    palette: Palette,
     tx: Sender<WorkerCmd>,
     rx: Receiver<WorkerEvent>,
     tab: Tab,
     status: Option<StatusPayload>,
+    daemon_error: Option<String>,
     draft_settings: Settings,
     settings_dirty: bool,
     busy: bool,
-    toast: Option<(String, bool, Instant)>,
+    toasts: VecDeque<ToastItem>,
     probe: Option<DiagnosticsReport>,
     tune_results: Vec<StrategyProbeResult>,
     tune_applied: Option<String>,
     strategies: Vec<StrategyMeta>,
     strategy_filter_source: Option<StrategySource>,
     strategy_search: String,
+    strategy_filter_cache: StrategyFilterCache,
     lists: Vec<ListMeta>,
     selected_list: String,
     list_text: String,
@@ -588,43 +68,50 @@ struct ZapretApp {
     update_checking: bool,
     update_error: Option<String>,
     initial_update_checked: bool,
+    md_cache: MdCache,
     home_edit_mode: bool,
     daemon_gone: bool,
     app_split_manual_input: String,
     app_split_picker_open: bool,
     app_split_picker_search: String,
     running_apps: Vec<RunningAppInfo>,
-    strategies_collapsed: bool,
-    tune_results_collapsed: bool,
-    last_split_card_h: f32,
-    last_strat_header_h: f32,
-    last_tune_header_h: f32,
+    running_apps_loading: bool,
+    confirm: Option<ConfirmAction>,
+    last_focused: bool,
+    last_minimized: bool,
+    last_logs_poll_on: bool,
+    focus_search_once: bool,
 }
 
 impl ZapretApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        configure_fonts_and_theme(&cc.egui_ctx);
+    fn new(cc: &eframe::CreationContext<'_>, app_root: PathBuf, ui_state: UiState) -> Self {
+        load_windows_fonts(&cc.egui_ctx);
+        let palette = Palette::for_mode(ui_state.theme_mode);
+        apply_palette(&cc.egui_ctx, palette);
+
         let (tx, rx) = spawn_worker(cc.egui_ctx.clone());
-        let _ = tx.send(WorkerCmd::RefreshStatus);
-        let _ = tx.send(WorkerCmd::LoadStrategies);
-        let _ = tx.send(WorkerCmd::LoadListMeta);
-        let _ = tx.send(WorkerCmd::ReadList("list-exclude-user.txt".into()));
+        let _ = tx.send(WorkerCmd::EnsureDaemonStarted);
 
         Self {
+            app_root,
+            ui_state,
+            palette,
             tx,
             rx,
             tab: Tab::Overview,
             status: None,
+            daemon_error: None,
             draft_settings: Settings::default(),
             settings_dirty: false,
             busy: false,
-            toast: None,
+            toasts: VecDeque::new(),
             probe: None,
             tune_results: Vec::new(),
             tune_applied: None,
             strategies: builtin_strategies(),
             strategy_filter_source: None,
             strategy_search: String::new(),
+            strategy_filter_cache: StrategyFilterCache::default(),
             lists: Vec::new(),
             selected_list: "list-exclude-user.txt".into(),
             list_text: String::new(),
@@ -636,26 +123,94 @@ impl ZapretApp {
             update_checking: false,
             update_error: None,
             initial_update_checked: false,
+            md_cache: MdCache::default(),
             home_edit_mode: false,
             daemon_gone: false,
             app_split_manual_input: String::new(),
             app_split_picker_open: false,
             app_split_picker_search: String::new(),
             running_apps: Vec::new(),
-            strategies_collapsed: false,
-            tune_results_collapsed: false,
-            last_split_card_h: 116.0,
-            last_strat_header_h: 136.0,
-            last_tune_header_h: 72.0,
+            running_apps_loading: false,
+            confirm: None,
+            last_focused: true,
+            last_minimized: false,
+            last_logs_poll_on: false,
+            focus_search_once: false,
         }
+    }
+
+    fn push_toast(&mut self, msg: impl Into<String>, is_error: bool) {
+        let message = msg.into();
+        // Keep active error toasts visible instead of letting routine info messages overwrite them.
+        if !is_error && self.toasts.front().map_or(false, |t| t.is_error) {
+            if self.toasts.len() < 4 {
+                self.toasts.push_back(ToastItem {
+                    message,
+                    is_error,
+                    created_at: Instant::now(),
+                });
+            }
+            return;
+        }
+        if self.toasts.len() >= 4 {
+            self.toasts.pop_back();
+        }
+        self.toasts.push_front(ToastItem {
+            message,
+            is_error,
+            created_at: Instant::now(),
+        });
+    }
+
+    fn set_theme_mode(&mut self, ctx: &egui::Context, mode: ThemeMode) {
+        self.ui_state.theme_mode = mode;
+        let prev_dark = self.palette.is_dark;
+        self.palette = Palette::for_mode(mode);
+        apply_palette(ctx, self.palette);
+        if self.palette.is_dark != prev_dark {
+            if let Some(icon) = window_icon_for_palette(self.palette.is_dark) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(icon))));
+            }
+        }
+        let _ = save_ui_state(&self.app_root, &self.ui_state);
+    }
+
+    fn set_lang_mode(&mut self, mode: LangMode) {
+        self.ui_state.lang_mode = mode;
+        set_lang_mode(mode);
+        let _ = save_ui_state(&self.app_root, &self.ui_state);
+        let _ = self.tx.send(WorkerCmd::SetLang(mode));
     }
 
     fn request_update_check(&mut self, channel: UpdateChannel, silent: bool) {
         self.update_checking = true;
         self.update_error = None;
-        let _ = self
-            .tx
-            .send(WorkerCmd::CheckAppUpdate { silent, channel });
+        let _ = self.tx.send(WorkerCmd::CheckAppUpdate { silent, channel });
+    }
+
+    fn set_ui_mode(&mut self, mode: UiMode) {
+        if self.draft_settings.ui_mode == mode {
+            return;
+        }
+        self.draft_settings.ui_mode = mode;
+        if mode == UiMode::Simple && !matches!(self.tab, Tab::Overview | Tab::Settings) {
+            self.tab = Tab::Overview;
+        }
+        self.sync_logs_polling();
+        let mut updated = self
+            .status
+            .as_ref()
+            .map(|s| s.settings.clone())
+            .unwrap_or_else(|| self.draft_settings.clone());
+        updated.ui_mode = mode;
+        let _ = self.tx.send(WorkerCmd::SaveSettings {
+            settings: updated,
+            quiet_toast: true,
+        });
+    }
+
+    fn is_simple_ui(&self) -> bool {
+        self.draft_settings.ui_mode == UiMode::Simple
     }
 
     fn set_update_channel(&mut self, channel: UpdateChannel) {
@@ -671,14 +226,163 @@ impl ZapretApp {
             .map(|s| s.settings.clone())
             .unwrap_or_else(|| self.draft_settings.clone());
         updated.update_channel = channel;
-        let _ = self.tx.send(WorkerCmd::SaveSettings(updated));
+        let _ = self.tx.send(WorkerCmd::SaveSettings {
+            settings: updated,
+            quiet_toast: true,
+        });
         self.request_update_check(channel, false);
+    }
+
+    fn handle_update_action(&mut self, act: UpdatesAction) {
+        match act {
+            UpdatesAction::None => {}
+            UpdatesAction::ChannelChanged(ch) => self.set_update_channel(ch),
+            UpdatesAction::CheckClicked(ch) => self.request_update_check(ch, false),
+            UpdatesAction::InstallRequested { tag, url } => {
+                self.confirm = Some(ConfirmAction::InstallUpdate { tag, url });
+            }
+        }
+    }
+
+    fn save_draft_settings(&mut self) {
+        let _ = self.tx.send(WorkerCmd::SaveSettings {
+            settings: self.draft_settings.clone(),
+            quiet_toast: false,
+        });
+        self.settings_dirty = false;
+    }
+
+    fn revert_draft_settings(&mut self) {
+        if let Some(st) = &self.status {
+            self.draft_settings = st.settings.clone();
+        }
+        self.settings_dirty = false;
+        self.push_toast(
+            tr("Несохранённые изменения сброшены", "Unsaved changes discarded"),
+            false,
+        );
+    }
+
+    fn mini_logs_visible(&self) -> bool {
+        self.tab == Tab::Overview
+            && self
+                .draft_settings
+                .home_layout
+                .iter()
+                .any(|b| b.id == HomeBlockId::MiniLogs && b.visible)
+    }
+
+    fn sync_logs_polling(&mut self) {
+        let want = self.tab == Tab::Logs || self.mini_logs_visible();
+        if want != self.last_logs_poll_on {
+            self.last_logs_poll_on = want;
+            let _ = self.tx.send(WorkerCmd::SetLogsPolling(want));
+            if want {
+                let _ = self.tx.send(WorkerCmd::RefreshLogs);
+            }
+        }
+    }
+
+    fn switch_tab(&mut self, tab: Tab) {
+        if self.is_simple_ui() && !matches!(tab, Tab::Overview | Tab::Settings) {
+            return;
+        }
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        self.sync_logs_polling();
+        match tab {
+            Tab::Lists => {
+                let _ = self.tx.send(WorkerCmd::LoadListMeta);
+            }
+            Tab::Strategies => {
+                let _ = self.tx.send(WorkerCmd::LoadStrategies);
+            }
+            Tab::Logs => {
+                let _ = self.tx.send(WorkerCmd::RefreshLogs);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.confirm.is_some() {
+                self.confirm = None;
+            } else if self.home_edit_mode {
+                self.home_edit_mode = false;
+            }
+        }
+
+        let ctrl = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        if ctrl && ctx.input(|i| i.key_pressed(Key::S)) {
+            match self.tab {
+                Tab::Lists if self.list_editable && self.list_dirty && !self.busy => {
+                    let _ = self.tx.send(WorkerCmd::SaveList(
+                        self.selected_list.clone(),
+                        self.list_text.clone(),
+                    ));
+                }
+                _ if self.settings_dirty && !self.busy => {
+                    self.save_draft_settings();
+                }
+                _ => {}
+            }
+        }
+        if ctrl && ctx.input(|i| i.key_pressed(Key::F)) {
+            if matches!(self.tab, Tab::Strategies | Tab::Logs) {
+                self.focus_search_once = true;
+            }
+        }
+        if ctrl {
+            for (k, t) in [
+                (Key::Num1, Tab::Overview),
+                (Key::Num2, Tab::Strategies),
+                (Key::Num3, Tab::Lists),
+                (Key::Num4, Tab::Settings),
+                (Key::Num5, Tab::Logs),
+            ] {
+                if ctx.input(|i| i.key_pressed(k)) {
+                    self.switch_tab(t);
+                }
+            }
+        }
+        let refresh = ctx.input(|i| i.key_pressed(Key::F5))
+            || (ctrl && ctx.input(|i| i.key_pressed(Key::R)));
+        if refresh && !self.busy {
+            match self.tab {
+                Tab::Overview => {
+                    let _ = self.tx.send(WorkerCmd::RunProbe);
+                }
+                Tab::Lists => {
+                    let _ = self.tx.send(WorkerCmd::LoadListMeta);
+                    let _ = self.tx.send(WorkerCmd::ReadList(self.selected_list.clone()));
+                }
+                Tab::Logs => {
+                    let _ = self.tx.send(WorkerCmd::RefreshLogs);
+                }
+                Tab::Strategies => {
+                    let _ = self.tx.send(WorkerCmd::LoadStrategies);
+                }
+                Tab::Settings => {
+                    let _ = self.tx.send(WorkerCmd::RefreshStatus);
+                }
+            }
+        }
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
+                WorkerEvent::DaemonReady => {
+                    self.daemon_error = None;
+                }
+                WorkerEvent::DaemonError(err) => {
+                    self.daemon_error = Some(err);
+                }
                 WorkerEvent::Status(st) => {
+                    self.daemon_error = None;
                     if !self.settings_dirty {
                         self.draft_settings = st.settings.clone();
                     }
@@ -690,6 +394,7 @@ impl ZapretApp {
                         self.request_update_check(st.settings.update_channel, true);
                     }
                     self.status = Some(st);
+                    self.sync_logs_polling();
                 }
                 WorkerEvent::Logs(lines) => self.logs = lines,
                 WorkerEvent::Probe(rep) => self.probe = Some(rep),
@@ -715,17 +420,21 @@ impl ZapretApp {
                 }
                 WorkerEvent::ListSaved { name, entries } => {
                     self.list_dirty = false;
-                    self.toast = Some((
-                        format!("Сохранено: {name} ({entries} записей)"),
+                    self.push_toast(
+                        if is_en() {
+                            format!("Saved: {name} ({entries} entries)")
+                        } else {
+                            format!("Сохранено: {name} ({entries} записей)")
+                        },
                         false,
-                        Instant::now(),
-                    ));
+                    );
                 }
                 WorkerEvent::RunningApps(items) => {
+                    self.running_apps_loading = false;
                     self.running_apps = items;
                 }
                 WorkerEvent::Toast(msg, is_err) => {
-                    self.toast = Some((msg, is_err, Instant::now()));
+                    self.push_toast(msg, is_err);
                 }
                 WorkerEvent::Busy(b) => self.busy = b,
                 WorkerEvent::UpdateChecked { info, silent } => {
@@ -735,21 +444,31 @@ impl ZapretApp {
                     self.update_checking = false;
                     self.update_error = None;
                     if info.is_update_available {
-                        self.toast = Some((
-                            format!("Доступно обновление: {}", info.latest_tag),
+                        self.push_toast(
+                            if is_en() {
+                                format!("Update available: {}", info.latest_tag)
+                            } else {
+                                format!("Доступно обновление: {}", info.latest_tag)
+                            },
                             false,
-                            Instant::now(),
-                        ));
+                        );
                     } else if !silent {
-                        self.toast = Some((
-                            format!(
-                                "Установлена актуальная версия ({}, канал: {})",
-                                info.current_version,
-                                info.channel.short_label()
-                            ),
+                        self.push_toast(
+                            if is_en() {
+                                format!(
+                                    "You are up to date ({}, channel: {})",
+                                    info.current_version,
+                                    info.channel.short_label()
+                                )
+                            } else {
+                                format!(
+                                    "Установлена актуальная версия ({}, канал: {})",
+                                    info.current_version,
+                                    info.channel.short_label()
+                                )
+                            },
                             false,
-                            Instant::now(),
-                        ));
+                        );
                     }
                     self.update_info = Some(info);
                 }
@@ -762,8 +481,16 @@ impl ZapretApp {
                         continue;
                     }
                     self.update_checking = false;
+                    self.update_error = Some(error.clone());
                     if !silent {
-                        self.update_error = Some(error);
+                        self.push_toast(
+                            if is_en() {
+                                format!("Update check failed: {error}")
+                            } else {
+                                format!("Ошибка проверки обновлений: {error}")
+                            },
+                            true,
+                        );
                     }
                 }
                 WorkerEvent::DaemonShutdown => {
@@ -772,3015 +499,838 @@ impl ZapretApp {
                 }
             }
         }
-        if let Some((_, _, at)) = &self.toast {
-            if at.elapsed() > Duration::from_secs(6) {
-                self.toast = None;
-            }
-        }
+        let now = Instant::now();
+        self.toasts.retain(|t| {
+            let ttl = if t.is_error {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_secs(5)
+            };
+            now.duration_since(t.created_at) < ttl
+        });
     }
 
-    fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-        Self::card_sized(ui, None, add).0
-    }
-
-    fn card_sized<R>(
-        ui: &mut egui::Ui,
-        exact_h: Option<f32>,
-        add: impl FnOnce(&mut egui::Ui) -> R,
-    ) -> (R, f32) {
-        let inner_w = (ui.available_width() - 26.0).max(120.0);
-        let inner_h = exact_h.map(|h| (h - 26.0).max(36.0));
-        let frame_resp = egui::Frame::NONE
-            .fill(Color32::from_rgb(25, 28, 34))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 56)))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                ui.set_min_width(inner_w);
-                ui.set_max_width(inner_w);
-                if let Some(h) = inner_h {
-                    ui.set_min_height(h);
-                    ui.set_max_height(h);
-                }
-                add(ui)
-            });
-        (frame_resp.inner, frame_resp.response.rect.height())
-    }
-
-    fn draw_table_cell(
-        ui: &mut egui::Ui,
-        width: f32,
-        height: f32,
-        add: impl FnOnce(&mut egui::Ui),
-    ) -> egui::Response {
-        ui.allocate_ui_with_layout(
-            Vec2::new(width, height),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.set_min_width(width);
-                ui.set_max_width(width);
-                add(ui);
-            },
-        )
-        .response
-    }
-
-    fn status_badge_color(st: ProbeStatus) -> Color32 {
-        match st {
-            ProbeStatus::Operational => Color32::from_rgb(34, 197, 94),
-            ProbeStatus::Degraded => Color32::from_rgb(245, 158, 11),
-            ProbeStatus::Blocked => Color32::from_rgb(239, 68, 68),
-        }
-    }
-
-    fn draw_probe_row(ui: &mut egui::Ui, m: &ProbeMetric) {
-        ui.label(RichText::new(&m.target).strong());
-        ui.colored_label(Self::status_badge_color(m.status), m.status.label());
-        ui.label(
-            m.latency_ms
-                .map(|ms| format!("{ms} мс"))
-                .unwrap_or_else(|| "—".into()),
-        );
-        ui.add(
-            egui::Label::new(RichText::new(&m.message).color(Color32::from_rgb(160, 168, 180)))
-                .wrap(),
-        );
-        ui.end_row();
-    }
-
-    fn draw_probe_skeleton_row(ui: &mut egui::Ui, target: &str, busy: bool) {
-        ui.label(RichText::new(target).strong());
-        if busy {
-            ui.colored_label(Color32::from_rgb(245, 158, 11), "Проверка...");
-        } else {
-            ui.label(RichText::new("Ожидание").color(Color32::from_rgb(120, 130, 145)));
-        }
-        ui.label(RichText::new("—").color(Color32::from_rgb(120, 130, 145)));
-        ui.add(
-            egui::Label::new(
-                RichText::new(if busy {
-                    "Выполняется запрос..."
-                } else {
-                    "Нажмите «Проверить сейчас»"
-                })
-                .color(Color32::from_rgb(120, 130, 145)),
-            )
-            .wrap(),
-        );
-        ui.end_row();
-    }
-
-    fn status_pill_sized(
-        ui: &mut egui::Ui,
-        label: &str,
-        value: &str,
-        accent: Color32,
-        total_w: f32,
-    ) {
-        let inner_w = (total_w - 18.0).max(80.0);
-        let resp = egui::Frame::NONE
-            .fill(Color32::from_rgb(32, 36, 44))
-            .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.55)))
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(egui::Margin::symmetric(8, 5))
-            .show(ui, |ui| {
-                ui.set_min_width(inner_w);
-                ui.set_max_width(inner_w);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    ui.label(RichText::new("●").color(accent).size(10.0));
-                    ui.label(RichText::new(format!("{label}:")).size(12.0).weak());
-                    ui.add(egui::Label::new(RichText::new(value).size(12.0).strong()).truncate());
-                });
-            })
-            .response;
-        resp.on_hover_text(format!("{label}: {value}"));
-    }
-
-    fn render_overview(&mut self, ui: &mut egui::Ui) {
-        let Some(st) = self.status.clone() else {
-            Self::card(ui, |ui| {
-                ui.label("Подключение к службе zapret-lite-svc...");
-            });
+    fn render_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.confirm.clone() else {
             return;
         };
-
-        // Top bar of "Главное" with Customize toggle
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Главное").size(16.0).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let btn_text = if self.home_edit_mode {
-                    "Готово"
+        let pal = self.palette;
+        let (title, body, ok_label, is_danger, has_save) = match &action {
+            ConfirmAction::ShutdownDaemon => (
+                tr("Завершить службу zapret-lite-svc?", "Shut down zapret-lite-svc?"),
+                tr(
+                    "Обход DPI будет остановлен, и служба полностью выгрузится из системного трея. При закрытии только этого окна служба продолжает работать.",
+                    "DPI bypass will stop and the daemon will exit the system tray. Closing only this window leaves the daemon running.",
+                ),
+                tr("Завершить", "Shut down"),
+                true,
+                false,
+            ),
+            ConfirmAction::ClearAutoList => (
+                tr("Очистить авто-список?", "Clear auto-list?"),
+                tr(
+                    "Все автоматически обнаруженные домены в list-auto.txt будут удалены (комментарии сохранятся).",
+                    "All automatically learned domains in list-auto.txt will be removed (header comments are preserved).",
+                ),
+                tr("Очистить", "Clear"),
+                true,
+                false,
+            ),
+            ConfirmAction::InstallUpdate { tag, .. } => (
+                tr("Установить обновление?", "Install update?"),
+                if tag.is_empty() {
+                    tr(
+                        "Текущая служба будет остановлена, после чего запустится установщик новой версии.",
+                        "The current daemon will stop and the new installer will launch.",
+                    )
                 } else {
-                    "Настроить"
-                };
-                if ui.selectable_label(self.home_edit_mode, btn_text).clicked() {
-                    self.home_edit_mode = !self.home_edit_mode;
-                }
-            });
-        });
-        ui.add_space(6.0);
+                    tr(
+                        "Текущая служба будет остановлена, после чего скачается и запустится установщик выбранного релиза.",
+                        "The current daemon will stop, then the selected release installer will download and run.",
+                    )
+                },
+                tr("Скачать и установить", "Download & install"),
+                false,
+                false,
+            ),
+            ConfirmAction::SwitchListWhileDirty { target } => (
+                tr(
+                    "Есть несохранённые изменения в списке",
+                    "Unsaved list changes",
+                ),
+                if target.is_empty() {
+                    tr(
+                        "Сохранить текущий файл списка перед переключением?",
+                        "Save the current list file before switching?",
+                    )
+                } else {
+                    tr(
+                        "Сохранить текущий файл списка перед открытием другого?",
+                        "Save the current list file before opening another one?",
+                    )
+                },
+                tr("Не сохранять", "Discard"),
+                false,
+                true,
+            ),
+        };
 
-        // Collapsible constructor panel at the top of "Главное"
-        if self.home_edit_mode {
-            let mut layout_changed = false;
-            Self::card(ui, |ui| {
-                ui.horizontal(|ui| {
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(380.0, 0.0))
+            .show(ctx, |ui| {
+                ui.add(egui::Label::new(RichText::new(body).color(pal.text_primary)).wrap());
+                if let ConfirmAction::InstallUpdate { tag, .. } = &action {
+                    ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Конструктор вкладки «Главное»")
-                            .size(14.5)
-                            .strong(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Сбросить по умолчанию").clicked() {
-                            self.draft_settings.home_layout = default_home_layout();
-                            layout_changed = true;
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-                let len = self.draft_settings.home_layout.len();
-                let mut swap_pair: Option<(usize, usize)> = None;
-                for idx in 0..len {
-                    ui.horizontal(|ui| {
-                        let block = &mut self.draft_settings.home_layout[idx];
-                        if ui
-                            .checkbox(&mut block.visible, block.id.label())
-                            .changed()
-                        {
-                            layout_changed = true;
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(idx + 1 < len, egui::Button::new("↓"))
-                                .clicked()
-                            {
-                                swap_pair = Some((idx, idx + 1));
-                            }
-                            if ui.add_enabled(idx > 0, egui::Button::new("↑")).clicked() {
-                                swap_pair = Some((idx, idx - 1));
-                            }
-                            let mode_label = if block.compact {
-                                "Компактный"
-                            } else {
-                                "Подробный"
-                            };
-                            if ui.button(mode_label).clicked() {
-                                block.compact = !block.compact;
-                                layout_changed = true;
-                            }
-                        });
-                    });
-                }
-                if let Some((a, b)) = swap_pair {
-                    self.draft_settings.home_layout.swap(a, b);
-                    layout_changed = true;
-                }
-            });
-            if layout_changed {
-                let _ = self
-                    .tx
-                    .send(WorkerCmd::SaveSettings(self.draft_settings.clone()));
-            }
-            ui.add_space(10.0);
-        }
-
-        // Critical warnings banner (always visible when something needs immediate attention)
-        let mut warnings: Vec<String> = Vec::new();
-        if !st.elevated {
-            warnings.push(
-                "Нет прав администратора (нужен UAC для драйвера WinDivert и hosts)".into(),
-            );
-        }
-        if st.running && !st.windivert_running {
-            warnings.push(
-                "Драйвер WinDivert не активен — воспользуйтесь «Починить драйвер» в Настройках"
-                    .into(),
-            );
-        }
-        if let Some(err) = &st.last_error {
-            warnings.push(format!("Ошибка службы: {err}"));
-        }
-        if !warnings.is_empty() {
-            let inner_w = (ui.available_width() - 22.0).max(120.0);
-            egui::Frame::NONE
-                .fill(Color32::from_rgb(55, 24, 28))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(239, 68, 68)))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    ui.set_min_width(inner_w);
-                    ui.set_max_width(inner_w);
-                    for w in &warnings {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("⚠ {w}"))
-                                    .color(Color32::from_rgb(252, 165, 165)),
-                            )
-                            .wrap(),
-                        );
-                    }
-                });
-            ui.add_space(8.0);
-        }
-
-        if !st.external_hosts_warnings.is_empty() {
-            let inner_w = (ui.available_width() - 22.0).max(120.0);
-            egui::Frame::NONE
-                .fill(Color32::from_rgb(54, 42, 18))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(245, 158, 11)))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    ui.set_min_width(inner_w);
-                    ui.set_max_width(inner_w);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "⚠ Внешние записи в файле hosts ({} шт.) вне секций zapret-lite — пересекаются с включёнными пресетами исключений (файл не изменяется автоматически):",
-                                st.external_hosts_warnings.len()
-                            ))
-                            .color(Color32::from_rgb(253, 224, 71))
-                            .strong(),
-                        )
-                        .wrap(),
-                    );
-                    let preview: Vec<&str> = st
-                        .external_hosts_warnings
-                        .iter()
-                        .take(5)
-                        .map(String::as_str)
-                        .collect();
-                    let extra = st.external_hosts_warnings.len().saturating_sub(5);
-                    let summary = if extra > 0 {
-                        format!("{} (+ ещё {})", preview.join(", "), extra)
-                    } else {
-                        preview.join(", ")
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(summary)
-                                .monospace()
-                                .size(11.5)
-                                .color(Color32::from_rgb(254, 240, 138)),
-                        )
-                        .wrap(),
-                    );
-                });
-            ui.add_space(8.0);
-        }
-
-        if let Some(proxy_warn) = &st.system_proxy_warning {
-            let inner_w = (ui.available_width() - 22.0).max(120.0);
-            egui::Frame::NONE
-                .fill(Color32::from_rgb(54, 42, 18))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(245, 158, 11)))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    ui.set_min_width(inner_w);
-                    ui.set_max_width(inner_w);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("⚠ {proxy_warn}"))
-                                .color(Color32::from_rgb(253, 224, 71))
-                                .size(12.0),
-                        )
-                        .wrap(),
-                    );
-                });
-            ui.add_space(8.0);
-        }
-
-        // Render visible blocks in user-configured order
-        let layout = self.draft_settings.home_layout.clone();
-        let mut rendered_any = false;
-        for block in layout {
-            if !block.visible {
-                continue;
-            }
-            if rendered_any {
-                ui.add_space(10.0);
-            }
-            rendered_any = true;
-            match block.id {
-                HomeBlockId::Status => {
-                    Self::card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (dot_color, title) = if st.auto_tune_running {
-                                (Color32::from_rgb(245, 158, 11), "Автоподбор стратегии...")
-                            } else if st.running {
-                                (Color32::from_rgb(34, 197, 94), "Обход активен")
-                            } else {
-                                (Color32::from_rgb(148, 163, 184), "Обход остановлен")
-                            };
-                            ui.label(RichText::new("●").color(dot_color).size(20.0));
-                            ui.label(RichText::new(title).size(20.0).strong());
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add_enabled(!self.busy, egui::Button::new("Перезапустить"))
-                                        .clicked()
-                                    {
-                                        let _ = self.tx.send(WorkerCmd::Restart);
-                                    }
-                                    let (btn_label, btn_fill) = if st.running {
-                                        ("Выключить", Color32::from_rgb(127, 29, 29))
-                                    } else {
-                                        ("Включить", Color32::from_rgb(22, 101, 52))
-                                    };
-                                    if ui
-                                        .add_enabled(
-                                            !self.busy,
-                                            egui::Button::new(
-                                                RichText::new(btn_label)
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(btn_fill),
-                                        )
-                                        .clicked()
-                                    {
-                                        let _ = self.tx.send(if st.running {
-                                            WorkerCmd::Stop
-                                        } else {
-                                            WorkerCmd::Start
-                                        });
-                                    }
-                                },
-                            );
-                        });
-                        if !block.compact {
-                            ui.add_space(10.0);
-                            let gap = 8.0;
-                            let avail_w = ui.available_width();
-                            let pills = [
-                                (
-                                    "Стратегия",
-                                    st.strategy_id.as_str(),
-                                    if st.running {
-                                        Color32::from_rgb(34, 197, 94)
-                                    } else {
-                                        Color32::from_rgb(148, 163, 184)
-                                    },
-                                ),
-                                (
-                                    "Режим фильтрации",
-                                    st.settings.split_tunnel_mode.short_label(),
-                                    Color32::from_rgb(56, 189, 248),
-                                ),
-                                (
-                                    "YouTubeThrottle",
-                                    st.youtube_throttle_status.as_str(),
-                                    if st.settings.youtube_throttle_enabled {
-                                        Color32::from_rgb(34, 197, 94)
-                                    } else {
-                                        Color32::from_rgb(148, 163, 184)
-                                    },
-                                ),
-                                (
-                                    "SmartHosts",
-                                    st.smart_hosts_status.as_str(),
-                                    if !st.settings.smart_hosts_enabled {
-                                        Color32::from_rgb(148, 163, 184)
-                                    } else if st.smart_hosts_active {
-                                        Color32::from_rgb(34, 197, 94)
-                                    } else {
-                                        Color32::from_rgb(245, 158, 11)
-                                    },
-                                ),
-                            ];
-                            if avail_w < 460.0 {
-                                for (i, (lbl, val, acc)) in pills.iter().enumerate() {
-                                    if i > 0 {
-                                        ui.add_space(6.0);
-                                    }
-                                    Self::status_pill_sized(ui, lbl, val, *acc, avail_w);
-                                }
-                            } else {
-                                let pill_w = ((avail_w - gap) / 2.0).max(140.0);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = gap;
-                                    Self::status_pill_sized(
-                                        ui, pills[0].0, pills[0].1, pills[0].2, pill_w,
-                                    );
-                                    Self::status_pill_sized(
-                                        ui, pills[1].0, pills[1].1, pills[1].2, pill_w,
-                                    );
-                                });
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = gap;
-                                    Self::status_pill_sized(
-                                        ui, pills[2].0, pills[2].1, pills[2].2, pill_w,
-                                    );
-                                    Self::status_pill_sized(
-                                        ui, pills[3].0, pills[3].1, pills[3].2, pill_w,
-                                    );
-                                });
-                            }
-                        }
-                    });
-                }
-                HomeBlockId::QuickStrategy => {
-                    Self::card(ui, |ui| {
-                        let avail_w = ui.available_width();
-                        let combo_w = if avail_w < 540.0 {
-                            (avail_w - 16.0).clamp(160.0, 360.0)
+                        RichText::new(if is_en() {
+                            format!("Release: {tag}")
                         } else {
-                            (avail_w - 350.0).clamp(140.0, 380.0)
+                            format!("Релиз: {tag}")
+                        })
+                        .strong()
+                        .color(pal.ok),
+                    );
+                }
+                if let ConfirmAction::SwitchListWhileDirty { target } = &action {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(if is_en() {
+                            format!("Open: {target}")
+                        } else {
+                            format!("Открыть: {target}")
+                        })
+                        .small()
+                        .color(pal.text_muted),
+                    );
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button(tr("Отмена", "Cancel")).clicked() {
+                        self.confirm = None;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ok_btn = if is_danger {
+                            egui::Button::new(RichText::new(ok_label).color(pal.err))
+                        } else {
+                            egui::Button::new(ok_label)
                         };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("Быстрый выбор стратегии").strong());
-                            let mut selected_id = st.strategy_id.clone();
-                            egui::ComboBox::from_id_salt("home_quick_strategy")
-                                .selected_text(&selected_id)
-                                .width(combo_w)
-                                .show_ui(ui, |ui| {
-                                    for meta in &self.strategies {
-                                        if ui
-                                            .selectable_value(
-                                                &mut selected_id,
-                                                meta.id.clone(),
-                                                format!("{} [{:?}]", meta.name, meta.engine),
-                                            )
-                                            .changed()
-                                        {
-                                            let _ = self
-                                                .tx
-                                                .send(WorkerCmd::SetStrategy(selected_id.clone()));
-                                        }
-                                    }
-                                });
-                            if ui
-                                .add_enabled(
-                                    !self.busy,
-                                    egui::Button::new("Автоподбор (быстрый)"),
-                                )
-                                .clicked()
-                            {
-                                let _ = self.tx.send(WorkerCmd::AutoTune(None));
+                        if ui.add(ok_btn).clicked() {
+                            self.confirm = None;
+                            match action.clone() {
+                                ConfirmAction::ShutdownDaemon => {
+                                    let _ = self.tx.send(WorkerCmd::ShutdownDaemon);
+                                }
+                                ConfirmAction::ClearAutoList => {
+                                    let _ = self.tx.send(WorkerCmd::ClearAutoList);
+                                }
+                                ConfirmAction::InstallUpdate { url, .. } => {
+                                    let _ = self.tx.send(WorkerCmd::InstallAppUpdate(url));
+                                }
+                                ConfirmAction::SwitchListWhileDirty { target } => {
+                                    self.list_dirty = false;
+                                    let _ = self.tx.send(WorkerCmd::ReadList(target));
+                                }
                             }
-                        });
-                        if !block.compact {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "Доступно стратегий: {}  •  Режим: {}  •  Авто-список: {}",
-                                    st.strategies_count,
-                                    st.settings.split_tunnel_mode.label(),
-                                    if st.settings.auto_hostlist_enabled {
-                                        "вкл"
-                                    } else {
-                                        "выкл"
-                                    }
-                                ))
-                                .size(12.0)
-                                .weak(),
-                            );
+                        }
+                        if has_save && ui.button(tr("Сохранить и перейти", "Save & open")).clicked()
+                        {
+                            if let ConfirmAction::SwitchListWhileDirty { target } = action.clone() {
+                                let _ = self.tx.send(WorkerCmd::SaveList(
+                                    self.selected_list.clone(),
+                                    self.list_text.clone(),
+                                ));
+                                self.list_dirty = false;
+                                let _ = self.tx.send(WorkerCmd::ReadList(target));
+                            }
+                            self.confirm = None;
                         }
                     });
-                }
-                HomeBlockId::Probes => {
-                    Self::card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Проверка доступности").size(15.0).strong());
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !self.busy,
-                                            egui::Button::new("Проверить сейчас"),
-                                        )
-                                        .clicked()
-                                    {
-                                        let _ = self.tx.send(WorkerCmd::RunProbe);
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(6.0);
-                        let details_col_w = (ui.available_width() - 350.0).max(140.0);
-                        egui::Grid::new("probe_grid")
-                            .num_columns(4)
-                            .striped(true)
-                            .spacing([14.0, 6.0])
-                            .max_col_width(details_col_w)
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("Сервис").weak());
-                                ui.label(RichText::new("Статус").weak());
-                                ui.label(RichText::new("Отклик").weak());
-                                ui.label(RichText::new("Подробности").weak());
-                                ui.end_row();
-                                if let Some(rep) = &self.probe {
-                                    Self::draw_probe_row(ui, &rep.youtube);
-                                    if let Some(gv) = &rep.googlevideo {
-                                        Self::draw_probe_row(ui, gv);
-                                    } else {
-                                        Self::draw_probe_skeleton_row(
-                                            ui,
-                                            "YouTube GGC (googlevideo)",
-                                            self.busy,
-                                        );
-                                    }
-                                    Self::draw_probe_row(ui, &rep.discord);
-                                    if !block.compact {
-                                        Self::draw_probe_row(ui, &rep.discord_voice);
-                                        Self::draw_probe_row(ui, &rep.telegram);
-                                        Self::draw_probe_row(ui, &rep.cloudflare);
-                                    }
-                                    if let Some(m) = &rep.malw_link {
-                                        Self::draw_probe_row(ui, m);
-                                    } else {
-                                        Self::draw_probe_skeleton_row(
-                                            ui,
-                                            "MALW.link (SmartHosts)",
-                                            self.busy,
-                                        );
-                                    }
-                                    if let Some(g) = &rep.geohide {
-                                        Self::draw_probe_row(ui, g);
-                                    } else {
-                                        Self::draw_probe_skeleton_row(
-                                            ui,
-                                            "GeoHide (SmartHosts)",
-                                            self.busy,
-                                        );
-                                    }
-                                    if !block.compact {
-                                        for c in &rep.canaries {
-                                            let mut tagged = c.clone();
-                                            tagged.target = format!("Канарейка: {}", c.target);
-                                            Self::draw_probe_row(ui, &tagged);
-                                        }
-                                    }
-                                } else {
-                                    let targets: &[&str] = if block.compact {
-                                        &[
-                                            "YouTube (deep 48 KB)",
-                                            "YouTube GGC (googlevideo)",
-                                            "Discord Gateway",
-                                            "MALW.link (SmartHosts)",
-                                            "GeoHide (SmartHosts)",
-                                        ]
-                                    } else {
-                                        &[
-                                            "YouTube (deep 48 KB)",
-                                            "YouTube GGC (googlevideo)",
-                                            "Discord Gateway",
-                                            "Discord Voice",
-                                            "Telegram Web",
-                                            "Cloudflare",
-                                            "MALW.link (SmartHosts)",
-                                            "GeoHide (SmartHosts)",
-                                        ]
-                                    };
-                                    for target in targets {
-                                        Self::draw_probe_skeleton_row(ui, target, self.busy);
-                                    }
-                                }
-                            });
-                    });
-                }
-                HomeBlockId::Updates => {
-                    Self::card(ui, |ui| {
-                        self.render_updates_section(ui, "home_update_channel", block.compact);
-                    });
-                }
-                HomeBlockId::Telemetry => {
-                    Self::card(ui, |ui| {
-                        let muted = Color32::from_rgb(140, 150, 165);
-                        let pid_str = st
-                            .pid
-                            .map(|p| format!("{} (PID {p})", st.engine))
-                            .unwrap_or_else(|| st.engine.clone());
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "Движок: {}  •  Аптайм: {}  •  Память: {:.1} / {:.1} МБ",
-                                    pid_str,
-                                    format_uptime(st.uptime_secs),
-                                    st.engine_ws_mb,
-                                    st.daemon_ws_mb,
-                                ))
-                                .size(12.0)
-                                .color(muted),
-                            )
-                            .wrap(),
-                        );
-                        if !block.compact {
-                            ui.add_space(4.0);
+                });
+            });
+    }
+
+    fn render_toasts_overlay(&mut self, ctx: &egui::Context) {
+        let Some(toast) = self.toasts.front().cloned() else {
+            return;
+        };
+        let pal = self.palette;
+        let (fg, bg) = if toast.is_error {
+            (pal.err, pal.err_bg)
+        } else {
+            (pal.ok, pal.ok_bg)
+        };
+        let mut dismiss = false;
+        let mut copy_err = false;
+        egui::Area::new(egui::Id::new("toast_overlay"))
+            .anchor(
+                egui::Align2::RIGHT_BOTTOM,
+                Vec2::new(-16.0, if self.settings_dirty { -52.0 } else { -14.0 }),
+            )
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0_f32, fg))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_max_width(420.0);
+                        ui.horizontal_wrapped(|ui| {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!(
-                                        "WinDivert: {}  •  Права: {}  •  Watchdog: {}  •  Программы: {}  •  Стратегий: {}",
-                                        if st.windivert_running {
-                                            "активен"
-                                        } else {
-                                            "остановлен"
-                                        },
-                                        if st.elevated {
-                                            "администратор"
-                                        } else {
-                                            "обычные"
-                                        },
-                                        st.watchdog_status,
-                                        if st.app_split_status.is_empty() {
-                                            st.settings.app_split_mode.label()
-                                        } else {
-                                            &st.app_split_status
-                                        },
-                                        st.strategies_count,
-                                    ))
-                                    .size(12.0)
-                                    .color(muted),
+                                    RichText::new(&toast.message).size(12.5).color(fg),
                                 )
                                 .wrap(),
                             );
-                        }
-                    });
-                }
-                HomeBlockId::MiniLogs => {
-                    Self::card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Мини-логи службы").strong());
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button("Обновить").clicked() {
-                                        let _ = self.tx.send(WorkerCmd::RefreshLogs);
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(4.0);
-                        let limit = if block.compact { 5 } else { 12 };
-                        if self.logs.is_empty() {
-                            ui.label(
-                                RichText::new("Логи ещё не загружены — нажмите «Обновить».")
-                                    .size(11.5)
-                                    .weak(),
-                            );
-                        } else {
-                            let start = self.logs.len().saturating_sub(limit);
-                            for line in &self.logs[start..] {
-                                ui.add(
-                                    egui::Label::new(RichText::new(line).monospace().size(11.5))
-                                        .wrap(),
-                                );
-                            }
-                        }
-                    });
-                }
-            }
-        }
-        if !rendered_any {
-            Self::card(ui, |ui| {
-                ui.label(
-                    RichText::new(
-                        "Все блоки скрыты. Нажмите «Настроить» в правом верхнем углу, чтобы вернуть нужные.",
-                    )
-                    .weak(),
-                );
-            });
-        }
-    }
-
-    fn render_strategies_card(
-        &mut self,
-        ui: &mut egui::Ui,
-        filtered: &[StrategyMeta],
-        exact_h: Option<f32>,
-        allow_collapse: bool,
-    ) {
-        let collapsed = allow_collapse && self.strategies_collapsed;
-        let card_h = if collapsed { None } else { exact_h };
-        let mut measured_header_h: Option<f32> = None;
-
-        Self::card_sized(ui, card_h, |ui| {
-            let header_top = ui.cursor().top();
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Стратегии ({} / {})",
-                        filtered.len(),
-                        self.strategies.len()
-                    ))
-                    .size(15.0)
-                    .strong(),
-                );
-                if allow_collapse {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let lbl = if collapsed {
-                            "▸ Развернуть"
-                        } else {
-                            "▾ Свернуть"
-                        };
-                        if ui.small_button(lbl).clicked() {
-                            self.strategies_collapsed = !self.strategies_collapsed;
-                        }
-                    });
-                }
-            });
-
-            if collapsed {
-                return;
-            }
-
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                let all_count = self.strategies.len();
-                if ui
-                    .add_enabled(
-                        !self.busy && all_count > 0,
-                        egui::Button::new(format!("Автоподбор (все {all_count})")),
-                    )
-                    .clicked()
-                {
-                    let ids: Vec<String> = self.strategies.iter().map(|m| m.id.clone()).collect();
-                    let _ = self.tx.send(WorkerCmd::AutoTune(Some(ids)));
-                }
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Автоподбор (быстрый)"))
-                    .clicked()
-                {
-                    let _ = self.tx.send(WorkerCmd::AutoTune(None));
-                }
-                if ui
-                    .add_enabled(
-                        !self.busy && !filtered.is_empty(),
-                        egui::Button::new("Проверить фильтр"),
-                    )
-                    .clicked()
-                {
-                    let ids: Vec<String> = filtered.iter().map(|m| m.id.clone()).collect();
-                    let _ = self.tx.send(WorkerCmd::AutoTune(Some(ids)));
-                }
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Синхронизировать с GitHub"))
-                    .clicked()
-                {
-                    let _ = self.tx.send(WorkerCmd::SyncStrategies);
-                }
-            });
-            if let Some(st) = &self.status {
-                if st.auto_tune_running && st.auto_tune_total > 0 {
-                    ui.add_space(6.0);
-                    let frac =
-                        (st.auto_tune_done as f32 / st.auto_tune_total as f32).clamp(0.0, 1.0);
-                    let text = match &st.auto_tune_current {
-                        Some(cur) => {
-                            format!("{} / {} · {cur}", st.auto_tune_done, st.auto_tune_total)
-                        }
-                        None => format!("{} / {}", st.auto_tune_done, st.auto_tune_total),
-                    };
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .text(text)
-                                .desired_width((ui.available_width() - 105.0).max(120.0)),
-                        );
-                        if ui.button("Остановить").clicked() {
-                            let _ = self.tx.send(WorkerCmd::CancelAutoTune);
-                        }
-                    });
-                }
-            }
-            ui.add_space(6.0);
-
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .selectable_label(self.strategy_filter_source.is_none(), "Все")
-                    .clicked()
-                {
-                    self.strategy_filter_source = None;
-                }
-                for src in StrategySource::ALL {
-                    let count = self.strategies.iter().filter(|m| m.source == src).count();
-                    let label = format!("{} ({count})", src.label());
-                    if ui
-                        .selectable_label(self.strategy_filter_source == Some(src), label)
-                        .clicked()
-                    {
-                        self.strategy_filter_source = Some(src);
-                    }
-                }
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label("Поиск:");
-                let search_w = ui.available_width().max(100.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.strategy_search)
-                        .hint_text("Фильтр по названию или ID стратегии...")
-                        .desired_width(search_w),
-                );
-            });
-            ui.add_space(6.0);
-            measured_header_h = Some(ui.cursor().top() - header_top + 26.0);
-
-            let list_h = if exact_h.is_some() {
-                ui.available_height().max(90.0)
-            } else {
-                260.0
-            };
-
-            let scroll_reserve = ui.spacing().scroll.allocated_width() + 4.0;
-            egui::ScrollArea::vertical()
-                .id_salt("strategies_scroll")
-                .auto_shrink([false, false])
-                .max_height(list_h)
-                .show(ui, |ui| {
-                    let row_w = (ui.available_width() - scroll_reserve).max(160.0);
-                    let row_h = 20.0_f32;
-                    let badges_w = 156.0_f32.min(row_w * 0.42);
-                    let left_w = (row_w - badges_w - 6.0).max(80.0);
-                    for (idx, meta) in filtered.iter().enumerate() {
-                        let selected = self.draft_settings.strategy_id == meta.id;
-                        let mut row_clicked = false;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let row_rect = egui::Rect::from_min_size(
-                                ui.cursor().min,
-                                Vec2::new(row_w, row_h),
-                            );
-                            if idx % 2 == 1 {
-                                ui.painter()
-                                    .rect_filled(row_rect, 2.0, Color32::from_rgb(31, 35, 43));
-                            }
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(left_w, row_h),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.set_max_width(left_w);
-                                    if ui
-                                        .add_enabled(
-                                            !self.busy,
-                                            egui::RadioButton::new(selected, ""),
-                                        )
-                                        .clicked()
-                                    {
-                                        row_clicked = true;
-                                    }
-                                    let lbl_resp = ui
-                                        .add(
-                                            egui::Label::new(&meta.name)
-                                                .truncate()
-                                                .sense(egui::Sense::click()),
-                                        )
-                                        .on_hover_text(&meta.name);
-                                    if lbl_resp.clicked() && !self.busy {
-                                        row_clicked = true;
-                                    }
-                                },
-                            );
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(badges_w, row_h),
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(meta.source.label())
-                                                .small()
-                                                .color(Color32::from_rgb(145, 155, 170)),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("[{}]", meta.engine.label()))
-                                            .monospace()
-                                            .small()
-                                            .color(Color32::from_rgb(120, 175, 255)),
-                                    );
-                                },
-                            );
-                        });
-                        if row_clicked {
-                            self.draft_settings.strategy_id = meta.id.clone();
-                            let _ = self.tx.send(WorkerCmd::SetStrategy(meta.id.clone()));
-                        }
-                    }
-                });
-        });
-
-        if let Some(h) = measured_header_h {
-            if (h - self.last_strat_header_h).abs() > 1.0 {
-                self.last_strat_header_h = h;
-                ui.ctx().request_repaint();
-            }
-        }
-    }
-
-    fn render_split_tunnel_card(&mut self, ui: &mut egui::Ui) -> f32 {
-        let (_, card_h) = Self::card_sized(ui, None, |ui| {
-            ui.label(
-                RichText::new("Режим фильтрации и игровые порты")
-                    .size(15.0)
-                    .strong(),
-            );
-            ui.add_space(4.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "«Только домены» применяет обход к спискам доменов и Discord, не затрагивая 33 тыс. общих CDN-подсетей (безопаснее для Spotify, Steam и сторонних программ).",
-                    )
-                    .small()
-                    .weak(),
-                )
-                .wrap(),
-            );
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                for mode in SplitTunnelMode::ALL {
-                    if ui
-                        .radio_value(&mut self.draft_settings.split_tunnel_mode, mode, mode.label())
-                        .changed()
-                    {
-                        self.settings_dirty = true;
-                    }
-                }
-            });
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label("TCP порты игр:");
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.draft_settings.game_filter_tcp)
-                            .desired_width(140.0),
-                    )
-                    .changed()
-                {
-                    self.settings_dirty = true;
-                }
-                ui.add_space(12.0);
-                ui.label("UDP порты игр:");
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.draft_settings.game_filter_udp)
-                            .desired_width(140.0),
-                    )
-                    .changed()
-                {
-                    self.settings_dirty = true;
-                }
-                if ui
-                    .add_enabled(
-                        self.settings_dirty && !self.busy,
-                        egui::Button::new("Применить"),
-                    )
-                    .clicked()
-                {
-                    let _ = self
-                        .tx
-                        .send(WorkerCmd::SaveSettings(self.draft_settings.clone()));
-                    self.settings_dirty = false;
-                }
-            });
-        });
-        card_h
-    }
-
-    fn render_tune_results_card(
-        &mut self,
-        ui: &mut egui::Ui,
-        exact_h: Option<f32>,
-        allow_collapse: bool,
-    ) {
-        let collapsed = allow_collapse && self.tune_results_collapsed;
-        let card_h = if collapsed { None } else { exact_h };
-        let mut measured_header_h: Option<f32> = None;
-
-        Self::card_sized(ui, card_h, |ui| {
-            let header_top = ui.cursor().top();
-            ui.horizontal(|ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Результаты автоподбора ({})",
-                            self.tune_results.len()
-                        ))
-                        .size(15.0)
-                        .strong(),
-                    );
-                    if let Some(winner_id) = &self.tune_applied {
-                        if let Some(w) = self
-                            .tune_results
-                            .iter()
-                            .find(|r| &r.strategy_id == winner_id)
-                        {
-                            ui.label(
-                                RichText::new(format!(
-                                    "· Лучшая: {winner_id} ({}/{}, ср. {} мс)",
-                                    w.score,
-                                    w.max_score(),
-                                    w.average_ms.unwrap_or(0)
-                                ))
-                                .color(Color32::from_rgb(74, 222, 128)),
-                            );
-                        }
-                    }
-                });
-                if allow_collapse {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let lbl = if collapsed {
-                            "▸ Развернуть"
-                        } else {
-                            "▾ Свернуть"
-                        };
-                        if ui.small_button(lbl).clicked() {
-                            self.tune_results_collapsed = !self.tune_results_collapsed;
-                        }
-                    });
-                }
-            });
-
-            if collapsed {
-                return;
-            }
-
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "Ранжирование: 0 регрессий канареек → доступность YT + Discord → TG → число OK → минимальный отклик.",
-                    )
-                    .small()
-                    .weak(),
-                )
-                .wrap(),
-            );
-            ui.add_space(6.0);
-
-            let scroll_reserve = ui.spacing().scroll.allocated_width() + 4.0;
-            let avail_w = (ui.available_width() - scroll_reserve).max(200.0);
-            let gap = 6.0_f32;
-            let total_gaps = gap * 6.0;
-            let wide_status = avail_w >= 860.0;
-            let status_w = if wide_status { 104.0 } else { 76.0 };
-            let score_w = 38.0;
-            let canary_w = 84.0;
-            let latency_w = 62.0;
-            let fixed = score_w + canary_w + status_w * 3.0 + latency_w + total_gaps;
-            let strat_w = (avail_w - fixed).max(140.0);
-            let table_w = fixed + strat_w;
-            let row_h = 21.0_f32;
-            let need_h_scroll = avail_w + 1.0 < table_w;
-            let h_scroll_reserve = if need_h_scroll {
-                ui.spacing().scroll.allocated_width() + 2.0
-            } else {
-                0.0
-            };
-
-            let status_label = |st: ProbeStatus| -> &'static str {
-                if !wide_status && st == ProbeStatus::Degraded {
-                    "Медленно"
-                } else {
-                    st.label()
-                }
-            };
-
-            // Measure header + sticky column row + separator overhead
-            measured_header_h = Some(
-                ui.cursor().top() - header_top + 26.0 + row_h + 12.0 + h_scroll_reserve,
-            );
-
-            let list_h = if exact_h.is_some() {
-                (ui.available_height() - row_h - 12.0 - h_scroll_reserve).max(110.0)
-            } else {
-                260.0
-            };
-
-            let draw_table = |ui: &mut egui::Ui| {
-                // Sticky column header
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    Self::draw_table_cell(ui, strat_w, row_h, |ui| {
-                        ui.label(RichText::new("Стратегия").weak());
-                    });
-                    Self::draw_table_cell(ui, score_w, row_h, |ui| {
-                        ui.label(RichText::new("Балл").weak());
-                    });
-                    Self::draw_table_cell(ui, canary_w, row_h, |ui| {
-                        ui.label(RichText::new("Канарейки").weak());
-                    });
-                    Self::draw_table_cell(ui, status_w, row_h, |ui| {
-                        ui.label(RichText::new("YT").weak());
-                    });
-                    Self::draw_table_cell(ui, status_w, row_h, |ui| {
-                        ui.label(RichText::new("DC").weak());
-                    });
-                    Self::draw_table_cell(ui, status_w, row_h, |ui| {
-                        ui.label(RichText::new("TG").weak());
-                    });
-                    Self::draw_table_cell(ui, latency_w, row_h, |ui| {
-                        ui.label(RichText::new("Отклик").weak());
-                    });
-                });
-                ui.separator();
-
-                egui::ScrollArea::vertical()
-                    .id_salt("tune_results_v_scroll")
-                    .auto_shrink([false, false])
-                    .max_height(list_h)
-                    .show(ui, |ui| {
-                        ui.set_min_width(table_w);
-                        for (idx, r) in self.tune_results.iter().enumerate() {
-                            let row_rect = egui::Rect::from_min_size(
-                                ui.cursor().min,
-                                Vec2::new(table_w, row_h),
-                            );
-                            if idx % 2 == 1 {
-                                ui.painter()
-                                    .rect_filled(row_rect, 2.0, Color32::from_rgb(31, 35, 43));
-                            }
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                let is_winner = self.tune_applied.as_deref()
-                                    == Some(r.strategy_id.as_str());
-                                let id_text = if is_winner {
-                                    RichText::new(format!("★ {}", r.strategy_id))
-                                        .strong()
-                                        .color(Color32::from_rgb(74, 222, 128))
-                                } else {
-                                    RichText::new(&r.strategy_id)
-                                };
-                                Self::draw_table_cell(ui, strat_w, row_h, |ui| {
-                                    ui.add(egui::Label::new(id_text).truncate())
-                                        .on_hover_text(&r.strategy_id);
-                                });
-                                Self::draw_table_cell(ui, score_w, row_h, |ui| {
-                                    ui.label(format!("{}/{}", r.score, r.max_score()));
-                                });
-                                Self::draw_table_cell(ui, canary_w, row_h, |ui| {
-                                    let canary_resp = if r.canaries.is_empty() {
-                                        ui.label(RichText::new("—").weak())
-                                    } else if r.canary_regressions > 0 {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(format!(
-                                                    "Регрессия ({})",
-                                                    r.canary_regressions
-                                                ))
-                                                .color(Color32::from_rgb(239, 68, 68)),
-                                            )
-                                            .truncate(),
-                                        )
-                                    } else if r
-                                        .canaries
-                                        .iter()
-                                        .all(|c| c.message.contains("baseline"))
-                                    {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new("Пропущена")
-                                                    .color(Color32::from_rgb(148, 163, 184)),
-                                            )
-                                            .truncate(),
-                                        )
-                                    } else {
-                                        ui.colored_label(Color32::from_rgb(34, 197, 94), "OK")
-                                    };
-                                    if !r.canaries.is_empty() {
-                                        let details: Vec<String> = r
-                                            .canaries
-                                            .iter()
-                                            .map(|c| format!("{}: {}", c.target, c.message))
-                                            .collect();
-                                        canary_resp.on_hover_text(details.join("\n"));
-                                    }
-                                });
-                                Self::draw_table_cell(ui, status_w, row_h, |ui| {
-                                    let m = &r.youtube;
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(status_label(m.status))
-                                                .color(Self::status_badge_color(m.status)),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(format!("{}: {}", m.status.label(), m.message));
-                                });
-                                Self::draw_table_cell(ui, status_w, row_h, |ui| {
-                                    let m = &r.discord;
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(status_label(m.status))
-                                                .color(Self::status_badge_color(m.status)),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(format!("{}: {}", m.status.label(), m.message));
-                                });
-                                Self::draw_table_cell(ui, status_w, row_h, |ui| match &r.telegram {
-                                    Some(m) => {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(status_label(m.status))
-                                                    .color(Self::status_badge_color(m.status)),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(format!(
-                                            "{}: {}",
-                                            m.status.label(),
-                                            m.message
-                                        ));
-                                    }
-                                    None => {
-                                        ui.label("—");
-                                    }
-                                });
-                                Self::draw_table_cell(ui, latency_w, row_h, |ui| {
-                                    ui.label(
-                                        r.average_ms
-                                            .map(|m| format!("{m} мс"))
-                                            .unwrap_or_else(|| "—".into()),
-                                    );
-                                });
-                            });
-                        }
-                    });
-            };
-
-            if need_h_scroll {
-                egui::ScrollArea::horizontal()
-                    .id_salt("tune_results_h_scroll")
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        draw_table(ui);
-                    });
-            } else {
-                draw_table(ui);
-            }
-        });
-
-        if let Some(h) = measured_header_h {
-            if (h - self.last_tune_header_h).abs() > 1.0 {
-                self.last_tune_header_h = h;
-                ui.ctx().request_repaint();
-            }
-        }
-    }
-
-    fn render_strategies(&mut self, ui: &mut egui::Ui, viewport_w: f32, viewport_h: f32) {
-        let query = self.strategy_search.trim().to_lowercase();
-        let filtered: Vec<StrategyMeta> = self
-            .strategies
-            .iter()
-            .filter(|m| {
-                self.strategy_filter_source
-                    .map_or(true, |src| m.source == src)
-                    && (query.is_empty()
-                        || m.name.to_lowercase().contains(&query)
-                        || m.id.to_lowercase().contains(&query))
-            })
-            .cloned()
-            .collect();
-
-        let has_results = !self.tune_results.is_empty();
-        let gap = 10.0_f32;
-        let split_h = self.last_split_card_h;
-
-        if has_results && viewport_w >= 1260.0 {
-            // Wide 2-column mode: Strategies & AutoTune results share full height side-by-side
-            let top_h = (viewport_h - split_h - gap).max(260.0);
-            let left_w = (viewport_w * 0.39).clamp(380.0, 560.0);
-            let right_w = (viewport_w - left_w - gap).max(560.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.allocate_ui_with_layout(
-                    Vec2::new(left_w, top_h),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        self.render_strategies_card(ui, &filtered, Some(top_h), false);
-                    },
-                );
-                ui.allocate_ui_with_layout(
-                    Vec2::new(right_w, top_h),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        self.render_tune_results_card(ui, Some(top_h), false);
-                    },
-                );
-            });
-            ui.add_space(gap);
-            let new_split_h = self.render_split_tunnel_card(ui);
-            if (new_split_h - self.last_split_card_h).abs() > 1.0 {
-                self.last_split_card_h = new_split_h;
-                ui.ctx().request_repaint();
-            }
-            return;
-        }
-
-        if !has_results {
-            // No AutoTune results: Strategies card fills all remaining height above split-tunnel card
-            let strat_h = (viewport_h - split_h - gap).max(220.0);
-            self.render_strategies_card(ui, &filtered, Some(strat_h), false);
-            ui.add_space(gap);
-            let new_split_h = self.render_split_tunnel_card(ui);
-            if (new_split_h - self.last_split_card_h).abs() > 1.0 {
-                self.last_split_card_h = new_split_h;
-                ui.ctx().request_repaint();
-            }
-            return;
-        }
-
-        // Stacked mode with AutoTune results
-        let collapsed_card_h = 46.0_f32;
-        let avail_top = viewport_h - split_h - gap * 2.0;
-        let min_strat_h = if self.strategies_collapsed {
-            collapsed_card_h
-        } else {
-            (self.last_strat_header_h + 96.0).max(220.0)
-        };
-        let min_tune_h = if self.tune_results_collapsed {
-            collapsed_card_h
-        } else {
-            (self.last_tune_header_h + 150.0).max(220.0)
-        };
-
-        let need_outer_scroll =
-            !self.strategies_collapsed && !self.tune_results_collapsed && avail_top < min_strat_h + min_tune_h;
-
-        if need_outer_scroll {
-            let scroll_reserve = ui.spacing().scroll.allocated_width() + 2.0;
-            let locked_w = (viewport_w - scroll_reserve).max(240.0);
-            egui::ScrollArea::vertical()
-                .id_salt("strategies_outer_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_min_width(locked_w);
-                    ui.set_max_width(locked_w);
-                    self.render_strategies_card(ui, &filtered, Some(min_strat_h), true);
-                    ui.add_space(gap);
-                    self.render_tune_results_card(ui, Some(min_tune_h.max(280.0)), true);
-                    ui.add_space(gap);
-                    let new_split_h = self.render_split_tunnel_card(ui);
-                    if (new_split_h - self.last_split_card_h).abs() > 1.0 {
-                        self.last_split_card_h = new_split_h;
-                        ui.ctx().request_repaint();
-                    }
-                });
-        } else {
-            let (strat_h, tune_h) = match (self.strategies_collapsed, self.tune_results_collapsed) {
-                (true, true) => (None, None),
-                (true, false) => (None, Some((avail_top - collapsed_card_h).max(min_tune_h))),
-                (false, true) => (Some((avail_top - collapsed_card_h).max(min_strat_h)), None),
-                (false, false) => {
-                    // Favor AutoTune results (60%) when user is inspecting ranked strategies
-                    let raw_strat = (avail_top * 0.40).max(min_strat_h);
-                    let strat = raw_strat.min((avail_top - min_tune_h).max(min_strat_h));
-                    let tune = (avail_top - strat).max(min_tune_h);
-                    (Some(strat), Some(tune))
-                }
-            };
-            self.render_strategies_card(ui, &filtered, strat_h, true);
-            ui.add_space(gap);
-            self.render_tune_results_card(ui, tune_h, true);
-            ui.add_space(gap);
-            let new_split_h = self.render_split_tunnel_card(ui);
-            if (new_split_h - self.last_split_card_h).abs() > 1.0 {
-                self.last_split_card_h = new_split_h;
-                ui.ctx().request_repaint();
-            }
-        }
-    }
-
-    fn render_lists(&mut self, ui: &mut egui::Ui, viewport_w: f32, viewport_h: f32) {
-        let gap = 10.0_f32;
-        let stacked = viewport_w < 580.0;
-
-        let render_selector = |this: &mut Self, ui: &mut egui::Ui, exact_h: Option<f32>| {
-            Self::card_sized(ui, exact_h, |ui| {
-                ui.label(RichText::new("Списки (bin/lists)").strong());
-                ui.add_space(4.0);
-                let scroll_h = if exact_h.is_some() {
-                    ui.available_height().max(80.0)
-                } else {
-                    150.0
-                };
-                egui::ScrollArea::vertical()
-                    .id_salt("lists_selector_scroll")
-                    .auto_shrink([false, false])
-                    .max_height(scroll_h)
-                    .show(ui, |ui| {
-                        for item in this.lists.clone() {
-                            let active = this.selected_list == item.name;
-                            let text = format!(
-                                "{} ({}){}",
-                                item.name,
-                                item.entries,
-                                if item.editable { "" } else { " [RO]" }
-                            );
-                            if ui.selectable_label(active, text).clicked() {
-                                let _ = this.tx.send(WorkerCmd::ReadList(item.name));
-                            }
-                        }
-                    });
-            });
-        };
-
-        let render_editor = |this: &mut Self, ui: &mut egui::Ui, exact_h: f32| {
-            Self::card_sized(ui, Some(exact_h), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(&this.selected_list).strong());
-                    if !this.list_editable {
-                        ui.label(RichText::new("только чтение").weak());
-                    }
-                    if this.list_editable
-                        && ui
-                            .add_enabled(!this.busy, egui::Button::new("Сохранить"))
-                            .clicked()
-                    {
-                        let _ = this.tx.send(WorkerCmd::SaveList(
-                            this.selected_list.clone(),
-                            this.list_text.clone(),
-                        ));
-                    }
-                    if ui.button("Обновить").clicked() {
-                        let _ = this.tx.send(WorkerCmd::LoadListMeta);
-                        let _ = this
-                            .tx
-                            .send(WorkerCmd::ReadList(this.selected_list.clone()));
-                    }
-                    if this.selected_list == "list-auto.txt" {
-                        if ui
-                            .add_enabled(
-                                !this.busy,
-                                egui::Button::new("Вычистить исключения"),
-                            )
-                            .clicked()
-                        {
-                            let _ = this.tx.send(WorkerCmd::PruneAutoList);
-                        }
-                        if ui
-                            .add_enabled(
-                                !this.busy,
-                                egui::Button::new("Очистить авто-список"),
-                            )
-                            .clicked()
-                        {
-                            let _ = this.tx.send(WorkerCmd::ClearAutoList);
-                        }
-                    }
-                });
-                ui.add_space(6.0);
-                let editor_h = ui.available_height().max(120.0);
-                let scroll_reserve = ui.spacing().scroll.allocated_width() + 2.0;
-                let editor_w = (ui.available_width() - scroll_reserve).max(160.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("list_editor_scroll")
-                    .auto_shrink([false, false])
-                    .max_height(editor_h)
-                    .show(ui, |ui| {
-                        let mut editor = egui::TextEdit::multiline(&mut this.list_text)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_width(f32::INFINITY)
-                            .min_size(Vec2::new(editor_w, editor_h));
-                        if !this.list_editable {
-                            editor = editor.interactive(false);
-                        }
-                        if ui.add(editor).changed() {
-                            this.list_dirty = true;
-                        }
-                    });
-            });
-        };
-
-        if stacked {
-            let sel_h = 180.0_f32.min(viewport_h * 0.35);
-            render_selector(self, ui, Some(sel_h));
-            ui.add_space(gap);
-            let ed_h = (viewport_h - sel_h - gap).max(180.0);
-            render_editor(self, ui, ed_h);
-        } else {
-            let left_w = (viewport_w * 0.28).clamp(190.0, 290.0);
-            let right_w = (viewport_w - left_w - gap).max(240.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.allocate_ui_with_layout(
-                    Vec2::new(left_w, viewport_h),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        render_selector(self, ui, Some(viewport_h));
-                    },
-                );
-                ui.allocate_ui_with_layout(
-                    Vec2::new(right_w, viewport_h),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        render_editor(self, ui, viewport_h);
-                    },
-                );
-            });
-        }
-    }
-
-    fn render_spotify_rpc_guide(ui: &mut egui::Ui) {
-        let muted = Color32::from_rgb(148, 163, 184);
-        let accent = Color32::from_rgb(88, 101, 242); // Discord Blurple
-        let highlight = Color32::from_rgb(250, 204, 21);
-
-        ui.add_space(4.0);
-        ui.label(RichText::new("Шаг 1. Откройте Discord Developer Portal").strong());
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Перейдите на ");
-            ui.hyperlink_to(
-                "discord.com/developers/applications",
-                "https://discord.com/developers/applications",
-            );
-            ui.label(" и войдите в свой аккаунт Discord.");
-        });
-        ui.label(
-            RichText::new("Если сайт не открывается — убедитесь, что обход в zapret-lite запущен.")
-                .size(11.5)
-                .color(muted),
-        );
-
-        ui.add_space(8.0);
-        ui.label(RichText::new("Шаг 2. Создайте приложение с именем «Spotify»").strong());
-        ui.label(
-            "Нажмите синюю кнопку «New Application» справа вверху, в поле Name введите «Spotify» (именно оно отобразится как «Слушает Spotify»), примите условия и нажмите «Create».",
-        );
-        ui.add_space(4.0);
-
-        // Mini-diagram 1: Discord Developer Portal -> New Application modal
-        let diag_w = ui.available_width().clamp(280.0, 460.0);
-        let (rect1, _) = ui.allocate_exact_size(egui::vec2(diag_w, 96.0), egui::Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(rect1, 6.0, Color32::from_rgb(24, 25, 30));
-        p.rect_stroke(
-            rect1,
-            6.0,
-            egui::Stroke::new(1.0_f32, Color32::from_rgb(51, 65, 85)),
-            egui::StrokeKind::Inside,
-        );
-        // Header bar
-        let header1 = egui::Rect::from_min_size(rect1.min, egui::vec2(rect1.width(), 28.0));
-        p.rect_filled(header1, 6.0, Color32::from_rgb(32, 34, 42));
-        p.text(
-            egui::pos2(rect1.left() + 10.0, rect1.top() + 14.0),
-            egui::Align2::LEFT_CENTER,
-            if diag_w < 360.0 {
-                "Discord Dev Portal"
-            } else {
-                "Discord Developer Portal  /  Applications"
-            },
-            egui::FontId::proportional(11.0),
-            Color32::from_rgb(203, 213, 225),
-        );
-        // Highlighted "New Application" button
-        let btn_new = egui::Rect::from_min_size(
-            egui::pos2(rect1.right() - 118.0, rect1.top() + 4.0),
-            egui::vec2(110.0, 20.0),
-        );
-        p.rect_filled(btn_new, 4.0, accent);
-        p.rect_stroke(
-            btn_new,
-            4.0,
-            egui::Stroke::new(1.5_f32, highlight),
-            egui::StrokeKind::Outside,
-        );
-        p.text(
-            btn_new.center(),
-            egui::Align2::CENTER_CENTER,
-            "New Application",
-            egui::FontId::proportional(10.5),
-            Color32::WHITE,
-        );
-        // Modal preview inside diagram
-        let modal_w = (diag_w - 24.0).max(200.0);
-        let modal = egui::Rect::from_min_size(
-            egui::pos2(rect1.left() + 12.0, rect1.top() + 36.0),
-            egui::vec2(modal_w, 52.0),
-        );
-        p.rect_filled(modal, 5.0, Color32::from_rgb(39, 41, 50));
-        p.text(
-            egui::pos2(modal.left() + 10.0, modal.top() + 14.0),
-            egui::Align2::LEFT_CENTER,
-            "NAME",
-            egui::FontId::proportional(9.5),
-            muted,
-        );
-        let input_w = (modal_w - 102.0).max(100.0).min(260.0);
-        let input_box = egui::Rect::from_min_size(
-            egui::pos2(modal.left() + 10.0, modal.top() + 24.0),
-            egui::vec2(input_w, 20.0),
-        );
-        p.rect_filled(input_box, 3.0, Color32::from_rgb(20, 21, 26));
-        p.rect_stroke(
-            input_box,
-            3.0,
-            egui::Stroke::new(1.0_f32, Color32::from_rgb(71, 85, 105)),
-            egui::StrokeKind::Inside,
-        );
-        p.text(
-            egui::pos2(input_box.left() + 6.0, input_box.center().y),
-            egui::Align2::LEFT_CENTER,
-            "Spotify",
-            egui::FontId::monospace(11.0),
-            Color32::WHITE,
-        );
-        let btn_create = egui::Rect::from_min_size(
-            egui::pos2(modal.right() - 78.0, modal.top() + 24.0),
-            egui::vec2(68.0, 20.0),
-        );
-        p.rect_filled(btn_create, 4.0, accent);
-        p.text(
-            btn_create.center(),
-            egui::Align2::CENTER_CENTER,
-            "Create",
-            egui::FontId::proportional(10.5),
-            Color32::WHITE,
-        );
-
-        ui.add_space(8.0);
-        ui.label(RichText::new("Шаг 3. Скопируйте Application ID").strong());
-        ui.label(
-            "На открывшейся странице «General Information» найдите поле «APPLICATION ID» и нажмите кнопку «Copy» (18–19 цифр).",
-        );
-        ui.add_space(4.0);
-
-        // Mini-diagram 2: General Information -> Application ID -> Copy
-        let (rect2, _) = ui.allocate_exact_size(egui::vec2(diag_w, 82.0), egui::Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(rect2, 6.0, Color32::from_rgb(24, 25, 30));
-        p.rect_stroke(
-            rect2,
-            6.0,
-            egui::Stroke::new(1.0_f32, Color32::from_rgb(51, 65, 85)),
-            egui::StrokeKind::Inside,
-        );
-        // Left sidebar
-        let side_w = 138.0_f32.min(diag_w * 0.36);
-        let side = egui::Rect::from_min_size(rect2.min, egui::vec2(side_w, rect2.height()));
-        p.rect_filled(side, 6.0, Color32::from_rgb(32, 34, 42));
-        let active_item = egui::Rect::from_min_size(
-            egui::pos2(side.left() + 8.0, side.top() + 12.0),
-            egui::vec2((side_w - 16.0).max(60.0), 22.0),
-        );
-        p.rect_filled(active_item, 4.0, Color32::from_rgb(56, 60, 74));
-        p.text(
-            egui::pos2(active_item.left() + 8.0, active_item.center().y),
-            egui::Align2::LEFT_CENTER,
-            if side_w < 120.0 {
-                "General Info"
-            } else {
-                "General Information"
-            },
-            egui::FontId::proportional(10.5),
-            Color32::WHITE,
-        );
-        p.text(
-            egui::pos2(side.left() + 12.0, side.top() + 48.0),
-            egui::Align2::LEFT_CENTER,
-            if side_w < 120.0 {
-                "OAuth2 / RPC"
-            } else {
-                "OAuth2 / Rich Presence"
-            },
-            egui::FontId::proportional(10.0),
-            muted,
-        );
-        // Right pane: APPLICATION ID
-        let content_x = side.right() + 14.0;
-        p.text(
-            egui::pos2(content_x, rect2.top() + 18.0),
-            egui::Align2::LEFT_CENTER,
-            "APPLICATION ID",
-            egui::FontId::proportional(9.5),
-            muted,
-        );
-        p.text(
-            egui::pos2(content_x, rect2.top() + 36.0),
-            egui::Align2::LEFT_CENTER,
-            "1234567890123456789",
-            egui::FontId::monospace(12.0),
-            Color32::WHITE,
-        );
-        let btn_copy = egui::Rect::from_min_size(
-            egui::pos2(content_x, rect2.top() + 50.0),
-            egui::vec2(58.0, 20.0),
-        );
-        p.rect_filled(btn_copy, 4.0, accent);
-        p.rect_stroke(
-            btn_copy,
-            4.0,
-            egui::Stroke::new(1.5_f32, highlight),
-            egui::StrokeKind::Outside,
-        );
-        p.text(
-            btn_copy.center(),
-            egui::Align2::CENTER_CENTER,
-            "Copy",
-            egui::FontId::proportional(10.5),
-            Color32::WHITE,
-        );
-
-        ui.add_space(8.0);
-        ui.label(RichText::new("Шаг 4. Вставьте ID и проверьте статус в Discord").strong());
-        ui.label(
-            "Вставьте скопированные цифры в поле «Discord Application ID» выше, отметьте галочку моста и нажмите «Сохранить настройки».",
-        );
-        ui.horizontal_wrapped(|ui| {
-            ui.label("В самом Discord должна быть включена опция «Делиться информацией о своей активности» (");
-            ui.hyperlink_to(
-                "справка Discord",
-                "https://support.discord.com/hc/ru/articles/7931156448919",
-            );
-            ui.label(").");
-        });
-        ui.add_space(4.0);
-    }
-
-    fn render_settings(&mut self, ui: &mut egui::Ui) {
-        let autostart_now = self
-            .status
-            .as_ref()
-            .map(|s| s.autostart_enabled)
-            .unwrap_or(false);
-
-        Self::card(ui, |ui| {
-            ui.label(RichText::new("Параметры работы").size(15.0).strong());
-            ui.add_space(6.0);
-            if ui
-                .checkbox(
-                    &mut self.draft_settings.auto_start_bypass,
-                    "Включать обход автоматически при запуске службы",
-                )
-                .changed()
-            {
-                self.settings_dirty = true;
-            }
-            if ui
-                .checkbox(
-                    &mut self.draft_settings.auto_hostlist_enabled,
-                    "Авто-список доменов (--hostlist-auto)",
-                )
-                .changed()
-            {
-                self.settings_dirty = true;
-            }
-            if ui
-                .checkbox(
-                    &mut self.draft_settings.youtube_throttle_enabled,
-                    "YouTubeThrottle: блокировать замедленные CDN-ноды googlevideo (127.0.0.2 в hosts)",
-                )
-                .changed()
-            {
-                self.settings_dirty = true;
-            }
-            if ui
-                .checkbox(
-                    &mut self.draft_settings.smart_hosts_enabled,
-                    "SmartHosts: синхронизировать списки переадресации (MALW.link + GeoHide) в hosts",
-                )
-                .changed()
-            {
-                self.settings_dirty = true;
-            }
-            if let Some(st) = &self.status {
-                ui.label(
-                    RichText::new(format!("Статус SmartHosts: {}", st.smart_hosts_status))
-                        .size(12.0)
-                        .color(if !self.draft_settings.smart_hosts_enabled {
-                            Color32::from_rgb(148, 163, 184)
-                        } else if st.smart_hosts_active {
-                            Color32::from_rgb(34, 197, 94)
-                        } else {
-                            Color32::from_rgb(245, 158, 11)
-                        }),
-                );
-            }
-            ui.label(
-                RichText::new(
-                    "Точечные домены-исключения для SmartHosts можно задать в файле smarthosts-exclude-user.txt на вкладке «Списки».",
-                )
-                .size(11.5)
-                .weak(),
-            );
-            if ui
-                .checkbox(
-                    &mut self.draft_settings.notifications_enabled,
-                    "Уведомления в трее (balloon-подсказки)",
-                )
-                .changed()
-            {
-                self.settings_dirty = true;
-            }
-            if ui
-                .checkbox(
-                    &mut self.draft_settings.watchdog_enabled,
-                    "Фоновый watchdog (проверка YouTube + Discord и автоподбор при сбое)",
-                )
-                .changed()
-            {
-                self.settings_dirty = true;
-            }
-            ui.horizontal(|ui| {
-                ui.label("Интервал watchdog (мин):");
-                if ui
-                    .add(egui::DragValue::new(&mut self.draft_settings.watchdog_interval_minutes).range(1..=1440))
-                    .changed()
-                {
-                    self.settings_dirty = true;
-                }
-            });
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("Spotify → Discord Rich Presence (локальный мост)")
-                    .size(14.0)
-                    .strong(),
-            );
-            ui.add_space(4.0);
-            if ui
-                .checkbox(
-                    &mut self.draft_settings.spotify_rpc_enabled,
-                    "Передавать текущий трек Spotify в Discord без VPN (Windows SMTC → Discord IPC)",
-                )
-                .changed()
-            {
-                self.settings_dirty = true;
-            }
-            ui.horizontal(|ui| {
-                ui.label("Discord Application ID:");
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.draft_settings.spotify_rpc_client_id)
-                            .hint_text("например, 1234567890123456789")
-                            .desired_width(220.0),
-                    )
-                    .changed()
-                {
-                    self.settings_dirty = true;
-                }
-            });
-            if let Some(rpc_status) = self
-                .status
-                .as_ref()
-                .map(|s| s.spotify_rpc_status.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                ui.label(
-                    RichText::new(format!("Статус моста: {rpc_status}"))
-                        .size(12.0)
-                        .color(Color32::from_rgb(148, 163, 184)),
-                );
-            }
-            ui.add_space(4.0);
-            egui::CollapsingHeader::new(
-                RichText::new("Пошаговая инструкция по настройке (ссылки и схемы)")
-                    .size(12.5)
-                    .color(Color32::from_rgb(125, 211, 252)),
-            )
-            .id_salt("spotify_rpc_guide")
-            .default_open(false)
-            .show(ui, |ui| {
-                Self::render_spotify_rpc_guide(ui);
-            });
-            ui.add_space(8.0);
-            if ui
-                .add_enabled(
-                    self.settings_dirty && !self.busy,
-                    egui::Button::new("Сохранить настройки"),
-                )
-                .clicked()
-            {
-                let _ = self
-                    .tx
-                    .send(WorkerCmd::SaveSettings(self.draft_settings.clone()));
-                self.settings_dirty = false;
-            }
-        });
-
-        ui.add_space(10.0);
-        Self::card(ui, |ui| {
-            ui.label(RichText::new("Пресеты исключений").size(15.0).strong());
-            ui.add_space(4.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "Раздельная защита сторонних сервисов от побочек обхода DPI (winws) и переадресации SmartHosts. Изменения только для SmartHosts применяются без перезапуска движка.",
-                    )
-                    .small()
-                    .weak(),
-                )
-                .wrap(),
-            );
-            ui.add_space(6.0);
-            egui::Grid::new("exclusion_presets_grid")
-                .num_columns(3)
-                .striped(true)
-                .spacing([16.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label(RichText::new("Сервис").weak());
-                    ui.label(RichText::new("Мимо winws").weak());
-                    ui.label(RichText::new("Мимо SmartHosts").weak());
-                    ui.end_row();
-                    for preset in exclusions::all_presets() {
-                        let mut ov = exclusions::effective_override(&self.draft_settings, preset);
-                        ui.label(RichText::new(preset.name).strong())
-                            .on_hover_text(format!(
-                                "{}\nДомены: {}",
-                                preset.description,
-                                preset.domains.join(", ")
-                            ));
-                        let c1 = ui.checkbox(&mut ov.exclude_winws, "").changed();
-                        let c2 = ui.checkbox(&mut ov.exclude_smart_hosts, "").changed();
-                        if c1 || c2 {
-                            self.draft_settings.exclusion_presets.insert(
-                                preset.id.to_string(),
-                                PresetOverride {
-                                    exclude_winws: ov.exclude_winws,
-                                    exclude_smart_hosts: ov.exclude_smart_hosts,
-                                },
-                            );
-                            self.settings_dirty = true;
-                        }
-                        ui.end_row();
-                    }
-                });
-            ui.add_space(8.0);
-            if ui
-                .add_enabled(
-                    self.settings_dirty && !self.busy,
-                    egui::Button::new("Применить пресеты и настройки"),
-                )
-                .clicked()
-            {
-                let _ = self
-                    .tx
-                    .send(WorkerCmd::SaveSettings(self.draft_settings.clone()));
-                self.settings_dirty = false;
-            }
-        });
-
-        ui.add_space(10.0);
-        Self::card(ui, |ui| {
-            ui.label(
-                RichText::new("Фильтрация по программам")
-                    .size(15.0)
-                    .strong(),
-            );
-            ui.add_space(4.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "Применяется до режима фильтрации поверх WinDivert (Dual-Priority Gate, без дополнительных драйверов). В режиме «Все программы» дополнительный перехват не открывается.",
-                    )
-                    .small()
-                    .weak(),
-                )
-                .wrap(),
-            );
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                for mode in AppSplitMode::ALL {
-                    if ui
-                        .radio_value(&mut self.draft_settings.app_split_mode, mode, mode.label())
-                        .on_hover_text(mode.description())
-                        .changed()
-                    {
-                        self.settings_dirty = true;
-                    }
-                }
-            });
-            ui.label(
-                RichText::new(self.draft_settings.app_split_mode.description())
-                    .size(12.0)
-                    .weak(),
-            );
-            if let Some(st) = &self.status {
-                if !st.app_split_status.is_empty() {
-                    ui.label(
-                        RichText::new(format!("Статус фильтра: {}", st.app_split_status))
-                            .size(12.0)
-                            .color(if st.app_split_active {
-                                Color32::from_rgb(34, 197, 94)
-                            } else {
-                                Color32::from_rgb(148, 163, 184)
-                            }),
-                    );
-                }
-            }
-
-            if self.draft_settings.app_split_mode != AppSplitMode::All {
-                ui.add_space(8.0);
-                if self.draft_settings.app_split_mode == AppSplitMode::ExcludeSelected {
-                    let preset_exes = exclusions::winws_preset_exe_names(&self.draft_settings);
-                    if !preset_exes.is_empty() {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "Автоматически подтянуто из включённых пресетов исключений: {}",
-                                    preset_exes.join(", ")
-                                ))
-                                .size(12.0)
-                                .color(Color32::from_rgb(125, 211, 252)),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(4.0);
-                    }
-                }
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Добавить .exe:");
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.app_split_manual_input)
-                            .hint_text("Spotify.exe или полный путь к .exe")
-                            .desired_width(240.0),
-                    );
-                    let enter =
-                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui.button("Добавить").clicked() || enter {
-                        let clean = self
-                            .app_split_manual_input
-                            .trim()
-                            .replace('/', "\\")
-                            .to_ascii_lowercase();
-                        if !clean.is_empty()
-                            && !self.draft_settings.app_split_apps.iter().any(|x| x == &clean)
-                        {
-                            self.draft_settings.app_split_apps.push(clean);
-                            self.settings_dirty = true;
-                        }
-                        self.app_split_manual_input.clear();
-                    }
-                    let picker_label = if self.app_split_picker_open {
-                        "Скрыть запущенные"
-                    } else {
-                        "Выбрать из запущенных"
-                    };
-                    if ui.button(picker_label).clicked() {
-                        self.app_split_picker_open = !self.app_split_picker_open;
-                        if self.app_split_picker_open {
-                            let _ = self.tx.send(WorkerCmd::LoadRunningApps);
-                        }
-                    }
-                });
-
-                ui.add_space(6.0);
-                if self.draft_settings.app_split_apps.is_empty() {
-                    ui.label(
-                        RichText::new("Пользовательский список программ пуст.")
-                            .small()
-                            .weak(),
-                    );
-                } else {
-                    let mut remove_idx: Option<usize> = None;
-                    for (idx, app) in self.draft_settings.app_split_apps.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(app).monospace().size(12.0));
-                            if ui.small_button("Удалить").clicked() {
-                                remove_idx = Some(idx);
-                            }
-                        });
-                    }
-                    if let Some(idx) = remove_idx {
-                        self.draft_settings.app_split_apps.remove(idx);
-                        self.settings_dirty = true;
-                    }
-                }
-
-                if self.app_split_picker_open {
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Запущенные процессы:").strong());
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.app_split_picker_search)
-                                .hint_text("Поиск по имени или пути...")
-                                .desired_width(200.0),
-                        );
-                        if ui.button("Обновить список").clicked() {
-                            let _ = self.tx.send(WorkerCmd::LoadRunningApps);
-                        }
-                    });
-                    ui.add_space(4.0);
-                    let q = self.app_split_picker_search.trim().to_ascii_lowercase();
-                    let apps_scroll_h =
-                        (ui.ctx().screen_rect().height() * 0.35).clamp(180.0, 420.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("running_apps_scroll")
-                        .max_height(apps_scroll_h)
-                        .show(ui, |ui| {
-                            for app in &self.running_apps {
-                                let name_low = app.exe_name.to_ascii_lowercase();
-                                let path_low = app.full_path.to_ascii_lowercase();
-                                if !q.is_empty() && !name_low.contains(&q) && !path_low.contains(&q)
-                                {
-                                    continue;
-                                }
-                                let already = self
-                                    .draft_settings
-                                    .app_split_apps
-                                    .iter()
-                                    .any(|x| x == &name_low || (!path_low.is_empty() && x == &path_low));
-                                ui.horizontal(|ui| {
-                                    let btn_lbl = if already { "Убрать" } else { "+ Добавить" };
-                                    if ui.small_button(btn_lbl).clicked() {
-                                        if already {
-                                            self.draft_settings.app_split_apps.retain(|x| {
-                                                x != &name_low && (path_low.is_empty() || x != &path_low)
-                                            });
-                                        } else {
-                                            self.draft_settings
-                                                .app_split_apps
-                                                .push(name_low.clone());
-                                        }
-                                        self.settings_dirty = true;
-                                    }
-                                    let lbl = format!("{} ({})", app.exe_name, app.pid_count);
-                                    let r = ui.label(RichText::new(lbl).strong());
-                                    if !app.full_path.is_empty() {
-                                        r.on_hover_text(&app.full_path);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&app.full_path).small().weak(),
-                                            )
-                                            .truncate(),
-                                        );
-                                    }
-                                });
-                            }
-                        });
-                }
-            }
-
-            ui.add_space(8.0);
-            if ui
-                .add_enabled(
-                    self.settings_dirty && !self.busy,
-                    egui::Button::new("Применить фильтрацию и настройки"),
-                )
-                .clicked()
-            {
-                let _ = self
-                    .tx
-                    .send(WorkerCmd::SaveSettings(self.draft_settings.clone()));
-                self.settings_dirty = false;
-            }
-        });
-
-        ui.add_space(10.0);
-        Self::card(ui, |ui| {
-            ui.label(RichText::new("Система").size(15.0).strong());
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!(
-                    "Автозапуск Windows (задача ZapretLite): {}",
-                    if autostart_now { "включён" } else { "выключен" }
-                ));
-                if ui
-                    .add_enabled(
-                        !self.busy,
-                        egui::Button::new(if autostart_now {
-                            "Отключить"
-                        } else {
-                            "Включить"
-                        }),
-                    )
-                    .clicked()
-                {
-                    let _ = self.tx.send(WorkerCmd::SetAutostart(!autostart_now));
-                }
-            });
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Починить драйвер WinDivert"))
-                    .clicked()
-                {
-                    let _ = self.tx.send(WorkerCmd::RepairDriver);
-                }
-                if ui
-                    .add_enabled(
-                        !self.busy,
-                        egui::Button::new(
-                            RichText::new("Завершить службу полностью")
-                                .color(Color32::from_rgb(248, 113, 113)),
-                        ),
-                    )
-                    .clicked()
-                {
-                    let _ = self.tx.send(WorkerCmd::ShutdownDaemon);
-                }
-            });
-            if let Some(st) = &self.status {
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(format!("Каталог: {}", st.app_root))
-                        .small()
-                        .weak(),
-                );
-            }
-            ui.label(
-                RichText::new(
-                    "Закрытие этого окна завершает только GUI (память egui/OpenGL освобождается полностью); обход остаётся работать в трее.",
-                )
-                .small()
-                .weak(),
-            );
-        });
-
-        ui.add_space(10.0);
-        Self::card(ui, |ui| {
-            self.render_updates_section(ui, "settings_update_channel", false);
-        });
-    }
-
-    fn render_updates_section(&mut self, ui: &mut egui::Ui, combo_id: &str, compact: bool) {
-        let mut selected_channel = self.draft_settings.update_channel;
-        let mut channel_changed = false;
-        let mut check_clicked = false;
-        let mut install_url: Option<String> = None;
-
-        let active_info = self
-            .update_info
-            .as_ref()
-            .filter(|i| i.channel == selected_channel)
-            .cloned();
-
-        if compact {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Обновления").strong());
-                ui.label(
-                    RichText::new(format!("v{CURRENT_VERSION}"))
-                        .size(12.0)
-                        .weak(),
-                );
-                if self.update_checking {
-                    ui.colored_label(Color32::from_rgb(245, 158, 11), "Проверка...");
-                } else if let Some(info) = &active_info {
-                    if info.is_update_available {
-                        let tag_label = if info.is_prerelease {
-                            format!("Доступно: {} (beta)", info.latest_tag)
-                        } else {
-                            format!("Доступно: {}", info.latest_tag)
-                        };
-                        ui.colored_label(Color32::from_rgb(34, 197, 94), tag_label);
-                    } else {
-                        ui.label(RichText::new("Актуально").size(12.0).weak());
-                    }
-                } else if self.update_error.is_some() {
-                    ui.colored_label(Color32::from_rgb(248, 113, 113), "Ошибка");
-                } else {
-                    ui.label(RichText::new("Не проверялось").size(12.0).weak());
-                }
-
-                egui::ComboBox::from_id_salt(combo_id)
-                    .selected_text(selected_channel.short_label())
-                    .width(78.0)
-                    .show_ui(ui, |ui| {
-                        for ch in UpdateChannel::ALL {
-                            if ui
-                                .selectable_value(&mut selected_channel, ch, ch.label())
-                                .changed()
+                            if toast.is_error
+                                && ui
+                                    .button(RichText::new(tr("Копировать", "Copy")).size(12.0))
+                                    .on_hover_text(tr("Скопировать текст ошибки", "Copy error text"))
+                                    .clicked()
                             {
-                                channel_changed = true;
+                                copy_err = true;
                             }
-                        }
-                    });
-                if ui
-                    .add_enabled(
-                        !self.busy && !self.update_checking,
-                        egui::Button::new("Проверить"),
-                    )
-                    .clicked()
-                {
-                    check_clicked = true;
-                }
-            });
-
-            if let Some(info) = &active_info {
-                if info.is_update_available {
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if let Some(url) = &info.download_url {
                             if ui
-                                .add_enabled(
-                                    !self.busy,
-                                    egui::Button::new(format!(
-                                        "Скачать и установить {}",
-                                        info.latest_tag
-                                    )),
-                                )
+                                .button(RichText::new("×").size(12.0))
+                                .on_hover_text(tr("Закрыть уведомление", "Dismiss notification"))
                                 .clicked()
                             {
-                                install_url = Some(url.clone());
+                                dismiss = true;
                             }
-                        } else {
-                            ui.label(
-                                RichText::new("Установщик не найден в релизе —")
-                                    .small()
-                                    .color(Color32::from_rgb(245, 158, 11)),
-                            );
-                        }
-                        ui.hyperlink_to("Страница релиза", &info.release_url);
+                        });
                     });
-                    let notes = info.release_notes.trim();
-                    if !notes.is_empty() {
-                        ui.add_space(4.0);
-                        egui::CollapsingHeader::new("Что нового")
-                            .id_salt(format!("{combo_id}_notes"))
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                render_release_notes(
-                                    ui,
-                                    notes,
-                                    &info.latest_tag,
-                                    &format!("{combo_id}_notes_scroll"),
-                                );
-                            });
-                    }
-                }
-            } else if let Some(err) = &self.update_error {
-                ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(err)
-                            .small()
-                            .color(Color32::from_rgb(248, 113, 113)),
-                    )
-                    .wrap(),
-                );
-            }
-        } else {
-            ui.label(
-                RichText::new("Обновления приложения (GitHub Releases)")
-                    .size(15.0)
-                    .strong(),
-            );
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("Текущая версия: v{CURRENT_VERSION}"));
-                ui.add_space(8.0);
-                ui.label("Канал:");
-                egui::ComboBox::from_id_salt(combo_id)
-                    .selected_text(selected_channel.label())
-                    .width(165.0)
-                    .show_ui(ui, |ui| {
-                        for ch in UpdateChannel::ALL {
-                            if ui
-                                .selectable_value(&mut selected_channel, ch, ch.label())
-                                .changed()
-                            {
-                                channel_changed = true;
-                            }
-                        }
-                    });
-                if ui
-                    .add_enabled(
-                        !self.busy && !self.update_checking,
-                        egui::Button::new("Проверить обновления"),
-                    )
-                    .clicked()
-                {
-                    check_clicked = true;
-                }
             });
-            ui.add_space(6.0);
-            if self.update_checking {
-                ui.colored_label(
-                    Color32::from_rgb(245, 158, 11),
-                    format!(
-                        "Проверка обновлений на GitHub (канал: {})...",
-                        selected_channel.label()
-                    ),
-                );
-            } else if let Some(info) = &active_info {
-                if info.is_update_available {
-                    let badge = if info.is_prerelease {
-                        " (pre-release)"
-                    } else {
-                        ""
-                    };
-                    ui.colored_label(
-                        Color32::from_rgb(34, 197, 94),
-                        format!("Доступна новая версия: {}{badge}", info.latest_tag),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if let Some(url) = &info.download_url {
-                            if ui
-                                .add_enabled(
-                                    !self.busy,
-                                    egui::Button::new(format!(
-                                        "Скачать и установить {}",
-                                        info.latest_tag
-                                    )),
-                                )
-                                .clicked()
-                            {
-                                install_url = Some(url.clone());
-                            }
-                        } else {
-                            ui.label(
-                                RichText::new("В релизе не найден zapret-lite-setup.exe —")
-                                    .small()
-                                    .color(Color32::from_rgb(245, 158, 11)),
-                            );
-                        }
-                        ui.hyperlink_to("Страница релиза", &info.release_url);
-                    });
-                    let notes = info.release_notes.trim();
-                    if !notes.is_empty() {
-                        ui.add_space(4.0);
-                        egui::CollapsingHeader::new("Что нового")
-                            .id_salt(format!("{combo_id}_notes"))
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                render_release_notes(
-                                    ui,
-                                    notes,
-                                    &info.latest_tag,
-                                    &format!("{combo_id}_notes_scroll"),
-                                );
-                            });
-                    }
-                } else {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "Установлена актуальная версия (последний релиз: {}, канал: {}).",
-                                info.latest_tag,
-                                info.channel.label()
-                            ))
-                            .small()
-                            .weak(),
-                        )
-                        .wrap(),
-                    );
-                }
-            } else if let Some(err) = &self.update_error {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(err)
-                            .small()
-                            .color(Color32::from_rgb(248, 113, 113)),
-                    )
-                    .wrap(),
-                );
-            } else {
-                ui.label(
-                    RichText::new("Нажмите «Проверить обновления», чтобы запросить релизы GitHub.")
-                        .small()
-                        .weak(),
-                );
-            }
+        if copy_err {
+            ctx.copy_text(toast.message);
         }
-
-        if channel_changed {
-            self.set_update_channel(selected_channel);
-        } else if check_clicked {
-            self.request_update_check(selected_channel, false);
-        } else if let Some(url) = install_url {
-            let _ = self.tx.send(WorkerCmd::InstallAppUpdate(url));
+        if dismiss {
+            self.toasts.pop_front();
         }
     }
 
-    fn render_logs(&mut self, ui: &mut egui::Ui, _viewport_w: f32, viewport_h: f32) {
-        Self::card_sized(ui, Some(viewport_h), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Фильтр:");
-                let filter_w = (ui.available_width() - 260.0).clamp(140.0, 320.0);
-                ui.add(egui::TextEdit::singleline(&mut self.log_filter).desired_width(filter_w));
-                if ui.button("Обновить").clicked() {
-                    let _ = self.tx.send(WorkerCmd::RefreshLogs);
+    fn persist_window_state(&mut self, ctx: &egui::Context) {
+        let info = ctx.input(|i| i.viewport().clone());
+        let mut changed = false;
+        if let Some(max) = info.maximized {
+            if self.ui_state.maximized != max {
+                self.ui_state.maximized = max;
+                changed = true;
+            }
+        }
+        if !self.ui_state.maximized {
+            if let Some(inner) = info.inner_rect {
+                let w = inner.width().max(MIN_WIDTH);
+                let h = inner.height().max(MIN_HEIGHT);
+                if (self.ui_state.width - w).abs() > 1.0 || (self.ui_state.height - h).abs() > 1.0 {
+                    self.ui_state.width = w;
+                    self.ui_state.height = h;
+                    changed = true;
                 }
-                if ui.button("Копировать").clicked() {
-                    ui.ctx().copy_text(self.logs.join("\n"));
-                    self.toast = Some(("Логи скопированы".into(), false, Instant::now()));
+            }
+            if let Some(outer) = info.outer_rect {
+                let x = outer.left();
+                let y = outer.top();
+                if self.ui_state.x != Some(x) || self.ui_state.y != Some(y) {
+                    self.ui_state.x = Some(x);
+                    self.ui_state.y = Some(y);
+                    changed = true;
                 }
-                if ui.button("Очистить").clicked() {
-                    let _ = self.tx.send(WorkerCmd::ClearLogs);
-                }
-            });
-            ui.add_space(6.0);
-            let filter = self.log_filter.to_lowercase();
-            let log_h = ui.available_height().max(120.0);
-            egui::ScrollArea::vertical()
-                .id_salt("logs_scroll")
-                .stick_to_bottom(true)
-                .auto_shrink([false, false])
-                .max_height(log_h)
-                .show(ui, |ui| {
-                    for line in &self.logs {
-                        if filter.is_empty() || line.to_lowercase().contains(&filter) {
-                            ui.add(
-                                egui::Label::new(RichText::new(line).monospace().size(12.0))
-                                    .wrap(),
-                            );
-                        }
-                    }
-                });
-        });
+            }
+        }
+        if changed {
+            let _ = save_ui_state(&self.app_root, &self.ui_state);
+        }
     }
 }
 
 impl eframe::App for ZapretApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = save_ui_state(&self.app_root, &self.ui_state);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
         if self.daemon_gone {
             return;
         }
 
+        // Track window focus / minimize to throttle or pause background IPC polling.
+        let (focused, minimized, close_req) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.focused.unwrap_or(true),
+                vp.minimized.unwrap_or(false),
+                vp.close_requested(),
+            )
+        });
+        if close_req {
+            self.persist_window_state(ctx);
+        }
+        if focused != self.last_focused || minimized != self.last_minimized {
+            let regained_focus = focused && !self.last_focused;
+            self.last_focused = focused;
+            self.last_minimized = minimized;
+            let _ = self
+                .tx
+                .send(WorkerCmd::SetWindowState { focused, minimized });
+            if regained_focus && self.ui_state.theme_mode == ThemeMode::System {
+                let fresh = Palette::for_mode(ThemeMode::System);
+                if fresh != self.palette {
+                    let dark_changed = fresh.is_dark != self.palette.is_dark;
+                    self.palette = fresh;
+                    apply_palette(ctx, self.palette);
+                    if dark_changed {
+                        if let Some(icon) = window_icon_for_palette(self.palette.is_dark) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(
+                                std::sync::Arc::new(icon),
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        self.handle_shortcuts(ctx);
+
+        let pal = self.palette;
+        let is_simple = self.is_simple_ui();
+        let mut switch_ui_mode: Option<UiMode> = None;
+        let mut switch_lang_mode: Option<LangMode> = None;
         egui::TopBottomPanel::top("nav_bar").show(ctx, |ui| {
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("zapret-lite").strong().size(16.0));
-                ui.separator();
-                let mut changed_tab = false;
-                for (tab, label) in [
-                    (Tab::Overview, "Главное"),
-                    (Tab::Strategies, "Стратегии"),
-                    (Tab::Lists, "Списки"),
-                    (Tab::Settings, "Настройки"),
-                    (Tab::Logs, "Логи"),
-                ] {
-                    if ui.selectable_label(self.tab == tab, label).clicked() && self.tab != tab {
-                        self.tab = tab;
-                        changed_tab = true;
+            let nav_w = ui.available_width();
+            ui.allocate_ui_with_layout(
+                Vec2::new(nav_w, 28.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_height(28.0);
+                    ui.label(RichText::new("zapret-lite").strong().size(16.0));
+                    ui.separator();
+                    let mut tabs = vec![(Tab::Overview, tr("Главное", "Home").to_string())];
+                    if !is_simple {
+                        tabs.push((
+                            Tab::Strategies,
+                            if self.settings_dirty {
+                                format!("{} •", tr("Стратегии", "Strategies"))
+                            } else {
+                                tr("Стратегии", "Strategies").to_string()
+                            },
+                        ));
+                        tabs.push((
+                            Tab::Lists,
+                            if self.list_dirty {
+                                format!("{} •", tr("Списки", "Lists"))
+                            } else {
+                                tr("Списки", "Lists").to_string()
+                            },
+                        ));
                     }
-                }
-                if changed_tab {
-                    let _ = self
-                        .tx
-                        .send(WorkerCmd::SetLogsPolling(self.tab == Tab::Logs));
-                    if self.tab == Tab::Logs {
-                        let _ = self.tx.send(WorkerCmd::RefreshLogs);
+                    tabs.push((
+                        Tab::Settings,
+                        if self.settings_dirty {
+                            format!("{} •", tr("Настройки", "Settings"))
+                        } else {
+                            tr("Настройки", "Settings").to_string()
+                        },
+                    ));
+                    if !is_simple {
+                        tabs.push((Tab::Logs, tr("Логи", "Logs").to_string()));
                     }
-                    if self.tab == Tab::Lists {
-                        let _ = self.tx.send(WorkerCmd::LoadListMeta);
+                    for (tab, label) in tabs {
+                        if ui.selectable_label(self.tab == tab, label).clicked() {
+                            self.switch_tab(tab);
+                        }
                     }
-                    if self.tab == Tab::Strategies {
-                        let _ = self.tx.send(WorkerCmd::LoadStrategies);
-                    }
-                }
-                if self.busy {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("Выполняется...").color(Color32::from_rgb(245, 158, 11)),
-                        );
+                        ui.set_min_height(28.0);
+                        let next_lang = if is_en() { LangMode::Ru } else { LangMode::En };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if is_en() { "RU" } else { "EN" }).size(12.0),
+                                )
+                                .min_size(Vec2::new(0.0, 26.0)),
+                            )
+                            .on_hover_text(tr(
+                                "Переключить интерфейс на английский",
+                                "Switch interface to Russian",
+                            ))
+                            .clicked()
+                        {
+                            switch_lang_mode = Some(next_lang);
+                        }
+                        ui.separator();
+                        for mode in [UiMode::Advanced, UiMode::Simple] {
+                            let tooltip = match mode {
+                                UiMode::Simple => tr(
+                                    "Упрощённый интерфейс без лишних терминов",
+                                    "Simplified UI without technical jargon",
+                                ),
+                                UiMode::Advanced => tr(
+                                    "Стратегии, списки, логи и тонкие параметры",
+                                    "Strategies, lists, logs, and advanced settings",
+                                ),
+                            };
+                            if toggle_button(
+                                ui,
+                                mode.label(),
+                                self.draft_settings.ui_mode == mode,
+                                pal,
+                            )
+                            .on_hover_text(tooltip)
+                            .clicked()
+                                && self.draft_settings.ui_mode != mode
+                            {
+                                switch_ui_mode = Some(mode);
+                            }
+                        }
+                        if self.busy {
+                            ui.separator();
+                            ui.label(
+                                RichText::new(tr("Выполняется...", "Working...")).color(pal.warn),
+                            );
+                            ui.spinner();
+                        }
                     });
-                }
-            });
+                },
+            );
             ui.add_space(4.0);
         });
+        if let Some(mode) = switch_lang_mode {
+            self.set_lang_mode(mode);
+        }
+        if let Some(mode) = switch_ui_mode {
+            self.set_ui_mode(mode);
+        }
 
-        if let Some((msg, is_err, _)) = &self.toast {
-            egui::TopBottomPanel::bottom("toast_bar").show(ctx, |ui| {
-                ui.add_space(2.0);
-                let col = if *is_err {
-                    Color32::from_rgb(248, 113, 113)
-                } else {
-                    Color32::from_rgb(74, 222, 128)
-                };
-                ui.add(egui::Label::new(RichText::new(msg).color(col)).wrap());
-                ui.add_space(2.0);
+        // Unified sticky save bar across Strategies & Settings (replaces 4 duplicate Save buttons)
+        if self.settings_dirty {
+            egui::TopBottomPanel::bottom("dirty_save_bar").show(ctx, |ui| {
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    status_dot(ui, pal.warn, 4.0);
+                    ui.label(
+                        RichText::new(tr(
+                            "Есть несохранённые изменения",
+                            "You have unsaved changes",
+                        ))
+                        .strong()
+                        .color(pal.warn),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !self.busy,
+                                egui::Button::new(
+                                    RichText::new(tr("Сохранить (Ctrl+S)", "Save (Ctrl+S)"))
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(pal.accent),
+                            )
+                            .clicked()
+                        {
+                            self.save_draft_settings();
+                        }
+                        if ui
+                            .add_enabled(!self.busy, egui::Button::new(tr("Сбросить", "Discard")))
+                            .clicked()
+                        {
+                            self.revert_draft_settings();
+                        }
+                    });
+                });
+                ui.add_space(3.0);
             });
         }
 
+        let focus_search = std::mem::take(&mut self.focus_search_once);
         egui::CentralPanel::default().show(ctx, |ui| {
-            let viewport_w = ui.available_width();
-            let viewport_h = ui.available_height();
-            match self.tab {
-                Tab::Strategies => self.render_strategies(ui, viewport_w, viewport_h),
-                Tab::Lists => self.render_lists(ui, viewport_w, viewport_h),
-                Tab::Logs => self.render_logs(ui, viewport_w, viewport_h),
-                Tab::Overview | Tab::Settings => {
-                    let scroll_reserve = ui.spacing().scroll.allocated_width() + 2.0;
-                    let content_w = (viewport_w - scroll_reserve).max(240.0);
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let locked_w = ui.available_width().min(content_w);
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(locked_w, 0.0),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    ui.set_min_width(locked_w);
-                                    ui.set_max_width(locked_w);
-                                    match self.tab {
-                                        Tab::Overview => self.render_overview(ui),
-                                        Tab::Settings => self.render_settings(ui),
-                                        _ => {}
-                                    }
-                                },
-                            );
-                        });
-                }
-            }
-        });
-    }
-}
-
-fn format_uptime(secs: u64) -> String {
-    if secs == 0 {
-        return "—".into();
-    }
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    if h > 0 {
-        format!("{h}ч {m:02}м {s:02}с")
-    } else if m > 0 {
-        format!("{m}м {s:02}с")
-    } else {
-        format!("{s}с")
-    }
-}
-
-fn ensure_daemon_started() {
-    if is_daemon_alive() {
-        return;
-    }
-    if spawn_sibling_exe("zapret-lite-svc.exe").is_ok() {
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < deadline {
-            if is_daemon_alive() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum MdSpan {
-    Plain(String),
-    Bold(String),
-    Code(String),
-    Link { label: String, url: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum MdBlock {
-    Heading { level: u8, text: String },
-    Paragraph(Vec<MdSpan>),
-    Bullet(Vec<MdSpan>),
-    Quote(Vec<Vec<MdSpan>>),
-    Separator,
-}
-
-fn is_safe_http_url(url: &str) -> bool {
-    url.starts_with("https://") || url.starts_with("http://")
-}
-
-fn parse_inline_md(input: &str) -> Vec<MdSpan> {
-    let mut out = Vec::new();
-    let mut buf = String::new();
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0;
-
-    let flush_plain = |buf: &mut String, out: &mut Vec<MdSpan>| {
-        if !buf.is_empty() {
-            out.push(MdSpan::Plain(std::mem::take(buf)));
-        }
-    };
-
-    while i < chars.len() {
-        // Inline code: `...`
-        if chars[i] == '`' {
-            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '`') {
-                let end = i + 1 + rel_end;
-                flush_plain(&mut buf, &mut out);
-                let code: String = chars[i + 1..end].iter().collect();
-                out.push(MdSpan::Code(code));
-                i = end + 1;
-                continue;
-            }
-        }
-        // Bold: **...**
-        if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
-            let start = i + 2;
-            let mut j = start;
-            let mut found = None;
-            while j + 1 < chars.len() {
-                if chars[j] == '*' && chars[j + 1] == '*' {
-                    found = Some(j);
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(end) = found {
-                if end > start {
-                    flush_plain(&mut buf, &mut out);
-                    let text: String = chars[start..end].iter().collect();
-                    out.push(MdSpan::Bold(text));
-                    i = end + 2;
-                    continue;
-                }
-            }
-        }
-        // Link: [label](url)
-        if chars[i] == '[' {
-            if let Some(rel_mid) = chars[i + 1..].iter().position(|&c| c == ']') {
-                let mid = i + 1 + rel_mid;
-                if mid + 1 < chars.len() && chars[mid + 1] == '(' {
-                    if let Some(rel_end) = chars[mid + 2..].iter().position(|&c| c == ')') {
-                        let end = mid + 2 + rel_end;
-                        let label: String = chars[i + 1..mid].iter().collect();
-                        let url: String = chars[mid + 2..end].iter().collect();
-                        let url_trim = url.trim();
-                        if !label.is_empty() && is_safe_http_url(url_trim) {
-                            flush_plain(&mut buf, &mut out);
-                            out.push(MdSpan::Link {
-                                label,
-                                url: url_trim.to_string(),
-                            });
-                            i = end + 1;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-        buf.push(chars[i]);
-        i += 1;
-    }
-    flush_plain(&mut buf, &mut out);
-    out
-}
-
-fn parse_release_notes(notes: &str, latest_tag: &str) -> Vec<MdBlock> {
-    let mut blocks: Vec<MdBlock> = Vec::new();
-    let mut quote_lines: Vec<Vec<MdSpan>> = Vec::new();
-    let mut skipped_title = false;
-    let tag_lower = latest_tag.trim().to_ascii_lowercase();
-
-    let flush_quote = |quote_lines: &mut Vec<Vec<MdSpan>>, blocks: &mut Vec<MdBlock>| {
-        if !quote_lines.is_empty() {
-            blocks.push(MdBlock::Quote(std::mem::take(quote_lines)));
-        }
-    };
-
-    for raw in notes.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            flush_quote(&mut quote_lines, &mut blocks);
-            continue;
-        }
-        // Horizontal rule: --- / *** / ___
-        if line.len() >= 3
-            && (line.chars().all(|c| c == '-')
-                || line.chars().all(|c| c == '*')
-                || line.chars().all(|c| c == '_'))
-        {
-            flush_quote(&mut quote_lines, &mut blocks);
-            blocks.push(MdBlock::Separator);
-            continue;
-        }
-        // Blockquote: > ...
-        if let Some(rest) = line.strip_prefix('>') {
-            let content = rest.trim_start();
-            if !content.is_empty() {
-                quote_lines.push(parse_inline_md(content));
-            }
-            continue;
-        }
-        flush_quote(&mut quote_lines, &mut blocks);
-
-        // Headings: # / ## / ###
-        let hashes = line.chars().take_while(|&c| c == '#').count();
-        if (1..=6).contains(&hashes) {
-            let after = &line[hashes..];
-            if after.starts_with(' ') || after.starts_with('\t') {
-                let text = after.trim().to_string();
-                if hashes == 1
-                    && !skipped_title
-                    && blocks.is_empty()
-                    && !tag_lower.is_empty()
-                    && text.to_ascii_lowercase().contains(&tag_lower)
-                {
-                    skipped_title = true;
-                    continue;
-                }
-                blocks.push(MdBlock::Heading {
-                    level: hashes as u8,
-                    text,
-                });
-                continue;
-            }
-        }
-        // Bullet list: - / *
-        if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
-            blocks.push(MdBlock::Bullet(parse_inline_md(rest.trim())));
-            continue;
-        }
-        blocks.push(MdBlock::Paragraph(parse_inline_md(line)));
-    }
-    flush_quote(&mut quote_lines, &mut blocks);
-    blocks
-}
-
-fn spans_to_layout_job(spans: &[MdSpan], base_size: f32, base_color: Color32) -> egui::text::LayoutJob {
-    use egui::text::{LayoutJob, TextFormat};
-    let mut job = LayoutJob::default();
-    let plain_fmt = TextFormat {
-        font_id: egui::FontId::new(base_size, FontFamily::Proportional),
-        color: base_color,
-        ..Default::default()
-    };
-    let bold_fmt = TextFormat {
-        font_id: egui::FontId::new(base_size, FontFamily::Proportional),
-        color: Color32::from_rgb(241, 245, 249),
-        ..Default::default()
-    };
-    let code_fmt = TextFormat {
-        font_id: egui::FontId::new((base_size - 0.5).max(10.5), FontFamily::Monospace),
-        color: Color32::from_rgb(186, 230, 253),
-        background: Color32::from_rgb(36, 45, 61),
-        ..Default::default()
-    };
-    let link_fmt = TextFormat {
-        font_id: egui::FontId::new(base_size, FontFamily::Proportional),
-        color: Color32::from_rgb(96, 165, 250),
-        ..Default::default()
-    };
-
-    for span in spans {
-        match span {
-            MdSpan::Plain(t) => job.append(t, 0.0, plain_fmt.clone()),
-            MdSpan::Bold(t) => job.append(t, 0.0, bold_fmt.clone()),
-            MdSpan::Code(t) => {
-                job.append(" ", 0.0, code_fmt.clone());
-                job.append(t, 0.0, code_fmt.clone());
-                job.append(" ", 0.0, code_fmt.clone());
-            }
-            MdSpan::Link { label, .. } => job.append(label, 0.0, link_fmt.clone()),
-        }
-    }
-    job
-}
-
-fn render_md_spans(ui: &mut egui::Ui, spans: &[MdSpan], base_size: f32, base_color: Color32) {
-    let has_links = spans.iter().any(|s| matches!(s, MdSpan::Link { .. }));
-    if !has_links {
-        let job = spans_to_layout_job(spans, base_size, base_color);
-        ui.add(egui::Label::new(job).wrap());
-        return;
-    }
-
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        let mut chunk: Vec<MdSpan> = Vec::new();
-        for span in spans {
-            if let MdSpan::Link { label, url } = span {
-                if !chunk.is_empty() {
-                    let job = spans_to_layout_job(&chunk, base_size, base_color);
-                    ui.add(egui::Label::new(job).wrap());
-                    chunk.clear();
-                }
-                ui.hyperlink_to(
-                    RichText::new(label)
-                        .size(base_size)
-                        .color(Color32::from_rgb(96, 165, 250)),
-                    url,
+            // Render Logs directly in CentralPanel (no outer ScrollArea) so the virtualized log
+            // viewport receives the real window height and fills the entire window cleanly.
+            if self.tab == Tab::Logs {
+                let act = render_logs(
+                    ui,
+                    &self.logs,
+                    &mut self.log_filter,
+                    focus_search,
+                    pal,
                 );
-            } else {
-                chunk.push(span.clone());
-            }
-        }
-        if !chunk.is_empty() {
-            let job = spans_to_layout_job(&chunk, base_size, base_color);
-            ui.add(egui::Label::new(job).wrap());
-        }
-    });
-}
-
-fn render_release_notes(ui: &mut egui::Ui, notes: &str, latest_tag: &str, scroll_salt: &str) {
-    let blocks = parse_release_notes(notes, latest_tag);
-    if blocks.is_empty() {
-        return;
-    }
-    let inner_w = (ui.available_width() - 22.0).max(160.0);
-    egui::Frame::NONE
-        .fill(Color32::from_rgb(18, 22, 30))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(44, 52, 68)))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_min_width(inner_w);
-            ui.set_max_width(inner_w);
-            egui::ScrollArea::vertical()
-                .id_salt(scroll_salt)
-                .max_height(280.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    let body_color = Color32::from_rgb(203, 213, 225);
-                    let muted_color = Color32::from_rgb(148, 163, 184);
-                    let mut first = true;
-                    for block in &blocks {
-                        match block {
-                            MdBlock::Heading { level, text } => {
-                                if !first {
-                                    ui.add_space(6.0);
-                                }
-                                let size = match level {
-                                    1 => 14.0,
-                                    2 => 13.0,
-                                    _ => 12.2,
-                                };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(text)
-                                            .size(size)
-                                            .strong()
-                                            .color(Color32::from_rgb(241, 245, 249)),
-                                    )
-                                    .wrap(),
-                                );
-                                ui.add_space(2.0);
-                            }
-                            MdBlock::Paragraph(spans) => {
-                                render_md_spans(ui, spans, 12.2, body_color);
-                                ui.add_space(3.0);
-                            }
-                            MdBlock::Bullet(spans) => {
-                                ui.horizontal_top(|ui| {
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new("•")
-                                            .size(12.5)
-                                            .color(Color32::from_rgb(96, 165, 250)),
-                                    );
-                                    ui.vertical(|ui| {
-                                        render_md_spans(ui, spans, 12.2, body_color);
-                                    });
-                                });
-                                ui.add_space(2.0);
-                            }
-                            MdBlock::Quote(lines) => {
-                                ui.add_space(2.0);
-                                egui::Frame::NONE
-                                    .fill(Color32::from_rgb(24, 30, 42))
-                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 70, 94)))
-                                    .corner_radius(CornerRadius::same(4))
-                                    .inner_margin(egui::Margin::symmetric(10, 6))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width((ui.available_width() - 4.0).max(120.0));
-                                        for qline in lines {
-                                            render_md_spans(ui, qline, 11.6, muted_color);
-                                        }
-                                    });
-                                ui.add_space(2.0);
-                            }
-                            MdBlock::Separator => {
-                                ui.add_space(4.0);
-                                ui.separator();
-                                ui.add_space(4.0);
-                            }
-                        }
-                        first = false;
+                match act {
+                    LogsAction::None => {}
+                    LogsAction::Refresh => {
+                        let _ = self.tx.send(WorkerCmd::RefreshLogs);
                     }
+                    LogsAction::Clear => {
+                        let _ = self.tx.send(WorkerCmd::ClearLogs);
+                    }
+                    LogsAction::Copy(text) => {
+                        ctx.copy_text(text);
+                        self.push_toast(tr("Логи скопированы", "Logs copied"), false);
+                    }
+                }
+            } else {
+                let viewport_w = ui.available_width();
+                let scroll_reserve = ui.spacing().scroll.allocated_width() + 2.0;
+                let content_w = (viewport_w - scroll_reserve).max(240.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let locked_w = ui.available_width().min(content_w);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(locked_w, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_min_width(locked_w);
+                                ui.set_max_width(locked_w);
+                                match self.tab {
+                                Tab::Overview if is_simple => {
+                                    let act = render_simple_overview(
+                                        ui,
+                                        SimpleOverviewCtx {
+                                            status: self.status.as_ref(),
+                                            daemon_error: self.daemon_error.as_deref(),
+                                            busy: self.busy,
+                                            probe: self.probe.as_ref(),
+                                            update_channel: self.draft_settings.update_channel,
+                                            update_info: self.update_info.as_ref(),
+                                            update_checking: self.update_checking,
+                                            update_error: self.update_error.as_deref(),
+                                            md_cache: &mut self.md_cache,
+                                        },
+                                        pal,
+                                    );
+                                    match act {
+                                        SimpleOverviewAction::None => {}
+                                        SimpleOverviewAction::RetryDaemon => {
+                                            self.daemon_error = None;
+                                            let _ = self.tx.send(WorkerCmd::EnsureDaemonStarted);
+                                        }
+                                        SimpleOverviewAction::CopyText(txt, toast) => {
+                                            ctx.copy_text(txt);
+                                            self.push_toast(toast, false);
+                                        }
+                                        SimpleOverviewAction::Start => {
+                                            let _ = self.tx.send(WorkerCmd::Start);
+                                        }
+                                        SimpleOverviewAction::Stop => {
+                                            let _ = self.tx.send(WorkerCmd::Stop);
+                                        }
+                                        SimpleOverviewAction::AutoTuneFast => {
+                                            let _ = self.tx.send(WorkerCmd::AutoTune(None));
+                                        }
+                                        SimpleOverviewAction::CancelAutoTune => {
+                                            let _ = self.tx.send(WorkerCmd::CancelAutoTune);
+                                        }
+                                        SimpleOverviewAction::RunProbe => {
+                                            let _ = self.tx.send(WorkerCmd::RunProbe);
+                                        }
+                                        SimpleOverviewAction::RepairDriver => {
+                                            let _ = self.tx.send(WorkerCmd::RepairDriver);
+                                        }
+                                        SimpleOverviewAction::UpdateAction(u) => {
+                                            self.handle_update_action(u);
+                                        }
+                                    }
+                                }
+                                Tab::Overview => {
+                                    let act = render_overview(
+                                        ui,
+                                        OverviewCtx {
+                                            status: self.status.as_ref(),
+                                            daemon_error: self.daemon_error.as_deref(),
+                                            busy: self.busy,
+                                            home_edit_mode: &mut self.home_edit_mode,
+                                            home_layout: &mut self.draft_settings.home_layout,
+                                            strategies: &self.strategies,
+                                            probe: self.probe.as_ref(),
+                                            logs: &self.logs,
+                                            update_channel: self.draft_settings.update_channel,
+                                            update_info: self.update_info.as_ref(),
+                                            update_checking: self.update_checking,
+                                            update_error: self.update_error.as_deref(),
+                                            md_cache: &mut self.md_cache,
+                                            dismissed_hosts_warnings_key: self
+                                                .ui_state
+                                                .dismissed_hosts_warnings_key
+                                                .as_deref(),
+                                            dismissed_proxy_server: self
+                                                .ui_state
+                                                .dismissed_proxy_server
+                                                .as_deref(),
+                                        },
+                                        pal,
+                                    );
+                                    match act {
+                                        OverviewAction::None => {}
+                                        OverviewAction::RetryDaemon => {
+                                            self.daemon_error = None;
+                                            let _ = self.tx.send(WorkerCmd::EnsureDaemonStarted);
+                                        }
+                                        OverviewAction::CopyText(txt, toast) => {
+                                            ctx.copy_text(txt);
+                                            self.push_toast(toast, false);
+                                        }
+                                        OverviewAction::DismissHostsWarnings(key) => {
+                                            self.ui_state.dismissed_hosts_warnings_key = Some(key);
+                                            let _ = save_ui_state(&self.app_root, &self.ui_state);
+                                        }
+                                        OverviewAction::DismissProxyWarning(server) => {
+                                            self.ui_state.dismissed_proxy_server = Some(server);
+                                            let _ = save_ui_state(&self.app_root, &self.ui_state);
+                                        }
+                                        OverviewAction::Start => {
+                                            let _ = self.tx.send(WorkerCmd::Start);
+                                        }
+                                        OverviewAction::Stop => {
+                                            let _ = self.tx.send(WorkerCmd::Stop);
+                                        }
+                                        OverviewAction::Restart => {
+                                            let _ = self.tx.send(WorkerCmd::Restart);
+                                        }
+                                        OverviewAction::SetStrategy(id) => {
+                                            self.draft_settings.strategy_id = id.clone();
+                                            let _ = self.tx.send(WorkerCmd::SetStrategy(id));
+                                        }
+                                        OverviewAction::AutoTuneFast => {
+                                            let _ = self.tx.send(WorkerCmd::AutoTune(None));
+                                        }
+                                        OverviewAction::CancelAutoTune => {
+                                            let _ = self.tx.send(WorkerCmd::CancelAutoTune);
+                                        }
+                                        OverviewAction::RunProbe => {
+                                            let _ = self.tx.send(WorkerCmd::RunProbe);
+                                        }
+                                        OverviewAction::RefreshLogs => {
+                                            let _ = self.tx.send(WorkerCmd::RefreshLogs);
+                                        }
+                                        OverviewAction::SaveHomeLayout => {
+                                            let mut updated = self
+                                                .status
+                                                .as_ref()
+                                                .map(|s| s.settings.clone())
+                                                .unwrap_or_else(|| self.draft_settings.clone());
+                                            updated.home_layout =
+                                                self.draft_settings.home_layout.clone();
+                                            let _ = self.tx.send(WorkerCmd::SaveSettings {
+                                                settings: updated,
+                                                quiet_toast: true,
+                                            });
+                                            self.sync_logs_polling();
+                                        }
+                                        OverviewAction::OpenTab(t) => self.switch_tab(t),
+                                        OverviewAction::UpdateAction(u) => {
+                                            self.handle_update_action(u);
+                                        }
+                                    }
+                                }
+                                Tab::Strategies => {
+                                    let act = render_strategies(
+                                        ui,
+                                        StrategiesCtx {
+                                            strategies: &self.strategies,
+                                            filter_source: &mut self.strategy_filter_source,
+                                            search: &mut self.strategy_search,
+                                            filter_cache: &mut self.strategy_filter_cache,
+                                            focus_search,
+                                            draft_settings: &mut self.draft_settings,
+                                            settings_dirty: &mut self.settings_dirty,
+                                            status: self.status.as_ref(),
+                                            busy: self.busy,
+                                            tune_results: &self.tune_results,
+                                            tune_applied: self.tune_applied.as_deref(),
+                                        },
+                                        pal,
+                                    );
+                                    match act {
+                                        StrategiesAction::None => {}
+                                        StrategiesAction::SetStrategy(id) => {
+                                            let _ = self.tx.send(WorkerCmd::SetStrategy(id));
+                                        }
+                                        StrategiesAction::AutoTune(ids) => {
+                                            let _ = self.tx.send(WorkerCmd::AutoTune(ids));
+                                        }
+                                        StrategiesAction::CancelAutoTune => {
+                                            let _ = self.tx.send(WorkerCmd::CancelAutoTune);
+                                        }
+                                        StrategiesAction::SyncStrategies => {
+                                            let _ = self.tx.send(WorkerCmd::SyncStrategies);
+                                        }
+                                        StrategiesAction::CopyStrategyId(id) => {
+                                            ctx.copy_text(id);
+                                            self.push_toast(
+                                                tr("ID стратегии скопирован", "Strategy ID copied"),
+                                                false,
+                                            );
+                                        }
+                                    }
+                                }
+                                Tab::Lists => {
+                                    let act = render_lists(
+                                        ui,
+                                        &self.lists,
+                                        &self.selected_list,
+                                        &mut self.list_text,
+                                        self.list_editable,
+                                        &mut self.list_dirty,
+                                        self.busy,
+                                        pal,
+                                    );
+                                    match act {
+                                        ListsAction::None => {}
+                                        ListsAction::SelectList(name) => {
+                                            if self.list_dirty && self.list_editable {
+                                                self.confirm =
+                                                    Some(ConfirmAction::SwitchListWhileDirty {
+                                                        target: name,
+                                                    });
+                                            } else {
+                                                let _ = self.tx.send(WorkerCmd::ReadList(name));
+                                            }
+                                        }
+                                        ListsAction::Save => {
+                                            let _ = self.tx.send(WorkerCmd::SaveList(
+                                                self.selected_list.clone(),
+                                                self.list_text.clone(),
+                                            ));
+                                        }
+                                        ListsAction::Refresh => {
+                                            let _ = self.tx.send(WorkerCmd::LoadListMeta);
+                                            let _ = self.tx.send(WorkerCmd::ReadList(
+                                                self.selected_list.clone(),
+                                            ));
+                                        }
+                                        ListsAction::PruneAuto => {
+                                            let _ = self.tx.send(WorkerCmd::PruneAutoList);
+                                        }
+                                        ListsAction::RequestClearAuto => {
+                                            self.confirm = Some(ConfirmAction::ClearAutoList);
+                                        }
+                                    }
+                                }
+                                Tab::Settings if is_simple => {
+                                    let update_channel = self.draft_settings.update_channel;
+                                    let act = render_simple_settings(
+                                        ui,
+                                        SimpleSettingsCtx {
+                                            status: self.status.as_ref(),
+                                            draft_settings: &mut self.draft_settings,
+                                            settings_dirty: &mut self.settings_dirty,
+                                            theme_mode: &mut self.ui_state.theme_mode,
+                                            lang_mode: &mut self.ui_state.lang_mode,
+                                            busy: self.busy,
+                                            update_channel,
+                                            update_info: self.update_info.as_ref(),
+                                            update_checking: self.update_checking,
+                                            update_error: self.update_error.as_deref(),
+                                            md_cache: &mut self.md_cache,
+                                        },
+                                        pal,
+                                    );
+                                    match act {
+                                        SimpleSettingsAction::None => {}
+                                        SimpleSettingsAction::ThemeChanged(mode) => {
+                                            self.set_theme_mode(ctx, mode);
+                                        }
+                                        SimpleSettingsAction::LangChanged(mode) => {
+                                            self.set_lang_mode(mode);
+                                        }
+                                        SimpleSettingsAction::SetAutostart(en) => {
+                                            let _ = self.tx.send(WorkerCmd::SetAutostart(en));
+                                        }
+                                        SimpleSettingsAction::RepairDriver => {
+                                            let _ = self.tx.send(WorkerCmd::RepairDriver);
+                                        }
+                                        SimpleSettingsAction::SwitchToAdvanced => {
+                                            self.set_ui_mode(UiMode::Advanced);
+                                        }
+                                        SimpleSettingsAction::UpdateAction(u) => {
+                                            self.handle_update_action(u);
+                                        }
+                                    }
+                                }
+                                Tab::Settings => {
+                                    let update_channel = self.draft_settings.update_channel;
+                                    let act = render_settings(
+                                        ui,
+                                        SettingsCtx {
+                                            status: self.status.as_ref(),
+                                            draft_settings: &mut self.draft_settings,
+                                            settings_dirty: &mut self.settings_dirty,
+                                            theme_mode: &mut self.ui_state.theme_mode,
+                                            lang_mode: &mut self.ui_state.lang_mode,
+                                            busy: self.busy,
+                                            app_split_manual_input: &mut self
+                                                .app_split_manual_input,
+                                            app_split_picker_open: &mut self.app_split_picker_open,
+                                            app_split_picker_search: &mut self
+                                                .app_split_picker_search,
+                                            running_apps: &self.running_apps,
+                                            running_apps_loading: self.running_apps_loading,
+                                            update_channel,
+                                            update_info: self.update_info.as_ref(),
+                                            update_checking: self.update_checking,
+                                            update_error: self.update_error.as_deref(),
+                                            md_cache: &mut self.md_cache,
+                                        },
+                                        pal,
+                                    );
+                                    match act {
+                                        SettingsAction::None => {}
+                                        SettingsAction::ThemeChanged(mode) => {
+                                            self.set_theme_mode(ctx, mode);
+                                        }
+                                        SettingsAction::LangChanged(mode) => {
+                                            self.set_lang_mode(mode);
+                                        }
+                                        SettingsAction::LoadRunningApps => {
+                                            self.running_apps_loading = true;
+                                            let _ = self.tx.send(WorkerCmd::LoadRunningApps);
+                                        }
+                                        SettingsAction::OpenSmartHostsExclude => {
+                                            self.switch_tab(Tab::Lists);
+                                            let target = "smarthosts-exclude-user.txt".to_string();
+                                            if self.list_dirty && self.list_editable {
+                                                self.confirm =
+                                                    Some(ConfirmAction::SwitchListWhileDirty {
+                                                        target,
+                                                    });
+                                            } else {
+                                                let _ = self.tx.send(WorkerCmd::ReadList(target));
+                                            }
+                                        }
+                                        SettingsAction::SetAutostart(en) => {
+                                            let _ = self.tx.send(WorkerCmd::SetAutostart(en));
+                                        }
+                                        SettingsAction::RepairDriver => {
+                                            let _ = self.tx.send(WorkerCmd::RepairDriver);
+                                        }
+                                        SettingsAction::RequestShutdownDaemon => {
+                                            self.confirm = Some(ConfirmAction::ShutdownDaemon);
+                                        }
+                                        SettingsAction::CopyText(txt, toast) => {
+                                            ctx.copy_text(txt);
+                                            self.push_toast(toast, false);
+                                        }
+                                        SettingsAction::UpdateAction(u) => {
+                                            self.handle_update_action(u);
+                                        }
+                                    }
+                                }
+                                Tab::Logs => {}
+                            }
+                        },
+                    );
                 });
+            }
         });
+
+        self.render_confirm_modal(ctx);
+        self.render_toasts_overlay(ctx);
+    }
 }
 
 fn main() -> eframe::Result<()> {
@@ -3788,13 +1338,20 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     };
 
-    ensure_daemon_started();
+    let app_root = resolve_app_root();
+    let ui_state = load_ui_state(&app_root);
+    set_lang_mode(ui_state.lang_mode);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("zapret-lite")
-        .with_inner_size([920.0, 660.0])
-        .with_min_inner_size([640.0, 440.0]);
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../app_icon.png")) {
+        .with_inner_size([ui_state.width, ui_state.height])
+        .with_min_inner_size([MIN_WIDTH, MIN_HEIGHT])
+        .with_maximized(ui_state.maximized);
+    if let (Some(x), Some(y)) = (ui_state.x, ui_state.y) {
+        viewport = viewport.with_position([x, y]);
+    }
+    let initial_palette = Palette::for_mode(ui_state.theme_mode);
+    if let Some(icon) = window_icon_for_palette(initial_palette.is_dark) {
         viewport = viewport.with_icon(icon);
     }
 
@@ -3808,55 +1365,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "zapret-lite",
         options,
-        Box::new(|cc| Ok(Box::new(ZapretApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(ZapretApp::new(cc, app_root, ui_state)))),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_release_notes_strips_markdown_and_extracts_links() {
-        let md = "\
-# zapret-lite v1.9.0-beta.2-lite
-
-Вторая бета-версия: добавлена проверка `YouTubeThrottle`.
-
-## Что нового
-
-- В таблице появилась строка `YouTube GGC (googlevideo)`.
-- Запустите **от имени администратора**.
-
----
-
-> **AI-Assisted / Vibe-Coded Project**
-> Ссылки: [zapret2-gui](https://github.com/mqclass/zapret2-gui) · [zapret2](https://github.com/bol-van/zapret2)
-";
-        let blocks = parse_release_notes(md, "v1.9.0-beta.2-lite");
-        // Duplicate H1 matching latest_tag is skipped
-        assert!(matches!(blocks[0], MdBlock::Paragraph(_)));
-        assert!(blocks
-            .iter()
-            .any(|b| matches!(b, MdBlock::Heading { level: 2, text } if text == "Что нового")));
-        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Separator)));
-        assert_eq!(
-            blocks
-                .iter()
-                .filter(|b| matches!(b, MdBlock::Bullet(_)))
-                .count(),
-            2
-        );
-        let quote = blocks.iter().find_map(|b| match b {
-            MdBlock::Quote(lines) => Some(lines),
-            _ => None,
-        });
-        let quote = quote.expect("quote block expected");
-        assert_eq!(quote.len(), 2);
-        assert!(quote[1].iter().any(|s| matches!(
-            s,
-            MdSpan::Link { label, url }
-                if label == "zapret2-gui" && url == "https://github.com/mqclass/zapret2-gui"
-        )));
-    }
 }

@@ -3,3 +3,6 @@
 2 ICON "tray_on.ico"
 3 ICON "tray_off.ico"
 4 ICON "tray_warn.ico"
+5 ICON "tray_on_light.ico"
+6 ICON "tray_off_light.ico"
+7 ICON "tray_warn_light.ico"

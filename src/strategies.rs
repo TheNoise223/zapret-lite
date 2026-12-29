@@ -48,7 +48,7 @@ pub enum StrategySource {
 impl StrategySource {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Builtin => "Встроенные",
+            Self::Builtin => crate::i18n::tr("Встроенные", "Built-in"),
             Self::FlowsealV1 => "Flowseal v1",
             Self::FlowsealV2 => "Flowseal v2",
             Self::Kinlay0 => "kinlay0",
@@ -103,42 +103,66 @@ pub fn builtin_strategies() -> Vec<StrategyMeta> {
         StrategyMeta {
             id: "flowseal-alt".into(),
             name: "Flowseal ALT (fakedsplit)".into(),
-            description: "Основной рабочий пресет (активен в текущем конфиге zapret2).".into(),
+            description: crate::i18n::tr(
+                "Основной рабочий пресет (активен в текущем конфиге zapret2).",
+                "Primary working preset (active in the default zapret2 config).",
+            )
+            .into(),
             engine: EngineKind::Winws,
             source: StrategySource::Builtin,
         },
         StrategyMeta {
             id: "flowseal-alt11".into(),
             name: "Flowseal ALT11 (seqovl=681)".into(),
-            description: "Усиленный вариант для YouTube 4K и Discord (repeats=11).".into(),
+            description: crate::i18n::tr(
+                "Усиленный вариант для YouTube 4K и Discord (repeats=11).",
+                "Stronger variant for YouTube 4K and Discord (repeats=11).",
+            )
+            .into(),
             engine: EngineKind::Winws,
             source: StrategySource::Builtin,
         },
         StrategyMeta {
             id: "flowseal-general".into(),
             name: "Flowseal General (multisplit)".into(),
-            description: "Мягкий режим без фейковых пакетов.".into(),
+            description: crate::i18n::tr(
+                "Мягкий режим без фейковых пакетов.",
+                "Gentle mode without fake packets.",
+            )
+            .into(),
             engine: EngineKind::Winws,
             source: StrategySource::Builtin,
         },
         StrategyMeta {
             id: "flowseal-fake-tls-auto".into(),
             name: "Flowseal Fake TLS Auto".into(),
-            description: "badseq + fake ClientHello (часто хорошо подходит для игр).".into(),
+            description: crate::i18n::tr(
+                "badseq + fake ClientHello (часто хорошо подходит для игр).",
+                "badseq + fake ClientHello (often works well for games).",
+            )
+            .into(),
             engine: EngineKind::Winws,
             source: StrategySource::Builtin,
         },
         StrategyMeta {
             id: "flowseal-simple-fake".into(),
             name: "Flowseal Simple Fake".into(),
-            description: "Упрощённый пресет с hostfakesplit для Google.".into(),
+            description: crate::i18n::tr(
+                "Упрощённый пресет с hostfakesplit для Google.",
+                "Simplified preset with hostfakesplit for Google.",
+            )
+            .into(),
             engine: EngineKind::Winws,
             source: StrategySource::Builtin,
         },
         StrategyMeta {
             id: "zapret2-ru-ultimate".into(),
             name: "zapret2 RU Ultimate (Lua)".into(),
-            description: "Флагманский профиль на ядре winws2 с Lua-десинхронизацией.".into(),
+            description: crate::i18n::tr(
+                "Флагманский профиль на ядре winws2 с Lua-десинхронизацией.",
+                "Flagship winws2 profile with Lua desynchronization.",
+            )
+            .into(),
             engine: EngineKind::Winws2,
             source: StrategySource::Builtin,
         },
@@ -195,8 +219,32 @@ pub fn all_strategies(root: &Path) -> Vec<StrategyMeta> {
     out
 }
 
+/// Counts total unique strategies (built-in + cached registry) without cloning entries.
+pub fn count(root: &Path) -> usize {
+    let builtins = builtin_strategies();
+    with_registry(root, |reg| {
+        let extra = reg
+            .entries
+            .iter()
+            .filter(|e| !builtins.iter().any(|b| b.id == e.id))
+            .count();
+        builtins.len() + extra
+    })
+}
+
 pub fn find_in(root: &Path, id: &str) -> Option<StrategyMeta> {
-    all_strategies(root).into_iter().find(|s| s.id == id)
+    if let Some(m) = builtin_strategies().into_iter().find(|s| s.id == id) {
+        return Some(m);
+    }
+    with_registry(root, |reg| {
+        reg.entries.iter().find(|e| e.id == id).map(|e| StrategyMeta {
+            id: e.id.clone(),
+            name: e.name.clone(),
+            description: e.description.clone(),
+            engine: e.engine,
+            source: e.source,
+        })
+    })
 }
 
 /// Curated fast subset for watchdog auto-healing and quick auto-tune (~8 candidates).
@@ -1594,5 +1642,20 @@ mod tests {
                 meta.id
             );
         }
+    }
+
+    #[test]
+    fn count_and_find_in_match_all_strategies() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let all = all_strategies(&root);
+        assert_eq!(count(&root), all.len());
+        for sample in [all.first(), all.get(all.len() / 2), all.last()] {
+            if let Some(meta) = sample {
+                let found = find_in(&root, &meta.id).expect("find_in must find strategy");
+                assert_eq!(found.id, meta.id);
+                assert_eq!(found.engine, meta.engine);
+            }
+        }
+        assert!(find_in(&root, "non-existent-strategy-id-xyz").is_none());
     }
 }

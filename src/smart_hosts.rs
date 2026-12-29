@@ -178,7 +178,7 @@ fn fetch_source(url: &str) -> Result<Vec<(String, String)>, String> {
     let agent = build_http_agent(5);
     let resp = agent
         .get(url)
-        .set("User-Agent", "zapret-lite/1.7.0")
+        .set("User-Agent", concat!("zapret-lite/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| format!("{e}"))?;
     let mut buf = String::new();
@@ -482,7 +482,7 @@ pub fn detect_external_hosts_conflicts(
             };
             if normalized_watched
                 .iter()
-                .any(|w| dom == *w || dom.ends_with(&format!(".{w}")))
+                .any(|w| crate::lists::is_same_or_subdomain(&dom, w))
             {
                 let item = format!("{ip_str} {dom}");
                 if seen.insert(item.clone()) {
@@ -514,9 +514,15 @@ pub fn format_proxy_youtube_throttle_warning(
     if !youtube_throttle_enabled || !proxy_enable || server.is_empty() {
         return None;
     }
-    Some(format!(
-        "Включён системный прокси ({server}): приложения, работающие через него, могут обходить hosts-блокировку YouTubeThrottle (127.0.0.2)."
-    ))
+    Some(if crate::i18n::is_en() {
+        format!(
+            "System proxy is enabled ({server}): apps routed through it may bypass YouTubeThrottle hosts blocking (127.0.0.2)."
+        )
+    } else {
+        format!(
+            "Включён системный прокси ({server}): приложения, работающие через него, могут обходить hosts-блокировку YouTubeThrottle (127.0.0.2)."
+        )
+    })
 }
 
 #[cfg(windows)]
@@ -542,10 +548,21 @@ fn read_hkcu_internet_settings_proxy() -> Option<(bool, String)> {
         ) -> i32;
     }
 
-    let subkey = crate::win32::to_wide_null(
-        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-    );
-    let enable_name = crate::win32::to_wide_null("ProxyEnable");
+    let subkey: &[u16] = &[
+        b'S' as u16, b'o' as u16, b'f' as u16, b't' as u16, b'w' as u16, b'a' as u16, b'r' as u16,
+        b'e' as u16, b'\\' as u16, b'M' as u16, b'i' as u16, b'c' as u16, b'r' as u16, b'o' as u16,
+        b's' as u16, b'o' as u16, b'f' as u16, b't' as u16, b'\\' as u16, b'W' as u16, b'i' as u16,
+        b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16, b's' as u16, b'\\' as u16, b'C' as u16,
+        b'u' as u16, b'r' as u16, b'r' as u16, b'e' as u16, b'n' as u16, b't' as u16, b'V' as u16,
+        b'e' as u16, b'r' as u16, b's' as u16, b'i' as u16, b'o' as u16, b'n' as u16, b'\\' as u16,
+        b'I' as u16, b'n' as u16, b't' as u16, b'e' as u16, b'r' as u16, b'n' as u16, b'e' as u16,
+        b't' as u16, b' ' as u16, b'S' as u16, b'e' as u16, b't' as u16, b't' as u16, b'i' as u16,
+        b'n' as u16, b'g' as u16, b's' as u16, 0,
+    ];
+    let enable_name: &[u16] = &[
+        b'P' as u16, b'r' as u16, b'o' as u16, b'x' as u16, b'y' as u16, b'E' as u16, b'n' as u16,
+        b'a' as u16, b'b' as u16, b'l' as u16, b'e' as u16, 0,
+    ];
     let mut enable_val: u32 = 0;
     let mut enable_size: u32 = std::mem::size_of::<u32>() as u32;
     let st = unsafe {
@@ -563,8 +580,11 @@ fn read_hkcu_internet_settings_proxy() -> Option<(bool, String)> {
         return Some((false, String::new()));
     }
 
-    let server_name = crate::win32::to_wide_null("ProxyServer");
-    let mut buf = vec![0u16; 260];
+    let server_name: &[u16] = &[
+        b'P' as u16, b'r' as u16, b'o' as u16, b'x' as u16, b'y' as u16, b'S' as u16, b'e' as u16,
+        b'r' as u16, b'v' as u16, b'e' as u16, b'r' as u16, 0,
+    ];
+    let mut buf = [0u16; 260];
     let mut buf_bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
     let st2 = unsafe {
         RegGetValueW(
@@ -620,7 +640,7 @@ pub fn filter_hosts_entries(
     for (ip, dom) in entries {
         let excluded = normalized_excl
             .iter()
-            .any(|ex| dom == *ex || dom.ends_with(&format!(".{ex}")));
+            .any(|ex| crate::lists::is_same_or_subdomain(&dom, ex));
         if excluded {
             filtered += 1;
         } else {
@@ -633,14 +653,108 @@ pub fn filter_hosts_entries(
 fn mark_youtube_apply_error(st: &mut SmartHostsState, err: &str) {
     st.youtube_throttle_active = false;
     st.youtube_blocked_count = 0;
-    st.youtube_status_text = format!("Ошибка hosts: {err}");
+    st.youtube_status_text = if crate::i18n::is_en() {
+        format!("hosts error: {err}")
+    } else {
+        format!("Ошибка hosts: {err}")
+    };
 }
 
 fn annotate_unmanaged_youtube(st: &mut SmartHostsState, enabled: bool, unmanaged_yt: usize) {
     if !enabled && unmanaged_yt > 0 {
-        st.youtube_status_text = format!(
-            "Выключен (внешних записей googlevideo в hosts: {unmanaged_yt})"
-        );
+        st.youtube_status_text = if crate::i18n::is_en() {
+            format!("Disabled (external googlevideo entries in hosts: {unmanaged_yt})")
+        } else {
+            format!("Выключен (внешних записей googlevideo в hosts: {unmanaged_yt})")
+        };
+    }
+}
+
+pub fn is_hosts_error_status(s: &str) -> bool {
+    s.starts_with("Ошибка") || s.starts_with("hosts error")
+}
+
+pub fn is_disabled_status(s: &str) -> bool {
+    s.starts_with("Выключен") || s.starts_with("Disabled")
+}
+
+fn format_smart_hosts_active(st: &SmartHostsState) -> String {
+    let en = crate::i18n::is_en();
+    let src_label = match (st.malw_ok, st.geohide_ok) {
+        (true, true) => "MALW.link + GeoHide",
+        (true, false) => "MALW.link",
+        (false, true) => "GeoHide",
+        (false, false) => {
+            if en {
+                "none"
+            } else {
+                "нет"
+            }
+        }
+    };
+    if st.filtered_count > 0 {
+        if en {
+            format!(
+                "Active ({src_label}, {} entries, {} excluded)",
+                st.entries_count, st.filtered_count
+            )
+        } else {
+            format!(
+                "Активен ({src_label}, {} записей, исключено {})",
+                st.entries_count, st.filtered_count
+            )
+        }
+    } else if en {
+        format!("Active ({src_label}, {} entries)", st.entries_count)
+    } else {
+        format!("Активен ({src_label}, {} записей)", st.entries_count)
+    }
+}
+
+/// Re-renders cached status text in the active language without hitting network or disk.
+pub fn localize_state(st: &mut SmartHostsState, smart_hosts_enabled: bool, youtube_enabled: bool) {
+    let en = crate::i18n::is_en();
+    if !is_hosts_error_status(&st.status_text) {
+        if !smart_hosts_enabled {
+            st.status_text = crate::i18n::tr("Отключён пользователем", "Disabled by user").to_string();
+        } else if st.active && st.entries_count > 0 {
+            st.status_text = format_smart_hosts_active(st);
+        } else if st.last_check_epoch > 0 && should_disable_smart_hosts(now_epoch(), st.last_any_ok_epoch) {
+            st.status_text = crate::i18n::tr(
+                "Отключён (источники недоступны >3 дн.)",
+                "Disabled (sources unreachable >3d)",
+            )
+            .to_string();
+        } else if st.last_check_epoch > 0 && !st.malw_ok && !st.geohide_ok {
+            st.status_text = crate::i18n::tr(
+                "Источники временно недоступны (кэш)",
+                "Sources temporarily unreachable (cached)",
+            )
+            .to_string();
+        } else {
+            st.status_text = crate::i18n::tr("Ожидает проверки", "Waiting for check").to_string();
+        }
+    }
+
+    if !is_hosts_error_status(&st.youtube_status_text) {
+        if !youtube_enabled {
+            st.youtube_status_text = crate::i18n::tr("Выключен", "Disabled").to_string();
+        } else if st.youtube_throttle_active && st.youtube_blocked_count > 0 {
+            st.youtube_status_text = if en {
+                format!("Active ({} nodes → 127.0.0.2)", st.youtube_blocked_count)
+            } else {
+                format!("Активен ({} нод → 127.0.0.2)", st.youtube_blocked_count)
+            };
+        } else if st.last_check_epoch > 0 {
+            st.youtube_status_text = crate::i18n::tr(
+                "Включён (0 валидных нод в списке)",
+                "Enabled (0 valid nodes in list)",
+            )
+            .to_string();
+        } else {
+            st.youtube_status_text =
+                crate::i18n::tr("Включён (применяется)", "Enabled (applying)").to_string();
+        }
     }
 }
 
@@ -662,14 +776,18 @@ pub fn refresh_all(
         st.active = false;
         st.entries_count = 0;
         st.filtered_count = 0;
-        st.status_text = "Отключён пользователем".to_string();
+        st.status_text = crate::i18n::tr("Отключён пользователем", "Disabled by user").to_string();
         let yt_section = build_youtube_section(root, youtube_throttle_enabled, &mut st);
         match apply_hosts_sections(None, yt_section.as_deref()) {
             Ok(unmanaged_yt) => {
                 annotate_unmanaged_youtube(&mut st, youtube_throttle_enabled, unmanaged_yt);
             }
             Err(err) => {
-                st.status_text = format!("Ошибка hosts: {err}");
+                st.status_text = if crate::i18n::is_en() {
+                    format!("hosts error: {err}")
+                } else {
+                    format!("Ошибка hosts: {err}")
+                };
                 mark_youtube_apply_error(&mut st, &err);
             }
         }
@@ -710,20 +828,7 @@ pub fn refresh_all(
         st.active = !merged.is_empty();
         st.entries_count = merged.len();
         st.filtered_count = filtered_count;
-        let src_label = match (st.malw_ok, st.geohide_ok) {
-            (true, true) => "MALW.link + GeoHide",
-            (true, false) => "MALW.link",
-            (false, true) => "GeoHide",
-            (false, false) => "нет",
-        };
-        st.status_text = if filtered_count > 0 {
-            format!(
-                "Активен ({src_label}, {} записей, исключено {})",
-                st.entries_count, filtered_count
-            )
-        } else {
-            format!("Активен ({src_label}, {} записей)", st.entries_count)
-        };
+        st.status_text = format_smart_hosts_active(&st);
         if merged.is_empty() {
             None
         } else {
@@ -733,10 +838,18 @@ pub fn refresh_all(
         st.active = false;
         st.entries_count = 0;
         st.filtered_count = 0;
-        st.status_text = "Отключён (источники недоступны >3 дн.)".to_string();
+        st.status_text = crate::i18n::tr(
+            "Отключён (источники недоступны >3 дн.)",
+            "Disabled (sources unreachable >3d)",
+        )
+        .to_string();
         None
     } else {
-        st.status_text = "Источники временно недоступны (кэш)".to_string();
+        st.status_text = crate::i18n::tr(
+            "Источники временно недоступны (кэш)",
+            "Sources temporarily unreachable (cached)",
+        )
+        .to_string();
         // Keep existing SmartHosts section until 3-day threshold expires, while applying YouTubeThrottle.
         let yt_section = build_youtube_section(root, youtube_throttle_enabled, &mut st);
         match apply_youtube_section_only(yt_section.as_deref()) {
@@ -758,7 +871,11 @@ pub fn refresh_all(
             annotate_unmanaged_youtube(&mut st, youtube_throttle_enabled, unmanaged_yt);
         }
         Err(err) => {
-            st.status_text = format!("Ошибка hosts: {err}");
+            st.status_text = if crate::i18n::is_en() {
+                format!("hosts error: {err}")
+            } else {
+                format!("Ошибка hosts: {err}")
+            };
             mark_youtube_apply_error(&mut st, &err);
         }
     }
@@ -775,17 +892,25 @@ fn build_youtube_section(
     if !enabled {
         st.youtube_throttle_active = false;
         st.youtube_blocked_count = 0;
-        st.youtube_status_text = "Выключен".to_string();
+        st.youtube_status_text = crate::i18n::tr("Выключен", "Disabled").to_string();
         return None;
     }
     let nodes = load_youtube_bad_nodes(root);
     st.youtube_throttle_active = !nodes.is_empty();
     st.youtube_blocked_count = nodes.len();
     if nodes.is_empty() {
-        st.youtube_status_text = "Включён (0 валидных нод в списке)".to_string();
+        st.youtube_status_text = crate::i18n::tr(
+            "Включён (0 валидных нод в списке)",
+            "Enabled (0 valid nodes in list)",
+        )
+        .to_string();
         None
     } else {
-        st.youtube_status_text = format!("Активен ({} нод → 127.0.0.2)", nodes.len());
+        st.youtube_status_text = if crate::i18n::is_en() {
+            format!("Active ({} nodes → 127.0.0.2)", nodes.len())
+        } else {
+            format!("Активен ({} нод → 127.0.0.2)", nodes.len())
+        };
         let lines: Vec<String> = nodes.into_iter().map(|n| format!("127.0.0.2 {n}")).collect();
         Some(lines.join("\r\n"))
     }

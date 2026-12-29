@@ -27,7 +27,7 @@ use std::ffi::{c_void, CString};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -425,6 +425,63 @@ struct SocketTable {
     pid_cache: HashMap<u32, (bool, Instant)>,
 }
 
+struct IpHelperApi {
+    get_tcp: FnGetExtendedTcpTable,
+    get_udp: FnGetExtendedUdpTable,
+}
+
+fn iphelper_api() -> Result<&'static IpHelperApi, String> {
+    static API: OnceLock<Result<IpHelperApi, String>> = OnceLock::new();
+    API.get_or_init(|| {
+        let wide: Vec<u16> = "iphlpapi.dll\0".encode_utf16().collect();
+        let m = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }
+            .map_err(|e| format!("LoadLibraryW(iphlpapi.dll): {e}"))?;
+        let get_tcp: FnGetExtendedTcpTable = unsafe {
+            let c = CString::new("GetExtendedTcpTable").unwrap();
+            let p = GetProcAddress(m, PCSTR(c.as_ptr() as *const u8))
+                .ok_or_else(|| "GetExtendedTcpTable missing".to_string())?;
+            std::mem::transmute(p)
+        };
+        let get_udp: FnGetExtendedUdpTable = unsafe {
+            let c = CString::new("GetExtendedUdpTable").unwrap();
+            let p = GetProcAddress(m, PCSTR(c.as_ptr() as *const u8))
+                .ok_or_else(|| "GetExtendedUdpTable missing".to_string())?;
+            std::mem::transmute(p)
+        };
+        Ok(IpHelperApi { get_tcp, get_udp })
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+fn cached_or_resolve_pid_selected(table: &RwLock<SocketTable>, pid: u32) -> bool {
+    if pid <= 4 {
+        return false;
+    }
+    let now = Instant::now();
+    if let Ok(g) = table.read() {
+        if let Some(&(sel, ts)) = g.pid_cache.get(&pid) {
+            if now.duration_since(ts) < Duration::from_secs(60) {
+                return sel;
+            }
+        }
+    }
+    let path = get_process_full_path(pid);
+    if let Ok(mut g) = table.write() {
+        let sel = path
+            .as_deref()
+            .map(|p| g.selected.matches(p))
+            .unwrap_or(false);
+        if g.pid_cache.len() > 1024 {
+            g.pid_cache
+                .retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(60));
+        }
+        g.pid_cache.insert(pid, (sel, now));
+        return sel;
+    }
+    false
+}
+
 impl SocketTable {
     fn new(selected: SelectedApps) -> Self {
         Self {
@@ -456,7 +513,14 @@ impl SocketTable {
         sel
     }
 
-    fn upsert(&mut self, tuple: Option<FiveTuple>, proto: u8, lport: u16, pid: u32) {
+    fn upsert_with_selected(
+        &mut self,
+        tuple: Option<FiveTuple>,
+        proto: u8,
+        lport: u16,
+        pid: u32,
+        selected: bool,
+    ) {
         let now = Instant::now();
         // Never allow kernel-reinjected flow events (PID 0/4) to overwrite a real user PID (>4).
         if pid <= 4 {
@@ -470,7 +534,6 @@ impl SocketTable {
             }
         }
 
-        let selected = self.is_pid_selected(pid);
         let entry = SockEntry {
             pid,
             selected,
@@ -510,6 +573,15 @@ impl SocketTable {
         }
     }
 
+    fn upsert(&mut self, tuple: Option<FiveTuple>, proto: u8, lport: u16, pid: u32) {
+        let selected = if pid <= 4 {
+            false
+        } else {
+            self.is_pid_selected(pid)
+        };
+        self.upsert_with_selected(tuple, proto, lport, pid, selected);
+    }
+
     fn remove(&mut self, tuple: Option<FiveTuple>, pid: u32) {
         if pid <= 4 {
             return;
@@ -517,7 +589,17 @@ impl SocketTable {
         if let Some(t) = tuple {
             self.by_tuple.remove(&t);
         }
-        self.pid_cache.remove(&pid);
+        // Keep pid_cache TTL-based so closing one socket of a multi-socket app does not
+        // force repeated OpenProcess + QueryFullProcessImageNameW syscalls.
+    }
+
+    fn prune_stale(&mut self, now: Instant) {
+        self.by_tuple
+            .retain(|_, v| now.duration_since(v.touched) < ENTRY_TTL);
+        self.by_local
+            .retain(|_, v| now.duration_since(v.touched) < ENTRY_TTL);
+        self.pid_cache
+            .retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(60));
     }
 
     fn lookup_selected(&self, tuple: &FiveTuple) -> Option<bool> {
@@ -533,21 +615,9 @@ impl SocketTable {
     }
 
     fn seed_from_iphelper(&mut self) -> Result<(usize, usize), String> {
-        let wide: Vec<u16> = "iphlpapi.dll\0".encode_utf16().collect();
-        let m = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }
-            .map_err(|e| format!("LoadLibraryW(iphlpapi.dll): {e}"))?;
-        let get_tcp: FnGetExtendedTcpTable = unsafe {
-            let c = CString::new("GetExtendedTcpTable").unwrap();
-            let p = GetProcAddress(m, PCSTR(c.as_ptr() as *const u8))
-                .ok_or("GetExtendedTcpTable missing")?;
-            std::mem::transmute(p)
-        };
-        let get_udp: FnGetExtendedUdpTable = unsafe {
-            let c = CString::new("GetExtendedUdpTable").unwrap();
-            let p = GetProcAddress(m, PCSTR(c.as_ptr() as *const u8))
-                .ok_or("GetExtendedUdpTable missing")?;
-            std::mem::transmute(p)
-        };
+        let api = iphelper_api()?;
+        let get_tcp = api.get_tcp;
+        let get_udp = api.get_udp;
 
         let mut tcp_count = 0usize;
         let mut udp_count = 0usize;
@@ -850,14 +920,16 @@ pub struct AppSplitController {
     active: Option<ActiveGate>,
     status_text: String,
     mode: AppSplitMode,
+    apps_count: usize,
 }
 
 impl Default for AppSplitController {
     fn default() -> Self {
         Self {
             active: None,
-            status_text: "Выкл (все программы)".to_string(),
+            status_text: crate::i18n::tr("Выкл (все программы)", "Off (all apps)").to_string(),
             mode: AppSplitMode::All,
+            apps_count: 0,
         }
     }
 }
@@ -868,18 +940,70 @@ impl AppSplitController {
     }
 
     pub fn status(&self) -> (bool, String) {
-        (self.active.is_some(), self.status_text.clone())
+        let active = self.active.is_some();
+        let text = Self::format_status(active, self.mode, self.apps_count);
+        (active, text)
+    }
+
+    fn format_status(active: bool, mode: AppSplitMode, apps_count: usize) -> String {
+        let en = crate::i18n::is_en();
+        if !active {
+            return match mode {
+                AppSplitMode::All => crate::i18n::tr("Выкл (все программы)", "Off (all apps)").to_string(),
+                AppSplitMode::ExcludeSelected if apps_count == 0 => crate::i18n::tr(
+                    "Кроме выбранных (список пуст — фильтр не требуется)",
+                    "Exclude selected (empty list — no filter needed)",
+                )
+                .to_string(),
+                AppSplitMode::OnlySelected if apps_count == 0 => crate::i18n::tr(
+                    "Только выбранные (список пуст — трафик идёт напрямую)",
+                    "Only selected (empty list — traffic goes direct)",
+                )
+                .to_string(),
+                AppSplitMode::ExcludeSelected => crate::i18n::tr(
+                    "Остановлен (кроме выбранных)",
+                    "Stopped (exclude selected)",
+                )
+                .to_string(),
+                AppSplitMode::OnlySelected => crate::i18n::tr(
+                    "Остановлен (только выбранные)",
+                    "Stopped (only selected)",
+                )
+                .to_string(),
+            };
+        }
+        match mode {
+            AppSplitMode::ExcludeSelected => {
+                if en {
+                    format!("Active: exclude selected ({apps_count} apps)")
+                } else {
+                    format!("Активен: кроме выбранных ({apps_count} прогр.)")
+                }
+            }
+            AppSplitMode::OnlySelected => {
+                if apps_count == 0 {
+                    crate::i18n::tr(
+                        "Активен: только выбранные (0 прогр. — весь трафик мимо)",
+                        "Active: only selected (0 apps — all traffic bypassed)",
+                    )
+                    .to_string()
+                } else if en {
+                    format!("Active: only selected ({apps_count} apps)")
+                } else {
+                    format!("Активен: только выбранные ({apps_count} прогр.)")
+                }
+            }
+            AppSplitMode::All => {
+                crate::i18n::tr("Выкл (все программы)", "Off (all apps)").to_string()
+            }
+        }
     }
 
     pub fn stop(&mut self) {
         if let Some(mut g) = self.active.take() {
             g.shutdown();
         }
-        self.status_text = match self.mode {
-            AppSplitMode::All => "Выкл (все программы)".to_string(),
-            AppSplitMode::ExcludeSelected => "Остановлен (кроме выбранных)".to_string(),
-            AppSplitMode::OnlySelected => "Остановлен (только выбранные)".to_string(),
-        };
+        self.status_text = Self::format_status(false, self.mode, self.apps_count);
     }
 
     pub fn start(
@@ -891,15 +1015,19 @@ impl AppSplitController {
     ) -> Result<(), String> {
         self.stop();
         self.mode = mode;
+        self.apps_count = apps.len();
 
         if mode == AppSplitMode::All {
-            self.status_text = "Выкл (все программы)".to_string();
+            self.status_text = Self::format_status(false, mode, 0);
             return Ok(());
         }
 
         let selected = SelectedApps::from_list(apps);
-        if mode == AppSplitMode::ExcludeSelected && selected.is_empty() {
-            self.status_text = "Кроме выбранных (список пуст — фильтр не требуется)".to_string();
+        if (mode == AppSplitMode::ExcludeSelected || mode == AppSplitMode::OnlySelected)
+            && selected.is_empty()
+        {
+            self.apps_count = 0;
+            self.status_text = Self::format_status(false, mode, 0);
             return Ok(());
         }
 
@@ -921,7 +1049,7 @@ impl AppSplitController {
             .map_err(|e| format!("AppSplit WinDivertOpen(SOCKET): код {e}"))?;
 
         let h_flow = match api.open_handle(
-            "true",
+            "!loopback and (tcp or udp)",
             WINDIVERT_LAYER_FLOW,
             0,
             WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY,
@@ -966,49 +1094,67 @@ impl AppSplitController {
         let stop = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::with_capacity(3);
 
-        for handle in [h_sock, h_flow] {
+        for (idx, handle) in [h_sock, h_flow].into_iter().enumerate() {
             let api_c = Arc::clone(&api);
             let tab_c = Arc::clone(&table);
             let stop_c = Arc::clone(&stop);
-            threads.push(std::thread::spawn(move || {
-                let mut addr = WinDivertAddress::default();
-                while !stop_c.load(Ordering::Relaxed) {
-                    let mut rlen = 0u32;
-                    let ok = unsafe {
-                        (api_c.recv)(handle, std::ptr::null_mut(), 0, &mut rlen, &mut addr)
-                    };
-                    if ok == 0 {
-                        break;
-                    }
-                    let ev = addr.event();
-                    let ipv6 = addr.ipv6();
-                    let (pid, lraw, rraw, lport, rport, proto) = addr.socket_or_flow_info();
-                    if proto != 6 && proto != 17 {
-                        continue;
-                    }
-                    let tuple = (rport != 0).then(|| FiveTuple {
-                        proto,
-                        local_ip: windivert_ip_to_std(lraw, ipv6),
-                        local_port: lport,
-                        remote_ip: windivert_ip_to_std(rraw, ipv6),
-                        remote_port: rport,
-                    });
-                    if let Ok(mut g) = tab_c.write() {
+            let th_name = if idx == 0 {
+                "app-split-sock"
+            } else {
+                "app-split-flow"
+            };
+            let handle_th = std::thread::Builder::new()
+                .name(th_name.to_string())
+                .spawn(move || {
+                    let mut addr = WinDivertAddress::default();
+                    let mut last_prune = Instant::now();
+                    while !stop_c.load(Ordering::Relaxed) {
+                        let mut rlen = 0u32;
+                        let ok = unsafe {
+                            (api_c.recv)(handle, std::ptr::null_mut(), 0, &mut rlen, &mut addr)
+                        };
+                        if ok == 0 {
+                            break;
+                        }
+                        let ev = addr.event();
+                        let ipv6 = addr.ipv6();
+                        let (pid, lraw, rraw, lport, rport, proto) = addr.socket_or_flow_info();
+                        if proto != 6 && proto != 17 {
+                            continue;
+                        }
+                        let tuple = (rport != 0).then(|| FiveTuple {
+                            proto,
+                            local_ip: windivert_ip_to_std(lraw, ipv6),
+                            local_port: lport,
+                            remote_ip: windivert_ip_to_std(rraw, ipv6),
+                            remote_port: rport,
+                        });
                         match ev {
                             WINDIVERT_EVENT_SOCKET_BIND
                             | WINDIVERT_EVENT_SOCKET_CONNECT
                             | WINDIVERT_EVENT_SOCKET_ACCEPT
                             | WINDIVERT_EVENT_FLOW_ESTABLISHED => {
-                                g.upsert(tuple, proto, lport, pid);
+                                // Resolve PID path outside the write lock to avoid blocking packet forwarding.
+                                let selected = cached_or_resolve_pid_selected(&tab_c, pid);
+                                if let Ok(mut g) = tab_c.write() {
+                                    g.upsert_with_selected(tuple, proto, lport, pid, selected);
+                                    if last_prune.elapsed() >= Duration::from_secs(60) {
+                                        last_prune = Instant::now();
+                                        g.prune_stale(last_prune);
+                                    }
+                                }
                             }
                             WINDIVERT_EVENT_SOCKET_CLOSE | WINDIVERT_EVENT_FLOW_DELETED => {
-                                g.remove(tuple, pid);
+                                if let Ok(mut g) = tab_c.write() {
+                                    g.remove(tuple, pid);
+                                }
                             }
                             _ => {}
                         }
                     }
-                }
-            }));
+                })
+                .map_err(|e| format!("AppSplit spawn({th_name}): {e}"))?;
+            threads.push(handle_th);
         }
 
         // Network routing thread
@@ -1016,7 +1162,9 @@ impl AppSplitController {
             let api_c = Arc::clone(&api);
             let tab_c = Arc::clone(&table);
             let stop_c = Arc::clone(&stop);
-            threads.push(std::thread::spawn(move || {
+            let gate_th = std::thread::Builder::new()
+                .name("app-split-gate".to_string())
+                .spawn(move || {
                 let mut buf = vec![0u8; 65535];
                 let mut addr = WinDivertAddress::default();
                 while !stop_c.load(Ordering::Relaxed) {
@@ -1061,7 +1209,9 @@ impl AppSplitController {
                         );
                     }
                 }
-            }));
+            })
+            .map_err(|e| format!("AppSplit spawn(app-split-gate): {e}"))?;
+            threads.push(gate_th);
         }
 
         self.active = Some(ActiveGate {
@@ -1070,19 +1220,7 @@ impl AppSplitController {
             handles: vec![h_gate_recv, h_gate_bypass, h_sock, h_flow],
             threads,
         });
-        self.status_text = match mode {
-            AppSplitMode::ExcludeSelected => {
-                format!("Активен: кроме выбранных ({} прогр.)", apps.len())
-            }
-            AppSplitMode::OnlySelected => {
-                if apps.is_empty() {
-                    "Активен: только выбранные (0 прогр. — весь трафик мимо)".to_string()
-                } else {
-                    format!("Активен: только выбранные ({} прогр.)", apps.len())
-                }
-            }
-            AppSplitMode::All => "Выкл (все программы)".to_string(),
-        };
+        self.status_text = Self::format_status(true, mode, apps.len());
         Ok(())
     }
 }

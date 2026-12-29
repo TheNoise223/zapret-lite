@@ -31,6 +31,7 @@ struct RpcInner {
     cfg: RpcConfig,
     status: String,
     stop: bool,
+    thread_running: bool,
 }
 
 pub struct SpotifyRpcController {
@@ -46,19 +47,39 @@ impl SpotifyRpcController {
                 cfg: RpcConfig { enabled, client_id },
                 status: initial_status,
                 stop: false,
+                thread_running: false,
             }),
             cv: Condvar::new(),
         })
     }
 
-    pub fn update_config(&self, enabled: bool, client_id: String) {
-        let mut g = self.inner.lock().unwrap();
-        g.cfg.enabled = enabled;
-        g.cfg.client_id = client_id;
-        if !enabled || g.cfg.client_id.is_empty() {
-            g.status = compute_idle_status(enabled, &g.cfg.client_id);
-        }
+    /// Updates config and spawns the background thread lazily only when active.
+    pub fn update_config(self: &Arc<Self>, enabled: bool, client_id: String) {
+        let should_spawn = {
+            let mut g = self.inner.lock().unwrap();
+            g.cfg.enabled = enabled;
+            g.cfg.client_id = client_id;
+            if !enabled || g.cfg.client_id.is_empty() {
+                g.status = compute_idle_status(enabled, &g.cfg.client_id);
+                false
+            } else if !g.stop && !g.thread_running {
+                g.thread_running = true;
+                true
+            } else {
+                false
+            }
+        };
         self.cv.notify_all();
+        if should_spawn {
+            let ctrl = Arc::clone(self);
+            if std::thread::Builder::new()
+                .name("spotify-rpc".into())
+                .spawn(move || run_loop(ctrl))
+                .is_err()
+            {
+                self.inner.lock().unwrap().thread_running = false;
+            }
+        }
     }
 
     pub fn status(&self) -> String {
@@ -75,22 +96,37 @@ impl SpotifyRpcController {
         self.inner.lock().unwrap().status = status.into();
     }
 
+    /// Lazy spawn: only starts the COM/WinRT thread when `enabled && !client_id.is_empty()`.
     pub fn spawn(self: &Arc<Self>) {
-        let ctrl = Arc::clone(self);
-        std::thread::Builder::new()
-            .name("spotify-rpc".into())
-            .spawn(move || run_loop(ctrl))
-            .ok();
+        let should_spawn = {
+            let mut g = self.inner.lock().unwrap();
+            if g.stop || g.thread_running || !g.cfg.enabled || g.cfg.client_id.is_empty() {
+                false
+            } else {
+                g.thread_running = true;
+                true
+            }
+        };
+        if should_spawn {
+            let ctrl = Arc::clone(self);
+            if std::thread::Builder::new()
+                .name("spotify-rpc".into())
+                .spawn(move || run_loop(ctrl))
+                .is_err()
+            {
+                self.inner.lock().unwrap().thread_running = false;
+            }
+        }
     }
 }
 
 fn compute_idle_status(enabled: bool, client_id: &str) -> String {
     if !enabled {
-        "Выключен".to_string()
+        crate::i18n::tr("Выключен", "Disabled").to_string()
     } else if client_id.is_empty() {
-        "Не задан Application ID".to_string()
+        crate::i18n::tr("Не задан Application ID", "Application ID not set").to_string()
     } else {
-        "Запуск...".to_string()
+        crate::i18n::tr("Запуск...", "Starting...").to_string()
     }
 }
 
@@ -110,38 +146,29 @@ fn run_loop(ctrl: Arc<SpotifyRpcController>) {
         .user_agent("zapret-lite/0.1")
         .build();
 
+    #[cfg(windows)]
+    let mut smtc_manager: Option<
+        windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager,
+    > = None;
+
     loop {
         let (cfg, stop) = {
             let g = ctrl.inner.lock().unwrap();
             (g.cfg.clone(), g.stop)
         };
-        if stop {
+        if stop || !cfg.enabled || cfg.client_id.is_empty() {
             if let Some(mut dc) = discord.take() {
                 if has_active_presence {
                     let _ = dc.clear_activity(&mut nonce);
                 }
                 dc.close();
             }
+            if !stop {
+                ctrl.set_status(compute_idle_status(cfg.enabled, &cfg.client_id));
+            }
+            // Exit thread cleanly so disabling Spotify RPC frees COM/WinRT & OS thread completely.
+            ctrl.inner.lock().unwrap().thread_running = false;
             return;
-        }
-
-        if !cfg.enabled || cfg.client_id.is_empty() {
-            if let Some(mut dc) = discord.take() {
-                if has_active_presence {
-                    let _ = dc.clear_activity(&mut nonce);
-                }
-                dc.close();
-            }
-            active_client_id.clear();
-            last_sent_track = None;
-            has_active_presence = false;
-            ctrl.set_status(compute_idle_status(cfg.enabled, &cfg.client_id));
-
-            let g = ctrl.inner.lock().unwrap();
-            if !g.stop && (!g.cfg.enabled || g.cfg.client_id.is_empty()) {
-                drop(ctrl.cv.wait(g));
-            }
-            continue;
         }
 
         if active_client_id != cfg.client_id {
@@ -156,6 +183,9 @@ fn run_loop(ctrl: Arc<SpotifyRpcController>) {
             has_active_presence = false;
         }
 
+        #[cfg(windows)]
+        let track = read_spotify_track(&mut smtc_manager);
+        #[cfg(not(windows))]
         let track = read_spotify_track();
         match track {
             None => {
@@ -168,7 +198,7 @@ fn run_loop(ctrl: Arc<SpotifyRpcController>) {
                     has_active_presence = false;
                     last_sent_track = None;
                 }
-                ctrl.set_status("Ожидание трека Spotify");
+                ctrl.set_status(crate::i18n::tr("Ожидание трека Spotify", "Waiting for Spotify track"));
             }
             Some(tr) => {
                 if discord.is_none() {
@@ -178,7 +208,7 @@ fn run_loop(ctrl: Arc<SpotifyRpcController>) {
                             last_sent_track = None;
                         }
                         Err(_) => {
-                            ctrl.set_status("Ожидание Discord");
+                            ctrl.set_status(crate::i18n::tr("Ожидание Discord", "Waiting for Discord"));
                             wait_poll(&ctrl);
                             continue;
                         }
@@ -211,7 +241,13 @@ fn run_loop(ctrl: Arc<SpotifyRpcController>) {
                             has_active_presence = true;
                             last_sent_track = Some(key);
                             let label = if tr.artist.is_empty() {
-                                format!("Слушает: {}", tr.title)
+                                if crate::i18n::is_en() {
+                                    format!("Listening: {}", tr.title)
+                                } else {
+                                    format!("Слушает: {}", tr.title)
+                                }
+                            } else if crate::i18n::is_en() {
+                                format!("Listening: {} — {}", tr.artist, tr.title)
                             } else {
                                 format!("Слушает: {} — {}", tr.artist, tr.title)
                             };
@@ -221,7 +257,10 @@ fn run_loop(ctrl: Arc<SpotifyRpcController>) {
                             discord = None;
                             has_active_presence = false;
                             last_sent_track = None;
-                            ctrl.set_status("Переподключение к Discord...");
+                            ctrl.set_status(crate::i18n::tr(
+                                "Переподключение к Discord...",
+                                "Reconnecting to Discord...",
+                            ));
                         }
                     }
                 }
@@ -255,17 +294,29 @@ fn init_com_multithreaded() {
 }
 
 #[cfg(windows)]
-fn read_spotify_track() -> Option<SpotifyTrack> {
+fn read_spotify_track(
+    cached_manager: &mut Option<
+        windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager,
+    >,
+) -> Option<SpotifyTrack> {
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSessionManager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus,
     };
 
-    let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-        .ok()?
-        .get()
-        .ok()?;
-    let sessions = manager.GetSessions().ok()?;
+    if cached_manager.is_none() {
+        *cached_manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+            .ok()?
+            .get()
+            .ok();
+    }
+    let sessions = match cached_manager.as_ref()?.GetSessions() {
+        Ok(s) => s,
+        Err(_) => {
+            *cached_manager = None;
+            return None;
+        }
+    };
     let count = sessions.Size().ok()?;
 
     for i in 0..count {

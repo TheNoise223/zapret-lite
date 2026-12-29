@@ -1,5 +1,6 @@
 use crate::app_split::RunningAppInfo;
 use crate::config::Settings;
+use crate::i18n::LangMode;
 use crate::lists::ListMeta;
 use crate::probes::{DiagnosticsReport, StrategyProbeResult};
 use crate::strategies::StrategyMeta;
@@ -38,6 +39,7 @@ pub enum Request {
     ListRunningApps,
     RepairDriver,
     SetAutostart { enabled: bool },
+    SetLanguage { mode: LangMode },
     Shutdown,
 }
 
@@ -59,6 +61,8 @@ pub struct StatusPayload {
     pub last_error: Option<String>,
     pub last_probe: Option<DiagnosticsReport>,
     pub watchdog_status: String,
+    #[serde(default)]
+    pub spotify_rpc_available: bool,
     #[serde(default)]
     pub spotify_rpc_status: String,
     #[serde(default)]
@@ -125,7 +129,11 @@ pub fn send_request_timeout(req: &Request, wait_pipe: Duration) -> Result<Respon
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 }
-                return Err(format!("Служба zapret-lite-svc недоступна: {e}"));
+                return Err(if crate::i18n::is_en() {
+                    format!("zapret-lite-svc daemon unavailable: {e}")
+                } else {
+                    format!("Служба zapret-lite-svc недоступна: {e}")
+                });
             }
         }
     };
@@ -142,7 +150,7 @@ pub fn send_request_timeout(req: &Request, wait_pipe: Duration) -> Result<Respon
         .read_line(&mut resp_line)
         .map_err(|e| format!("read pipe: {e}"))?;
     if n == 0 {
-        return Err("Пустой ответ от службы".to_string());
+        return Err(crate::i18n::tr("Пустой ответ от службы", "Empty response from daemon").to_string());
     }
     serde_json::from_str::<Response>(resp_line.trim_start_matches('\u{FEFF}'))
         .map_err(|e| format!("parse response: {e}"))

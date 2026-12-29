@@ -4,9 +4,11 @@ use crate::exclusions;
 use crate::ipc::StatusPayload;
 use crate::lists;
 use crate::probes::{
-    pick_winner, run_canary_baseline, run_canary_probes, run_full_diagnostics, run_quick_health,
-    run_strategy_probe, DiagnosticsReport, ProbeMetric, ProbeStatus, StrategyProbeResult,
+    pick_winner, run_canary_baseline, run_canary_probes_with, run_full_diagnostics,
+    run_quick_health, run_strategy_probe_with, DiagnosticsReport, ProbeMetric, ProbeStatus,
+    StrategyProbeResult,
 };
+#[cfg(feature = "spotify-rpc")]
 use crate::spotify_rpc::SpotifyRpcController;
 use crate::strategies;
 use crate::strategy_sync::{sync_from_github, SyncReport};
@@ -48,6 +50,10 @@ struct Inner {
     shutting_down: bool,
     /// Monotonic counter incremented when watchdog settings change.
     watchdog_gen: u64,
+    autostart_enabled: bool,
+    smart_hosts_state: crate::smart_hosts::SmartHostsState,
+    proxy_warning: Option<String>,
+    proxy_warning_checked_at: Instant,
 }
 
 pub type NotifyCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
@@ -57,6 +63,7 @@ pub struct Supervisor {
     inner: Mutex<Inner>,
     watchdog_cv: Condvar,
     notify: Mutex<Option<NotifyCallback>>,
+    #[cfg(feature = "spotify-rpc")]
     spotify_rpc: Arc<SpotifyRpcController>,
     app_split: Mutex<AppSplitController>,
 }
@@ -65,9 +72,13 @@ impl Supervisor {
     pub fn new(root: PathBuf) -> Arc<Self> {
         let settings = load_settings(&root);
         let watchdog_status = if settings.watchdog_enabled {
-            format!("Ожидает (интервал {} мин)", settings.watchdog_interval_minutes)
+            if crate::i18n::is_en() {
+                format!("Waiting (interval {} min)", settings.watchdog_interval_minutes)
+            } else {
+                format!("Ожидает (интервал {} мин)", settings.watchdog_interval_minutes)
+            }
         } else {
-            "Выключен".to_string()
+            crate::i18n::tr("Выключен", "Disabled").to_string()
         };
         let mut logs = VecDeque::with_capacity(MAX_LOG_LINES);
         logs.push_back(format!(
@@ -77,6 +88,7 @@ impl Supervisor {
             settings.strategy_id
         ));
 
+        #[cfg(feature = "spotify-rpc")]
         let spotify_rpc = SpotifyRpcController::new(
             settings.spotify_rpc_enabled,
             settings.spotify_rpc_client_id.clone(),
@@ -101,7 +113,7 @@ impl Supervisor {
             }
         }
         // Perform read-only external hosts conflict scan so UI shows warnings immediately.
-        {
+        let smart_hosts_state = {
             let watched = exclusions::watched_hosts_conflict_domains(&settings);
             let conflicts = crate::smart_hosts::scan_external_hosts_conflicts(&watched);
             let mut sh_state = crate::smart_hosts::load_state(&root);
@@ -109,7 +121,16 @@ impl Supervisor {
                 sh_state.external_hosts_warnings = conflicts;
                 crate::smart_hosts::save_state(&root, &sh_state);
             }
-        }
+            crate::smart_hosts::localize_state(
+                &mut sh_state,
+                settings.smart_hosts_enabled,
+                settings.youtube_throttle_enabled,
+            );
+            sh_state
+        };
+        let autostart_enabled = is_autostart_enabled();
+        let proxy_warning =
+            crate::smart_hosts::detect_system_proxy_youtube_warning(settings.youtube_throttle_enabled);
 
         Arc::new(Self {
             root,
@@ -127,9 +148,14 @@ impl Supervisor {
                 auto_tune_current: None,
                 shutting_down: false,
                 watchdog_gen: 0,
+                autostart_enabled,
+                smart_hosts_state,
+                proxy_warning,
+                proxy_warning_checked_at: Instant::now(),
             }),
             watchdog_cv: Condvar::new(),
             notify: Mutex::new(None),
+            #[cfg(feature = "spotify-rpc")]
             spotify_rpc,
             app_split: Mutex::new(AppSplitController::default()),
         })
@@ -214,92 +240,156 @@ impl Supervisor {
         )
     }
 
+    pub fn set_autostart_cached(&self, enabled: bool) {
+        self.inner.lock().unwrap().autostart_enabled = enabled;
+    }
+
     pub fn status(&self) -> StatusPayload {
         let (daemon_ws_mb, daemon_priv_mb) = get_process_memory_mb(std::process::id());
-        let mut g = self.inner.lock().unwrap();
-        Self::refresh_exit_locked(&mut g);
-
-        let (running, pid, engine, uptime_secs, engine_ws_mb, engine_priv_mb) =
-            if let Some(eng) = &g.running {
-                let (ws, pm) = get_process_memory_mb(eng.pid);
-                (
-                    true,
-                    Some(eng.pid),
-                    eng.engine_label.clone(),
-                    eng.started_at.elapsed().as_secs(),
-                    ws,
-                    pm,
-                )
+        let (
+            running,
+            pid,
+            engine_opt,
+            uptime_secs,
+            settings,
+            autostart_enabled,
+            last_error,
+            last_probe,
+            watchdog_status,
+            sh,
+            proxy_warning_cached,
+            need_proxy_refresh,
+            auto_tune_running,
+            auto_tune_done,
+            auto_tune_total,
+            auto_tune_current,
+        ) = {
+            let mut g = self.inner.lock().unwrap();
+            Self::refresh_exit_locked(&mut g);
+            let (running, pid, eng_lbl, up) = if let Some(eng) = &g.running {
+                (true, Some(eng.pid), Some(eng.engine_label.clone()), eng.started_at.elapsed().as_secs())
             } else {
-                let fallback = strategies::find_in(&self.root, &g.settings.strategy_id)
-                    .map(|s| s.engine.label().to_string())
-                    .unwrap_or_else(|| "winws".to_string());
-                (false, None, fallback, 0, 0.0, 0.0)
+                (false, None, None, 0)
             };
+            let need_proxy = g.settings.youtube_throttle_enabled
+                && g.proxy_warning_checked_at.elapsed() >= Duration::from_secs(30);
+            (
+                running,
+                pid,
+                eng_lbl,
+                up,
+                g.settings.clone(),
+                g.autostart_enabled,
+                g.last_error.clone(),
+                g.last_probe.clone(),
+                g.watchdog_status.clone(),
+                g.smart_hosts_state.clone(),
+                g.proxy_warning.clone(),
+                need_proxy,
+                g.auto_tune_running,
+                g.auto_tune_done,
+                g.auto_tune_total,
+                g.auto_tune_current.clone(),
+            )
+        };
 
-        let strategies_count = strategies::all_strategies(&self.root).len();
-        let sh = crate::smart_hosts::load_state(&self.root);
+        // Perform all external OS / lock calls outside `self.inner.lock()`.
+        let (engine_ws_mb, engine_priv_mb) = match pid {
+            Some(p) => get_process_memory_mb(p),
+            None => (0.0, 0.0),
+        };
+        let engine = engine_opt.unwrap_or_else(|| {
+            strategies::find_in(&self.root, &settings.strategy_id)
+                .map(|s| s.engine.label().to_string())
+                .unwrap_or_else(|| "winws".to_string())
+        });
+        let strategies_count = strategies::count(&self.root);
         let (app_split_active, app_split_status) = self.app_split.lock().unwrap().status();
+        let windivert_running = is_service_running("WinDivert");
+        let system_proxy_warning = if !settings.youtube_throttle_enabled {
+            None
+        } else if need_proxy_refresh {
+            let warn = crate::smart_hosts::detect_system_proxy_youtube_warning(true);
+            let mut g = self.inner.lock().unwrap();
+            g.proxy_warning = warn.clone();
+            g.proxy_warning_checked_at = Instant::now();
+            warn
+        } else {
+            proxy_warning_cached
+        };
 
         StatusPayload {
             running,
             pid,
             engine,
-            strategy_id: g.settings.strategy_id.clone(),
+            strategy_id: settings.strategy_id.clone(),
             uptime_secs,
             engine_ws_mb,
             engine_priv_mb,
             daemon_ws_mb,
             daemon_priv_mb,
-            settings: g.settings.clone(),
-            autostart_enabled: is_autostart_enabled(),
+            autostart_enabled,
             elevated: is_elevated(),
-            windivert_running: is_service_running("WinDivert"),
-            last_error: g.last_error.clone(),
-            last_probe: g.last_probe.clone(),
-            watchdog_status: g.watchdog_status.clone(),
+            windivert_running,
+            last_error,
+            last_probe,
+            watchdog_status,
+            #[cfg(feature = "spotify-rpc")]
+            spotify_rpc_available: true,
+            #[cfg(not(feature = "spotify-rpc"))]
+            spotify_rpc_available: false,
+            #[cfg(feature = "spotify-rpc")]
             spotify_rpc_status: self.spotify_rpc.status(),
-            smart_hosts_active: sh.active && g.settings.smart_hosts_enabled,
-            smart_hosts_status: if !g.settings.smart_hosts_enabled {
+            #[cfg(not(feature = "spotify-rpc"))]
+            spotify_rpc_status: crate::i18n::tr(
+                "Не установлено (доступно в установщике)",
+                "Not installed (available in installer)",
+            )
+            .to_string(),
+            smart_hosts_active: sh.active && settings.smart_hosts_enabled,
+            smart_hosts_status: if !settings.smart_hosts_enabled {
                 if sh.status_text.is_empty() {
-                    "Отключён пользователем".to_string()
+                    crate::i18n::tr("Отключён пользователем", "Disabled by user").to_string()
                 } else {
                     sh.status_text.clone()
                 }
             } else if sh.status_text.is_empty() {
-                "Ожидает проверки".to_string()
+                crate::i18n::tr("Ожидает проверки", "Waiting for check").to_string()
             } else {
                 sh.status_text.clone()
             },
-            youtube_throttle_status: if !g.settings.youtube_throttle_enabled {
-                if sh.youtube_status_text.starts_with("Выключен") {
+            youtube_throttle_status: if !settings.youtube_throttle_enabled {
+                if crate::smart_hosts::is_disabled_status(&sh.youtube_status_text) {
                     sh.youtube_status_text.clone()
                 } else {
-                    "Выключен".to_string()
+                    crate::i18n::tr("Выключен", "Disabled").to_string()
                 }
             } else if sh.youtube_status_text.is_empty()
-                || sh.youtube_status_text.starts_with("Выключен")
+                || crate::smart_hosts::is_disabled_status(&sh.youtube_status_text)
             {
-                "Включён (применяется)".to_string()
+                crate::i18n::tr("Включён (применяется)", "Enabled (applying)").to_string()
             } else {
                 sh.youtube_status_text.clone()
             },
             external_hosts_warnings: sh.external_hosts_warnings,
-            system_proxy_warning: crate::smart_hosts::detect_system_proxy_youtube_warning(
-                g.settings.youtube_throttle_enabled,
-            ),
+            system_proxy_warning,
             app_split_active,
             app_split_status,
-            auto_tune_running: g.auto_tune_running,
-            auto_tune_done: g.auto_tune_done,
-            auto_tune_total: g.auto_tune_total,
-            auto_tune_current: g.auto_tune_current.clone(),
+            auto_tune_running,
+            auto_tune_done,
+            auto_tune_total,
+            auto_tune_current,
             app_root: self.root.to_string_lossy().to_string(),
             strategies_count,
+            settings,
         }
     }
 
     pub fn start(self: &Arc<Self>) -> Result<(), String> {
+        self.start_internal(true)
+    }
+
+    fn start_internal(self: &Arc<Self>, refresh_hosts: bool) -> Result<(), String> {
         let settings = {
             let mut g = self.inner.lock().unwrap();
             Self::refresh_exit_locked(&mut g);
@@ -343,7 +433,9 @@ impl Supervisor {
             self.log(format!("Ошибка фильтрации по программам: {e}"));
             return Err(e);
         }
-        self.refresh_smart_hosts_async_with(&settings);
+        if refresh_hosts {
+            self.refresh_smart_hosts_async_with(&settings);
+        }
         let job = match JobObject::create() {
             Ok(j) => j,
             Err(e) => {
@@ -467,6 +559,11 @@ impl Supervisor {
         self.start()
     }
 
+    fn restart_engine_only(self: &Arc<Self>) -> Result<(), String> {
+        self.stop();
+        self.start_internal(false)
+    }
+
     pub fn switch_strategy(self: &Arc<Self>, strategy_id: &str) -> Result<(), String> {
         if strategies::find_in(&self.root, strategy_id).is_none() {
             return Err(format!("Неизвестная стратегия: {strategy_id}"));
@@ -487,10 +584,12 @@ impl Supervisor {
     }
 
     pub fn spawn_spotify_rpc(&self) {
+        #[cfg(feature = "spotify-rpc")]
         self.spotify_rpc.spawn();
     }
 
     pub fn stop_spotify_rpc(&self) {
+        #[cfg(feature = "spotify-rpc")]
         self.spotify_rpc.stop();
     }
 
@@ -509,13 +608,46 @@ impl Supervisor {
                 &excluded,
                 &watched,
             );
-            if st.youtube_status_text.starts_with("Ошибка") {
+            if crate::smart_hosts::is_hosts_error_status(&st.youtube_status_text) {
                 sup.log(format!("YouTubeThrottle: {}", st.youtube_status_text));
             }
-            if st.status_text.starts_with("Ошибка") {
+            if crate::smart_hosts::is_hosts_error_status(&st.status_text) {
                 sup.log(format!("SmartHosts: {}", st.status_text));
             }
+            sup.inner.lock().unwrap().smart_hosts_state = st;
         });
+    }
+
+    pub fn on_language_changed(&self) {
+        let mut g = self.inner.lock().unwrap();
+        let sh_en = g.settings.smart_hosts_enabled;
+        let yt_en = g.settings.youtube_throttle_enabled;
+        crate::smart_hosts::localize_state(&mut g.smart_hosts_state, sh_en, yt_en);
+        g.proxy_warning_checked_at = Instant::now() - Duration::from_secs(60);
+        if g.settings.watchdog_enabled {
+            if g.watchdog_status.starts_with("Ожидает")
+                || g.watchdog_status.starts_with("Waiting")
+                || g.watchdog_status.starts_with("Выключен")
+                || g.watchdog_status.starts_with("Disabled")
+            {
+                g.watchdog_status = if crate::i18n::is_en() {
+                    format!("Waiting (interval {} min)", g.settings.watchdog_interval_minutes)
+                } else {
+                    format!("Ожидает (интервал {} мин)", g.settings.watchdog_interval_minutes)
+                };
+            } else if g.watchdog_status.starts_with("Обход остановлен")
+                || g.watchdog_status.starts_with("Bypass stopped")
+            {
+                g.watchdog_status =
+                    crate::i18n::tr("Обход остановлен", "Bypass stopped").to_string();
+            } else if g.watchdog_status.starts_with("Проверка")
+                || g.watchdog_status.starts_with("Checking")
+            {
+                g.watchdog_status = crate::i18n::tr("Проверка...", "Checking...").to_string();
+            }
+        } else {
+            g.watchdog_status = crate::i18n::tr("Выключен", "Disabled").to_string();
+        }
     }
 
     pub fn refresh_smart_hosts_async(self: &Arc<Self>) {
@@ -543,9 +675,18 @@ impl Supervisor {
 
     pub fn update_settings(self: &Arc<Self>, new_settings: Settings) -> Result<(), String> {
         let norm = new_settings.normalized_for(&self.root);
+        #[cfg(feature = "spotify-rpc")]
         let rpc_enabled = norm.spotify_rpc_enabled;
+        #[cfg(feature = "spotify-rpc")]
         let rpc_client_id = norm.spotify_rpc_client_id.clone();
-        let (need_restart, need_watchdog_wake, need_hosts_refresh, need_auto_prune, saved_settings) = {
+        let (
+            need_restart,
+            need_watchdog_wake,
+            need_hosts_refresh,
+            need_auto_prune,
+            yt_changed,
+            saved_settings,
+        ) = {
             let mut g = self.inner.lock().unwrap();
             Self::refresh_exit_locked(&mut g);
             let restart = g.running.is_some() && g.settings.engine_affecting_diff(&norm);
@@ -553,7 +694,8 @@ impl Supervisor {
                 || g.settings.watchdog_interval_minutes != norm.watchdog_interval_minutes;
             let winws_presets_changed = exclusions::winws_presets_differ(&g.settings, &norm);
             let sh_presets_changed = exclusions::smart_hosts_presets_differ(&g.settings, &norm);
-            let hosts_changed = g.settings.youtube_throttle_enabled != norm.youtube_throttle_enabled
+            let yt_changed = g.settings.youtube_throttle_enabled != norm.youtube_throttle_enabled;
+            let hosts_changed = yt_changed
                 || g.settings.smart_hosts_enabled != norm.smart_hosts_enabled
                 || sh_presets_changed
                 || winws_presets_changed;
@@ -562,9 +704,13 @@ impl Supervisor {
             if wd_changed {
                 g.watchdog_gen += 1;
                 g.watchdog_status = if g.settings.watchdog_enabled {
-                    format!("Ожидает (интервал {} мин)", g.settings.watchdog_interval_minutes)
+                    if crate::i18n::is_en() {
+                        format!("Waiting (interval {} min)", g.settings.watchdog_interval_minutes)
+                    } else {
+                        format!("Ожидает (интервал {} мин)", g.settings.watchdog_interval_minutes)
+                    }
                 } else {
-                    "Выключен".to_string()
+                    crate::i18n::tr("Выключен", "Disabled").to_string()
                 };
             }
             (
@@ -572,6 +718,7 @@ impl Supervisor {
                 wd_changed,
                 hosts_changed,
                 winws_presets_changed,
+                yt_changed,
                 g.settings.clone(),
             )
         };
@@ -584,9 +731,18 @@ impl Supervisor {
         if need_watchdog_wake {
             self.watchdog_cv.notify_all();
         }
+        if yt_changed {
+            let warn = crate::smart_hosts::detect_system_proxy_youtube_warning(
+                saved_settings.youtube_throttle_enabled,
+            );
+            let mut g = self.inner.lock().unwrap();
+            g.proxy_warning = warn;
+            g.proxy_warning_checked_at = Instant::now();
+        }
         if need_hosts_refresh {
             self.refresh_smart_hosts_async_with(&saved_settings);
         }
+        #[cfg(feature = "spotify-rpc")]
         self.spotify_rpc.update_config(rpc_enabled, rpc_client_id);
         self.log("Настройки сохранены");
         if need_restart {
@@ -842,14 +998,21 @@ impl Supervisor {
             error: Some(err),
         };
 
-        if let Err(e) = self.restart() {
+        if let Err(e) = self.restart_engine_only() {
             return mk_err(e);
         }
         std::thread::sleep(Duration::from_millis(700));
 
+        let shared_agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(4))
+            .timeout_read(Duration::from_secs(6))
+            .timeout(Duration::from_secs(8))
+            .build();
         let active_owned = active_canaries.to_vec();
-        let canary_handle = std::thread::spawn(move || run_canary_probes(&active_owned));
-        let (yt, dc, tg) = run_strategy_probe();
+        let canary_agent = shared_agent.clone();
+        let canary_handle =
+            std::thread::spawn(move || run_canary_probes_with(&canary_agent, &active_owned));
+        let (yt, dc, tg) = run_strategy_probe_with(&shared_agent);
         let mut canaries = canary_handle.join().unwrap_or_default();
 
         let canary_regressions = canaries
@@ -901,7 +1064,7 @@ impl Supervisor {
                 let mins = g.settings.watchdog_interval_minutes.max(1) as u64;
                 let en = g.settings.watchdog_enabled;
                 if !en {
-                    g.watchdog_status = "Выключен".to_string();
+                    g.watchdog_status = crate::i18n::tr("Выключен", "Disabled").to_string();
                 }
                 (Duration::from_secs(mins * 60), g.watchdog_gen, en)
             };
@@ -930,40 +1093,85 @@ impl Supervisor {
                 g.running.is_some() && !g.auto_tune_running
             };
             if !is_running {
-                sup.inner.lock().unwrap().watchdog_status = "Обход остановлен".to_string();
+                sup.inner.lock().unwrap().watchdog_status =
+                    crate::i18n::tr("Обход остановлен", "Bypass stopped").to_string();
                 continue;
             }
 
-            sup.inner.lock().unwrap().watchdog_status = "Проверка...".to_string();
+            sup.inner.lock().unwrap().watchdog_status =
+                crate::i18n::tr("Проверка...", "Checking...").to_string();
             let (yt, dc) = run_quick_health();
             let ok = yt.status == ProbeStatus::Operational && dc.status == ProbeStatus::Operational;
             if ok {
-                let msg = format!(
-                    "OK ({}) · YT {}мс, DC {}мс",
-                    local_hms(),
-                    yt.latency_ms.unwrap_or(0),
-                    dc.latency_ms.unwrap_or(0)
-                );
+                let msg = if crate::i18n::is_en() {
+                    format!(
+                        "OK ({}) · YT {}ms, DC {}ms",
+                        local_hms(),
+                        yt.latency_ms.unwrap_or(0),
+                        dc.latency_ms.unwrap_or(0)
+                    )
+                } else {
+                    format!(
+                        "OK ({}) · YT {}мс, DC {}мс",
+                        local_hms(),
+                        yt.latency_ms.unwrap_or(0),
+                        dc.latency_ms.unwrap_or(0)
+                    )
+                };
                 sup.inner.lock().unwrap().watchdog_status = msg;
                 sup.log(format!(
-                    "Watchdog: ОК (YT {}мс, DC {}мс)",
+                    "Watchdog: OK (YT {}ms, DC {}ms)",
                     yt.latency_ms.unwrap_or(0),
                     dc.latency_ms.unwrap_or(0)
                 ));
             } else {
-                let warn = format!(
-                    "Деградация ({}) · YT={}, DC={} — автоподбор",
-                    local_hms(),
-                    yt.status.label(),
-                    dc.status.label()
-                );
+                let warn = if crate::i18n::is_en() {
+                    format!(
+                        "Degraded ({}) · YT={}, DC={} — auto-tuning",
+                        local_hms(),
+                        yt.status.label(),
+                        dc.status.label()
+                    )
+                } else {
+                    format!(
+                        "Деградация ({}) · YT={}, DC={} — автоподбор",
+                        local_hms(),
+                        yt.status.label(),
+                        dc.status.label()
+                    )
+                };
                 sup.inner.lock().unwrap().watchdog_status = warn.clone();
                 sup.log(format!("Watchdog: {warn}"));
-                sup.emit_notification("zapret-lite", &format!("Watchdog обнаружил сбой: YT={}, DC={}. Запущен автоподбор.", yt.status.label(), dc.status.label()));
+                let balloon = if crate::i18n::is_en() {
+                    format!(
+                        "Watchdog detected a failure: YT={}, DC={}. Running AutoTune.",
+                        yt.status.label(),
+                        dc.status.label()
+                    )
+                } else {
+                    format!(
+                        "Watchdog обнаружил сбой: YT={}, DC={}. Запущен автоподбор.",
+                        yt.status.label(),
+                        dc.status.label()
+                    )
+                };
+                sup.emit_notification("zapret-lite", &balloon);
                 if let Ok((_, applied)) = sup.run_auto_tune(None) {
                     let after = match applied {
-                        Some(id) => format!("Переключено на {id} ({})", local_hms()),
-                        None => format!("Сбой, рабочая стратегия не найдена ({})", local_hms()),
+                        Some(id) => {
+                            if crate::i18n::is_en() {
+                                format!("Switched to {id} ({})", local_hms())
+                            } else {
+                                format!("Переключено на {id} ({})", local_hms())
+                            }
+                        }
+                        None => {
+                            if crate::i18n::is_en() {
+                                format!("Failed, no working strategy found ({})", local_hms())
+                            } else {
+                                format!("Сбой, рабочая стратегия не найдена ({})", local_hms())
+                            }
+                        }
                     };
                     sup.inner.lock().unwrap().watchdog_status = after;
                 }

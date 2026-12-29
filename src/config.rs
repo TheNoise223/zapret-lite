@@ -22,19 +22,31 @@ impl SplitTunnelMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Strict => "Строгий (YouTube + Discord)",
-            Self::DomainsOnly => "Только домены (рекомендуется)",
-            Self::Full => "Полный (домены + ipset-all)",
-            Self::GameMode => "Игровой (Full + порты игр)",
+            Self::Strict => crate::i18n::tr(
+                "Строгий (YouTube + Discord)",
+                "Strict (YouTube + Discord)",
+            ),
+            Self::DomainsOnly => crate::i18n::tr(
+                "Только домены (рекомендуется)",
+                "Domains only (recommended)",
+            ),
+            Self::Full => crate::i18n::tr(
+                "Полный (домены + ipset-all)",
+                "Full (domains + ipset-all)",
+            ),
+            Self::GameMode => crate::i18n::tr(
+                "Игровой (Full + порты игр)",
+                "Game Mode (Full + game ports)",
+            ),
         }
     }
 
     pub fn short_label(self) -> &'static str {
         match self {
-            Self::Strict => "Строгий",
-            Self::DomainsOnly => "Только домены",
-            Self::Full => "Полный",
-            Self::GameMode => "Игровой",
+            Self::Strict => crate::i18n::tr("Строгий", "Strict"),
+            Self::DomainsOnly => crate::i18n::tr("Только домены", "Domains only"),
+            Self::Full => crate::i18n::tr("Полный", "Full"),
+            Self::GameMode => crate::i18n::tr("Игровой", "Game Mode"),
         }
     }
 }
@@ -53,17 +65,26 @@ impl AppSplitMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "Все программы",
-            Self::ExcludeSelected => "Кроме выбранных",
-            Self::OnlySelected => "Только выбранные",
+            Self::All => crate::i18n::tr("Все программы", "All apps"),
+            Self::ExcludeSelected => crate::i18n::tr("Кроме выбранных", "Exclude selected"),
+            Self::OnlySelected => crate::i18n::tr("Только выбранные", "Only selected"),
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::All => "Обход DPI применяется ко всему трафику (дополнительный фильтр не запускается)",
-            Self::ExcludeSelected => "Выбранные .exe (и программы из включённых пресетов) идут напрямую мимо winws",
-            Self::OnlySelected => "Обход DPI применяется только к выбранным .exe, остальной трафик идёт напрямую",
+            Self::All => crate::i18n::tr(
+                "Обход DPI применяется ко всему трафику (дополнительный фильтр не запускается)",
+                "DPI bypass applies to all traffic (no extra filter runs)",
+            ),
+            Self::ExcludeSelected => crate::i18n::tr(
+                "Выбранные .exe (и программы из включённых пресетов) идут напрямую мимо winws",
+                "Selected .exe files (and apps from enabled presets) bypass winws directly",
+            ),
+            Self::OnlySelected => crate::i18n::tr(
+                "Обход DPI применяется только к выбранным .exe, остальной трафик идёт напрямую",
+                "DPI bypass applies only to selected .exe files; all other traffic goes direct",
+            ),
         }
     }
 }
@@ -89,8 +110,8 @@ impl UpdateChannel {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Stable => "Стабильный (Stable)",
-            Self::Beta => "Бета (Pre-release)",
+            Self::Stable => crate::i18n::tr("Стабильный (Stable)", "Stable"),
+            Self::Beta => crate::i18n::tr("Бета (Pre-release)", "Beta (Pre-release)"),
         }
     }
 
@@ -125,12 +146,18 @@ impl HomeBlockId {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Status => "Статус и управление обходом",
-            Self::QuickStrategy => "Быстрый выбор стратегии",
-            Self::Probes => "Проверка доступности",
-            Self::Updates => "Обновления приложения",
-            Self::Telemetry => "Техническая телеметрия",
-            Self::MiniLogs => "Мини-логи службы",
+            Self::Status => crate::i18n::tr(
+                "Статус и управление обходом",
+                "Bypass status & controls",
+            ),
+            Self::QuickStrategy => crate::i18n::tr(
+                "Быстрый выбор стратегии",
+                "Quick strategy picker",
+            ),
+            Self::Probes => crate::i18n::tr("Проверка доступности", "Connectivity probes"),
+            Self::Updates => crate::i18n::tr("Обновления приложения", "App updates"),
+            Self::Telemetry => crate::i18n::tr("Техническая телеметрия", "Telemetry"),
+            Self::MiniLogs => crate::i18n::tr("Мини-логи службы", "Service mini-logs"),
         }
     }
 }
@@ -177,6 +204,29 @@ pub fn default_home_layout() -> Vec<HomeBlockConfig> {
     ]
 }
 
+fn default_legacy_ui_mode() -> UiMode {
+    UiMode::Advanced
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiMode {
+    #[default]
+    Simple,
+    Advanced,
+}
+
+impl UiMode {
+    pub const ALL: [Self; 2] = [Self::Simple, Self::Advanced];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Simple => crate::i18n::tr("Простой", "Simple"),
+            Self::Advanced => crate::i18n::tr("Расширенный", "Advanced"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -201,6 +251,8 @@ pub struct Settings {
     pub spotify_rpc_enabled: bool,
     pub spotify_rpc_client_id: String,
     pub update_channel: UpdateChannel,
+    #[serde(default = "default_legacy_ui_mode")]
+    pub ui_mode: UiMode,
     #[serde(default = "default_home_layout")]
     pub home_layout: Vec<HomeBlockConfig>,
 }
@@ -225,6 +277,7 @@ impl Default for Settings {
             spotify_rpc_enabled: false,
             spotify_rpc_client_id: String::new(),
             update_channel: UpdateChannel::Stable,
+            ui_mode: UiMode::Simple,
             home_layout: default_home_layout(),
         }
     }
@@ -493,5 +546,33 @@ mod tests {
             vec!["spotify.exe", r"c:\games\steam.exe"]
         );
         assert!(def.engine_affecting_diff(&app_split));
+    }
+
+    #[test]
+    fn legacy_settings_preserve_spotify_rpc_fields_regardless_of_feature() {
+        let json = r#"{
+            "split_tunnel_mode": "domains_only",
+            "strategy_id": "flowseal-alt",
+            "spotify_rpc_enabled": true,
+            "spotify_rpc_client_id": "123456789012345678"
+        }"#;
+        let parsed = serde_json::from_str::<Settings>(json).unwrap().normalized();
+        assert!(parsed.spotify_rpc_enabled);
+        assert_eq!(parsed.spotify_rpc_client_id, "123456789012345678");
+        let back = serde_json::to_string(&parsed).unwrap();
+        assert!(back.contains("\"spotify_rpc_enabled\":true"));
+        assert!(back.contains("\"spotify_rpc_client_id\":\"123456789012345678\""));
+    }
+
+    #[test]
+    fn ui_mode_defaults_simple_for_fresh_and_advanced_for_legacy() {
+        assert_eq!(Settings::default().ui_mode, UiMode::Simple);
+        let legacy = serde_json::from_str::<Settings>(r#"{"strategy_id":"flowseal-alt"}"#).unwrap();
+        assert_eq!(legacy.ui_mode, UiMode::Advanced);
+        let mut switched = legacy.clone();
+        switched.ui_mode = UiMode::Simple;
+        assert!(!legacy.engine_affecting_diff(&switched));
+        let back = serde_json::from_str::<Settings>(&serde_json::to_string(&switched).unwrap()).unwrap();
+        assert_eq!(back.ui_mode, UiMode::Simple);
     }
 }

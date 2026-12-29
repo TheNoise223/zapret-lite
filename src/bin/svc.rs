@@ -51,6 +51,7 @@ fn load_res_icon(hinstance: HINSTANCE, id: usize) -> Option<isize> {
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_BALLOON: u32 = WM_APP + 2;
 const WM_REFRESH_TRAY: u32 = WM_APP + 3;
+const WM_SETTINGCHANGE: u32 = 0x001A;
 
 const ID_OPEN: usize = 1001;
 const ID_TOGGLE: usize = 1002;
@@ -65,7 +66,50 @@ struct TrayState {
     icon_running: Option<isize>,
     icon_stopped: Option<isize>,
     icon_degraded: Option<isize>,
+    icon_running_light: Option<isize>,
+    icon_stopped_light: Option<isize>,
+    icon_degraded_light: Option<isize>,
     menu_strategy_ids: Mutex<Vec<String>>,
+}
+
+/// Reads Windows taskbar/shell theme (`SystemUsesLightTheme`: 1 = light, 0 = dark).
+fn read_system_uses_light_theme() -> bool {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    const HKEY_CURRENT_USER: isize = -2147483647;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    const ERROR_SUCCESS: i32 = 0;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    let subkey = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let val_name = to_wide_null("SystemUsesLightTheme");
+    let mut val: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let st = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            val_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut val as *mut u32).cast::<c_void>(),
+            &mut size,
+        )
+    };
+    st == ERROR_SUCCESS && val != 0
 }
 
 fn to_hicon(raw: Option<isize>) -> HICON {
@@ -87,10 +131,21 @@ fn copy_wide_buf<const N: usize>(dst: &mut [u16; N], text: &str) {
 
 fn current_tray_icon_and_tip(ts: &TrayState) -> (HICON, String) {
     let (running, degraded, auto_tune_running, strategy_id, engine) = ts.sup.tray_snapshot();
+    let light = read_system_uses_light_theme();
     let icon = to_hicon(if !running {
-        ts.icon_stopped
+        if light {
+            ts.icon_stopped_light.or(ts.icon_stopped)
+        } else {
+            ts.icon_stopped
+        }
     } else if degraded || auto_tune_running {
-        ts.icon_degraded
+        if light {
+            ts.icon_degraded_light.or(ts.icon_degraded)
+        } else {
+            ts.icon_degraded
+        }
+    } else if light {
+        ts.icon_running_light.or(ts.icon_running)
     } else {
         ts.icon_running
     });
@@ -159,28 +214,46 @@ fn request_tray_refresh() {
     }
 }
 
+fn sync_lang_from_ui_state(root: &std::path::Path) {
+    if let Ok(raw) = std::fs::read_to_string(root.join("configs").join("ui_state.json")) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{FEFF}'))
+        {
+            if let Some(m) = v.get("lang_mode").and_then(|x| x.as_str()) {
+                let mode = match m {
+                    "ru" => zapret_lite::i18n::LangMode::Ru,
+                    "en" => zapret_lite::i18n::LangMode::En,
+                    _ => zapret_lite::i18n::LangMode::System,
+                };
+                zapret_lite::i18n::set_lang_mode(mode);
+            }
+        }
+    }
+}
+
 fn show_context_menu(hwnd: HWND, ts: &TrayState) {
+    // Sync tray menu language lazily from configs/ui_state.json when user right-clicks.
+    sync_lang_from_ui_state(ts.sup.root());
     let (running, _, _, strategy_id, _) = ts.sup.tray_snapshot();
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
-        let open_w = to_wide_null("Открыть zapret-lite");
+        let open_w = to_wide_null(zapret_lite::i18n::tr("Открыть zapret-lite", "Open zapret-lite"));
         let _ = AppendMenuW(menu, MF_STRING, ID_OPEN, PCWSTR(open_w.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
         let toggle_text = if running {
-            "Выключить обход"
+            zapret_lite::i18n::tr("Выключить обход", "Stop bypass")
         } else {
-            "Включить обход"
+            zapret_lite::i18n::tr("Включить обход", "Start bypass")
         };
         let toggle_w = to_wide_null(toggle_text);
         let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE, PCWSTR(toggle_w.as_ptr()));
 
-        let restart_w = to_wide_null("Перезапустить");
+        let restart_w = to_wide_null(zapret_lite::i18n::tr("Перезапустить", "Restart"));
         let _ = AppendMenuW(menu, MF_STRING, ID_RESTART, PCWSTR(restart_w.as_ptr()));
 
-        let probe_w = to_wide_null("Проверить доступность");
+        let probe_w = to_wide_null(zapret_lite::i18n::tr("Проверить доступность", "Run connectivity check"));
         let _ = AppendMenuW(menu, MF_STRING, ID_PROBE, PCWSTR(probe_w.as_ptr()));
 
         if let Ok(root_sub) = CreatePopupMenu() {
@@ -218,12 +291,12 @@ fn show_context_menu(hwnd: HWND, ts: &TrayState) {
                 }
             }
             *ts.menu_strategy_ids.lock().unwrap() = ids;
-            let strat_w = to_wide_null("Стратегия");
+            let strat_w = to_wide_null(zapret_lite::i18n::tr("Стратегия", "Strategy"));
             let _ = AppendMenuW(menu, MF_POPUP, root_sub.0 as usize, PCWSTR(strat_w.as_ptr()));
         }
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let exit_w = to_wide_null("Выход (остановить обход)");
+        let exit_w = to_wide_null(zapret_lite::i18n::tr("Выход (остановить обход)", "Exit (stop bypass)"));
         let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, PCWSTR(exit_w.as_ptr()));
 
         let mut pt = POINT::default();
@@ -358,17 +431,27 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             }
             LRESULT(0)
         }
+        WM_SETTINGCHANGE => {
+            if let Some(ts) = STATE.get() {
+                add_or_modify_tray(ts, false);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_DESTROY => {
             if let Some(ts) = STATE.get() {
                 unsafe {
-                    if let Some(ic) = ts.icon_running {
-                        let _ = DestroyIcon(HICON(ic as *mut _));
-                    }
-                    if let Some(ic) = ts.icon_stopped {
-                        let _ = DestroyIcon(HICON(ic as *mut _));
-                    }
-                    if let Some(ic) = ts.icon_degraded {
-                        let _ = DestroyIcon(HICON(ic as *mut _));
+                    for raw in [
+                        ts.icon_running,
+                        ts.icon_stopped,
+                        ts.icon_degraded,
+                        ts.icon_running_light,
+                        ts.icon_stopped_light,
+                        ts.icon_degraded_light,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        let _ = DestroyIcon(HICON(raw as *mut _));
                     }
                 }
             }
@@ -533,6 +616,7 @@ fn handle_request(sup: &Arc<Supervisor>, req: Request) -> (Response, bool) {
         Request::SetAutostart { enabled } => match std::env::current_exe() {
             Ok(exe) => match set_autostart(enabled, &exe) {
                 Ok(state) => {
+                    sup.set_autostart_cached(state);
                     sup.log(if state {
                         "Автозапуск Windows включён (задача ZapretLite)"
                     } else {
@@ -549,54 +633,93 @@ fn handle_request(sup: &Arc<Supervisor>, req: Request) -> (Response, bool) {
                 false,
             ),
         },
+        Request::SetLanguage { mode } => {
+            zapret_lite::i18n::set_lang_mode(mode);
+            sup.on_language_changed();
+            request_tray_refresh();
+            (Response::Status(sup.status()), false)
+        }
         Request::Shutdown => (Response::Ok, true),
     }
 }
 
+fn is_fast_read_only_request(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::Status
+            | Request::GetLogs
+            | Request::ListMeta
+            | Request::ListStrategies
+            | Request::ListRunningApps
+            | Request::CancelAutoTune
+            | Request::SetLanguage { .. }
+    )
+}
+
 fn spawn_ipc_server(sup: Arc<Supervisor>, hwnd_raw: isize) {
-    std::thread::spawn(move || loop {
-        let server = match PipeServer::create(PIPE_NAME) {
-            Ok(s) => s,
-            Err(e) => {
-                sup.log(format!("Ошибка создания IPC-канала: {e}"));
-                std::thread::sleep(Duration::from_millis(500));
+    std::thread::Builder::new()
+        .name("ipc-server".to_string())
+        .spawn(move || loop {
+            let server = match PipeServer::create(PIPE_NAME) {
+                Ok(s) => s,
+                Err(e) => {
+                    sup.log(format!("Ошибка создания IPC-канала: {e}"));
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+            };
+            if server.connect().is_err() {
                 continue;
             }
-        };
-        if server.connect().is_err() {
-            continue;
-        }
-        let sup_c = Arc::clone(&sup);
-        std::thread::spawn(move || {
             let line = match server.read_line() {
                 Ok(l) if !l.is_empty() => l,
                 _ => {
                     server.disconnect();
-                    return;
+                    continue;
                 }
             };
-            let (resp, should_shutdown) = match serde_json::from_str::<Request>(&line) {
-                Ok(req) => handle_request(&sup_c, req),
-                Err(e) => (
-                    Response::Error {
-                        message: format!("Неверный запрос: {e}"),
-                    },
-                    false,
-                ),
-            };
-            if let Ok(json) = serde_json::to_string(&resp) {
-                let _ = server.write_line(&json);
+            let parsed = serde_json::from_str::<Request>(&line);
+            let fast = matches!(&parsed, Ok(r) if is_fast_read_only_request(r)) || parsed.is_err();
+            if fast {
+                let (resp, should_shutdown) = match parsed {
+                    Ok(req) => handle_request(&sup, req),
+                    Err(e) => (
+                        Response::Error {
+                            message: format!("Неверный запрос: {e}"),
+                        },
+                        false,
+                    ),
+                };
+                if let Ok(json) = serde_json::to_string(&resp) {
+                    let _ = server.write_line(&json);
+                }
+                server.disconnect();
+                if should_shutdown {
+                    std::thread::sleep(Duration::from_millis(50));
+                    unsafe {
+                        let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+                continue;
             }
-            server.disconnect();
+            let sup_c = Arc::clone(&sup);
+            let req = parsed.unwrap();
+            std::thread::spawn(move || {
+                let (resp, should_shutdown) = handle_request(&sup_c, req);
+                if let Ok(json) = serde_json::to_string(&resp) {
+                    let _ = server.write_line(&json);
+                }
+                server.disconnect();
 
-            if should_shutdown {
-                std::thread::sleep(Duration::from_millis(50));
-                unsafe {
-                    let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+                if should_shutdown {
+                    std::thread::sleep(Duration::from_millis(50));
+                    unsafe {
+                        let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
                 }
-            }
-        });
-    });
+            });
+        })
+        .ok();
 }
 
 fn main() {
@@ -605,6 +728,7 @@ fn main() {
     };
 
     let root = resolve_app_root();
+    sync_lang_from_ui_state(&root);
     let sup = Supervisor::new(root);
 
     // Kick off engine start immediately before tray/UI setup so winws captures
@@ -672,6 +796,9 @@ fn main() {
         icon_running: load_res_icon(hinstance, 2),
         icon_stopped: load_res_icon(hinstance, 3),
         icon_degraded: load_res_icon(hinstance, 4),
+        icon_running_light: load_res_icon(hinstance, 5),
+        icon_stopped_light: load_res_icon(hinstance, 6),
+        icon_degraded_light: load_res_icon(hinstance, 7),
         menu_strategy_ids: Mutex::new(Vec::new()),
     };
     let _ = STATE.set(tray_state);

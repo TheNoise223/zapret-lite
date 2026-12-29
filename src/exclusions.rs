@@ -149,6 +149,43 @@ const PRESETS: &[ExclusionPresetDef] = &[
     },
 ];
 
+impl ExclusionPresetDef {
+    pub fn display_name(&self) -> &'static str {
+        match self.id {
+            "game_launchers" => crate::i18n::tr("Игровые лаунчеры", "Game launchers"),
+            "ru_services" => crate::i18n::tr("RU-сервисы и банки", "RU services & banks"),
+            "office_calls" => crate::i18n::tr("Работа и звонки", "Work & calls"),
+            _ => self.name,
+        }
+    }
+
+    pub fn display_description(&self) -> &'static str {
+        match self.id {
+            "spotify" => crate::i18n::tr(
+                "Музыкальный клиент и CDN Spotify (защита от обрывов и ошибок входа)",
+                "Spotify desktop client and CDN (prevents disconnects and login errors)",
+            ),
+            "steam" => crate::i18n::tr(
+                "Магазин, CDN загрузок и веб-компоненты Steam",
+                "Steam store, download CDN, and web components",
+            ),
+            "game_launchers" => crate::i18n::tr(
+                "Epic Games, Battle.net, Riot Games, EA App, Ubisoft Connect, GOG",
+                "Epic Games, Battle.net, Riot Games, EA App, Ubisoft Connect, GOG",
+            ),
+            "ru_services" => crate::i18n::tr(
+                "Дополнительные российские банки, платежи, кинотеатры и сервисы сверх list-exclude.txt",
+                "Additional Russian banks, payments, streaming, and local services beyond list-exclude.txt",
+            ),
+            "office_calls" => crate::i18n::tr(
+                "Zoom, Microsoft Teams, Webex, Контур и Яндекс Телемост",
+                "Zoom, Microsoft Teams, Webex, Kontur, and Yandex Telemost",
+            ),
+            _ => self.description,
+        }
+    }
+}
+
 pub fn all_presets() -> &'static [ExclusionPresetDef] {
     PRESETS
 }
