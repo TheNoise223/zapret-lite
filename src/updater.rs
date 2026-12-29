@@ -2,7 +2,6 @@ use crate::config::UpdateChannel;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::fs;
-use std::io::Read;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
@@ -227,23 +226,30 @@ pub fn download_and_launch_installer(download_url: &str) -> Result<PathBuf, Stri
         .call()
         .map_err(|e| format!("Ошибка скачивания установщика: {e}"))?;
 
-    let mut bytes = Vec::new();
-    resp.into_reader()
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Ошибка загрузки файла установщика: {e}"))?;
+    let out_path = std::env::temp_dir().join("zapret-lite-update-setup.exe");
+    let mut file = fs::File::create(&out_path)
+        .map_err(|e| format!("Не удалось создать {}: {e}", out_path.display()))?;
+    let total = std::io::copy(&mut resp.into_reader(), &mut file).map_err(|e| {
+        let _ = fs::remove_file(&out_path);
+        format!("Ошибка загрузки файла установщика: {e}")
+    })?;
+    drop(file);
 
-    if bytes.len() < 512 * 1024 || !bytes.starts_with(b"MZ") {
+    let mut magic = [0u8; 2];
+    let magic_ok = fs::File::open(&out_path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
+        .is_ok()
+        && &magic == b"MZ";
+
+    if total < 512 * 1024 || !magic_ok {
+        let _ = fs::remove_file(&out_path);
         return Err(format!(
-            "Скачанный файл не похож на валидный установщик Windows ({} байт)",
-            bytes.len()
+            "Скачанный файл не похож на валидный установщик Windows ({total} байт)"
         ));
     }
 
-    let out_path = std::env::temp_dir().join("zapret-lite-update-setup.exe");
-    fs::write(&out_path, &bytes)
-        .map_err(|e| format!("Не удалось сохранить установщик в {}: {e}", out_path.display()))?;
-
     Command::new(&out_path)
+        .arg("--update")
         .spawn()
         .map_err(|e| format!("Не удалось запустить установщик {}: {e}", out_path.display()))?;
 

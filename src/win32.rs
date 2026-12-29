@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED,
-    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE, HANDLE, HLOCAL,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED,
+    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE, HANDLE,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -176,8 +176,13 @@ pub fn is_elevated() -> bool {
 /// Returns `(working_set_mb, private_commit_mb)` for a given PID.
 pub fn get_process_memory_mb(pid: u32) -> (f32, f32) {
     unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return (0.0, 0.0);
+        let (handle, should_close) = if pid == std::process::id() {
+            (GetCurrentProcess(), false)
+        } else {
+            let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return (0.0, 0.0);
+            };
+            (h, true)
         };
         let mut pmc = PROCESS_MEMORY_COUNTERS_EX::default();
         pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
@@ -187,7 +192,9 @@ pub fn get_process_memory_mb(pid: u32) -> (f32, f32) {
             pmc.cb,
         )
         .is_ok();
-        let _ = CloseHandle(handle);
+        if should_close {
+            let _ = CloseHandle(handle);
+        }
         if ok {
             let mb = 1024.0 * 1024.0;
             (
@@ -334,9 +341,12 @@ pub struct PipeServer {
 
 unsafe impl Send for PipeServer {}
 
-impl PipeServer {
-    pub fn create(pipe_name: &str) -> io::Result<Self> {
-        let name_w = to_wide_null(pipe_name);
+struct CachedSecurityDescriptor(usize);
+
+fn cached_pipe_sd() -> io::Result<PSECURITY_DESCRIPTOR> {
+    use std::sync::OnceLock;
+    static SD: OnceLock<Result<CachedSecurityDescriptor, i32>> = OnceLock::new();
+    let res = SD.get_or_init(|| {
         // Built-in Admins (BA) and SYSTEM (SY) get full access; unprivileged accounts blocked.
         let sddl_w = to_wide_null("D:P(A;;GA;;;BA)(A;;GA;;;SY)");
         let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -349,8 +359,23 @@ impl PipeServer {
             )
         };
         if ok.is_err() {
-            return Err(io::Error::last_os_error());
+            let err = unsafe { GetLastError().0 as i32 };
+            Err(err)
+        } else {
+            // Intentionally kept alive for process lifetime (single allocation).
+            Ok(CachedSecurityDescriptor(sd.0 as usize))
         }
+    });
+    match res {
+        Ok(c) => Ok(PSECURITY_DESCRIPTOR(c.0 as *mut c_void)),
+        Err(code) => Err(io::Error::from_raw_os_error(*code)),
+    }
+}
+
+impl PipeServer {
+    pub fn create(pipe_name: &str) -> io::Result<Self> {
+        let name_w = to_wide_null(pipe_name);
+        let sd = cached_pipe_sd()?;
 
         let sa = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -370,10 +395,6 @@ impl PipeServer {
                 Some(&sa),
             )
         };
-
-        unsafe {
-            let _ = LocalFree(HLOCAL(sd.0));
-        }
 
         if handle.is_invalid() || handle.0.is_null() {
             return Err(io::Error::last_os_error());

@@ -63,6 +63,18 @@ pub fn normalize_domain(raw: &str) -> Option<String> {
     }
 }
 
+/// Allocation-free check: returns true if normalized `domain` equals `excluded` or is a subdomain of it.
+#[inline]
+pub fn is_same_or_subdomain(domain: &str, excluded: &str) -> bool {
+    if domain == excluded {
+        return true;
+    }
+    let Some(prefix) = domain.strip_suffix(excluded) else {
+        return false;
+    };
+    prefix.ends_with('.')
+}
+
 /// Returns true if `domain` equals `excluded` or is a subdomain of `excluded`.
 /// Example: `encore.scdn.co` matches `scdn.co`, while `notscdn.co` does not.
 pub fn domain_matches_excluded(domain: &str, excluded: &str) -> bool {
@@ -72,7 +84,7 @@ pub fn domain_matches_excluded(domain: &str, excluded: &str) -> bool {
     let Some(b) = normalize_domain(excluded) else {
         return false;
     };
-    a == b || a.ends_with(&format!(".{b}"))
+    is_same_or_subdomain(&a, &b)
 }
 
 /// Reads normalized domain entries from any list file under `bin/lists/`.
@@ -115,11 +127,7 @@ pub fn prune_auto_hostlist(root: &Path, excluded_domains: &[String]) -> Result<(
             continue;
         }
         let is_excluded = normalize_domain(trimmed)
-            .map(|dom| {
-                normalized_excl
-                    .iter()
-                    .any(|ex| dom == *ex || dom.ends_with(&format!(".{ex}")))
-            })
+            .map(|dom| normalized_excl.iter().any(|ex| is_same_or_subdomain(&dom, ex)))
             .unwrap_or(false);
         if is_excluded {
             removed += 1;
@@ -175,18 +183,32 @@ pub fn clear_auto_hostlist(root: &Path) -> Result<(usize, usize), String> {
     Ok((removed, 0))
 }
 
+fn count_entries_file(path: &Path) -> usize {
+    use std::io::{BufRead, BufReader};
+    let Ok(file) = fs::File::open(path) else {
+        return 0;
+    };
+    BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with('#')
+        })
+        .count()
+}
+
 pub fn list_all(root: &Path) -> Vec<ListMeta> {
     LISTS
         .iter()
         .map(|(name, label, editable)| {
             let path = lists_dir(root).join(name);
             let meta = fs::metadata(&path).ok();
-            let content = fs::read_to_string(&path).unwrap_or_default();
             ListMeta {
                 name: (*name).to_string(),
                 label: (*label).to_string(),
                 editable: *editable,
-                entries: count_entries(&content),
+                entries: count_entries_file(&path),
                 size_bytes: meta.map(|m| m.len()).unwrap_or(0),
             }
         })

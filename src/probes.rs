@@ -244,11 +244,7 @@ fn probe_url(agent: &ureq::Agent, name: &str, url: &str, deep_body: bool) -> Pro
         }
         Err(ureq::Error::Status(code, _)) => ProbeMetric {
             target: name.to_string(),
-            status: if (200..500).contains(&code) && name == "Discord Voice" {
-                ProbeStatus::Degraded
-            } else {
-                ProbeStatus::Degraded
-            },
+            status: ProbeStatus::Degraded,
             latency_ms: Some(elapsed_ms),
             http_status: Some(code),
             bytes_read: 0,
@@ -308,11 +304,13 @@ pub fn probe_canary(agent: &ureq::Agent, name: &str, url: &str) -> ProbeMetric {
     }
 }
 
-pub fn run_canary_probes(targets: &[(&'static str, &'static str)]) -> Vec<ProbeMetric> {
+pub fn run_canary_probes_with(
+    a: &ureq::Agent,
+    targets: &[(&'static str, &'static str)],
+) -> Vec<ProbeMetric> {
     if targets.is_empty() {
         return Vec::new();
     }
-    let a = agent();
     let handles: Vec<_> = targets
         .iter()
         .map(|&(name, url)| {
@@ -335,6 +333,13 @@ pub fn run_canary_probes(targets: &[(&'static str, &'static str)]) -> Vec<ProbeM
             })
         })
         .collect()
+}
+
+pub fn run_canary_probes(targets: &[(&'static str, &'static str)]) -> Vec<ProbeMetric> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    run_canary_probes_with(&agent(), targets)
 }
 
 /// Runs a baseline canary check (with `winws` stopped) and returns:
@@ -377,8 +382,7 @@ pub fn run_quick_health() -> (ProbeMetric, ProbeMetric) {
 
 /// Probes YouTube (deep 48 KB), Discord Gateway, and Telegram Web in parallel
 /// for scoring auto-tune candidates on availability + latency.
-pub fn run_strategy_probe() -> (ProbeMetric, ProbeMetric, ProbeMetric) {
-    let a = agent();
+pub fn run_strategy_probe_with(a: &ureq::Agent) -> (ProbeMetric, ProbeMetric, ProbeMetric) {
     let specs: [(&str, &str, bool); 3] = [
         ("YouTube (deep 48 KB)", "https://www.youtube.com/", true),
         ("Discord Gateway", "https://discord.com/api/v10/gateway", false),
@@ -411,6 +415,10 @@ pub fn run_strategy_probe() -> (ProbeMetric, ProbeMetric, ProbeMetric) {
     let discord = results.pop().unwrap();
     let youtube = results.pop().unwrap();
     (youtube, discord, telegram)
+}
+
+pub fn run_strategy_probe() -> (ProbeMetric, ProbeMetric, ProbeMetric) {
+    run_strategy_probe_with(&agent())
 }
 
 /// Parses the first line of `redirector.googlevideo.com/report_mapping`
@@ -520,7 +528,9 @@ pub fn run_full_diagnostics() -> DiagnosticsReport {
         })
         .collect();
 
-    let canary_handle = std::thread::spawn(|| run_canary_probes(CANARY_TARGETS));
+    let canary_agent = a.clone();
+    let canary_handle =
+        std::thread::spawn(move || run_canary_probes_with(&canary_agent, CANARY_TARGETS));
 
     let mut results: Vec<ProbeMetric> = handles
         .into_iter()

@@ -1,60 +1,74 @@
 # AGENTS.md — zapret-lite
 
-## Архитектура
+## Architecture
 
-Проект использует двухбинарную нативную архитектуру на Rust (подробное обоснование см. в [docs/adr/0001-two-binary-native-egui-architecture.md](docs/adr/0001-two-binary-native-egui-architecture.md)):
+The project uses a two-binary native Rust architecture (see [docs/adr/0001-two-binary-native-egui-architecture.md](docs/adr/0001-two-binary-native-egui-architecture.md) for the rationale):
 
-- **`zapret-lite-svc.exe`** (`src/bin/svc.rs`) — легковесный фоновый Win32-демон: иконка в системном трее, управление дочерним движком (`bin/winws.exe` / `bin/winws2.exe`) через Windows Job Object (`KILL_ON_JOB_CLOSE`), watchdog и IPC-сервер на Named Pipe `\\.\pipe\zapret-lite-svc`.
-- **`zapret-lite.exe`** (`src/main.rs`) — on-demand GUI на `eframe` / `egui` (бэкенд `glow`), запускаемый только по запросу пользователя и общающийся с демоном по Named Pipe.
-- Общая библиотека (`src/lib.rs`, `config.rs`, `ipc.rs`, `lists.rs`, `probes.rs`, `strategies.rs`, `strategy_sync.rs`, `supervisor.rs`, `win32.rs`) разделяется между обоими бинарниками. Корень приложения определяется относительно через `resolve_app_root()` без хардкода проектных путей.
+- **`zapret-lite-svc.exe`** (`src/bin/svc.rs`) — lightweight background Win32 daemon: system tray icon, child engine management (`bin/winws.exe` / `bin/winws2.exe`) via a Windows Job Object (`KILL_ON_JOB_CLOSE`), watchdog, and IPC server on Named Pipe `\\.\pipe\zapret-lite-svc`.
+- **`zapret-lite.exe`** (`src/main.rs`) — on-demand GUI built with `eframe` / `egui` (`glow` backend), launched only on user request and communicating with the daemon over the Named Pipe.
+- Shared library (`src/lib.rs`, `config.rs`, `ipc.rs`, `lists.rs`, `probes.rs`, `strategies.rs`, `strategy_sync.rs`, `supervisor.rs`, `win32.rs`) is used by both binaries. The application root is resolved relatively via `resolve_app_root()` with no hardcoded project paths.
 
-## Структура каталогов
+## Directory Structure
 
-- `src/` — исходники библиотеки, GUI (`main.rs`) и фонового демона (`bin/svc.rs`).
-- `bin/` — единая каноническая папка с движками (`winws.exe`, `winws2.exe`), драйверами (`WinDivert.dll`, `WinDivert64.sys`, `cygwin1.dll`), `*.bin`, `*.lua` и подпапкой списков `bin/lists/`.
-  - В `bin/lists/` хранятся системные списки (`list-general.txt`, `list-exclude.txt`, `list-google.txt`, `ipset-all.txt`, `ipset-exclude.txt`) и пользовательские (`list-general-user.txt`, `list-exclude-user.txt`, `ipset-exclude-user.txt`, `list-auto.txt`).
-- `configs/settings.json` — пользовательские настройки.
-- `strategies/registry.json` — синхронизированный реестр стратегий (99 из репозиториев + 6 встроенных).
-- `packaging/setup/` — отдельный Rust-упаковщик установщика (`zapret-lite-setup.exe`).
-- `scripts/build_dist.ps1` — скрипт сборки переносимого дистрибутива в `dist/`.
+- `src/` — source code for the shared library, GUI (`main.rs`), and background daemon (`bin/svc.rs`).
+- `bin/` — single canonical directory for engines (`winws.exe`, `winws2.exe`), drivers (`WinDivert.dll`, `WinDivert64.sys`, `cygwin1.dll`), `*.bin`, `*.lua`, and the `bin/lists/` subdirectory.
+  - `bin/lists/` stores system lists (`list-general.txt`, `list-exclude.txt`, `list-google.txt`, `ipset-all.txt`, `ipset-exclude.txt`) and user lists (`list-general-user.txt`, `list-exclude-user.txt`, `ipset-exclude-user.txt`, `list-auto.txt`).
+- `configs/settings.json` — user settings.
+- `strategies/registry.json` — synced strategy registry (99 from repositories + 6 built-in).
+- `packaging/setup/` — standalone Rust installer packer (`zapret-lite-setup.exe`).
+- `scripts/build_dist.ps1` — script that builds the portable distribution into `dist/`.
 - `docs/adr/` — Architecture Decision Records.
 
-## Навигация по коду (`graphify`)
+## Code Navigation (`graphify`)
 
-- Перед поиском по коду и чтением исходников начинать с графа знаний `graphify-out/graph.json`: использовать `graphify query "<вопрос>"`, `graphify path "<A>" "<B>"`, `graphify explain "<концепт>"`, `graphify affected "<узел>"`.
-- Читать исходный код точечно по файлам и строкам, найденным через граф.
-- После любых изменений в коде обязательно обновлять граф командой `graphify update .` (при удалении файлов — с флагом `--force`).
+- Before searching the codebase or reading source files, start with the knowledge graph `graphify-out/graph.json`: use `graphify query "<question>"`, `graphify path "<A>" "<B>"`, `graphify explain "<concept>"`, `graphify affected "<node>"`.
+- Read source code selectively by the files and lines identified via the graph.
+- After any code changes, update the graph with `graphify update .` (use `--force` when deleting files).
 
-## Сборка, тесты и упаковка
+## Build, Tests, and Packaging
 
-- Юнит- и интеграционные тесты:
+- Unit and integration tests:
   ```powershell
   cargo test --lib
   ```
-- Релизная сборка и обновление рабочих бинарников в корне:
+- Release build and updating the active binaries in the root directory:
   ```powershell
   cargo build --release
   Copy-Item target\release\zapret-lite.exe .\zapret-lite.exe -Force
   Copy-Item target\release\zapret-lite-svc.exe .\zapret-lite-svc.exe -Force
   ```
-- Переносимая сборка дистрибутива (со статическим CRT `RUSTFLAGS="-C target-feature=+crt-static"`, без зависимости от `VCRUNTIME140.dll`):
+- Portable distribution build (with static CRT `RUSTFLAGS="-C target-feature=+crt-static"`, no dependency on `VCRUNTIME140.dll`):
   ```powershell
   .\scripts\build_dist.ps1
   ```
-- **Запрещено включать в `dist/` и коммитить в чистый релиз** личные файлы и бэкапы: `bin/lists/*-user.txt`, `bin/lists/list-auto.txt`, `bin/lists/*.bak-roblox`, `configs/settings.json`.
+- **Do not include in `dist/` or commit to a clean release** personal files or backups: `bin/lists/*-user.txt`, `bin/lists/list-auto.txt`, `bin/lists/*.bak-roblox`, `configs/settings.json`.
 
-## Внешние привязки Windows
+## Windows External Bindings
 
-- **Планировщик заданий**: задача `ZapretLite` запускает `<корень>\zapret-lite-svc.exe --autostart` с `WorkingDirectory = <корень>`, `Priority = 1` (`High`), `RunLevel = Highest`. Управляется через IPC-команду `{"cmd":"set_autostart","enabled":true}`.
-- **Приоритеты процессов**: `zapret-lite-svc.exe` работает с `High`, дочерний `winws.exe` / `winws2.exe` — с `AboveNormal`.
-- **Named Pipe**: `\\.\pipe\zapret-lite-svc` с DACL `BA` (Built-in Administrators) + `SY` (SYSTEM). Проверка состояния: `{"cmd":"status"}`; корректная остановка: `{"cmd":"shutdown"}`.
-- **Ярлык меню Пуск**: `%APPDATA%\Microsoft\Windows\Start Menu\Programs\zapret-lite.lnk` (`TargetPath`, `WorkingDirectory`, `IconLocation = <корень>\app.ico,0`).
-- **Иконка трея**: `HKCU\Control Panel\NotifyIconSettings\<id>` — для актуального пути `zapret-lite-svc.exe` должно быть выставлено `IsPromoted = 1`.
+- **Task Scheduler**: task `ZapretLite` launches `<root>\zapret-lite-svc.exe --autostart` with `WorkingDirectory = <root>`, `Priority = 1` (`High`), `RunLevel = Highest`. Managed via IPC command `{"cmd":"set_autostart","enabled":true}`.
+- **Process priorities**: `zapret-lite-svc.exe` runs at `High`; child `winws.exe` / `winws2.exe` runs at `AboveNormal`.
+- **Named Pipe**: `\\.\pipe\zapret-lite-svc` with DACL `BA` (Built-in Administrators) + `SY` (SYSTEM). Status check: `{"cmd":"status"}`; graceful shutdown: `{"cmd":"shutdown"}`.
+- **Start Menu shortcut**: `%APPDATA%\Microsoft\Windows\Start Menu\Programs\zapret-lite.lnk` (`TargetPath`, `WorkingDirectory`, `IconLocation = <root>\app.ico,0`).
+- **Tray icon**: `HKCU\Control Panel\NotifyIconSettings\<id>` — `IsPromoted = 1` must be set for the current path to `zapret-lite-svc.exe`.
 
-## Инженерные правила
+## Development Environment (T3 Code)
 
-- **Проверка гипотез фактами**: любые предположения и диагнозы проверять по логам, IPC-ответам, системным процессам/событиям и воспроизведению, а не принимать на веру.
-- **Реальные тесты без заглушек**: писать тесты, проверяющие реальную логику и контракты, без фиктивных заглушек с безусловным `pass`.
-- **Актуализация `GEMINI.md`**: после значимых изменений в коде, архитектуре, UI, сборке или релизном цикле обязательно обновлять `GEMINI.md` — удалять устаревшую и потерявшую актуальность информацию и добавлять свежую, чтобы файл оставался кратким и точным источником текущего состояния проекта.
-- **Описания релизов GitHub**: не добавлять в release notes секции и пункты про тесты (только пользовательские изменения, фиксы, установку и примечание об ИИ-авторстве).
-- **Границы ответственности**: не перезаписывать и не изменять родительский файл правил `D:\Projects\AI_Projects\ProgramsMods\AGENTS.md`.
+- Development is done in **T3 Code** — use available T3 Code capabilities (`orchestrator_capabilities`, `delegate_task`, `request_secret`, etc.) when working on tasks.
+- For writing and editing prose/text (release notes, documentation, README, etc.), delegate the task via `delegate_task` to the local **Qwen4-35B-A3B** model (`providerInstanceId: "opencode"`, `model: "polystrata/qwen4-35b-a3b-ud-iq4_xs"`).
+
+## Lightweight & Simplicity Principles
+
+`zapret-lite` is a compact, public "set and forget" tool — not a feature-heavy control suite. Keep it light across four dimensions:
+
+- **Background footprint**: keep `zapret-lite-svc.exe` minimal in idle RAM and CPU. Do not add background threads, polling loops, or always-on hooks unless strictly necessary; disabled features must have zero runtime overhead.
+- **Dependencies & binary size**: do not add new crates, external runtimes (no WebView, Electron, or heavy frameworks), or large assets without explicit justification. Prefer reusing existing modules and Win32 APIs.
+- **Startup & responsiveness**: keep GUI startup instant and UI interactions non-blocking.
+- **UX simplicity**: prioritize "set and forget" defaults, clear diagnostics, and `AutoTune` over new toggles and settings. Keep the Home layout builder as-is and do not expand its complexity further. Before adding a new feature or option, ensure it solves a real user problem without cluttering the interface.
+
+## Engineering Rules
+
+- **Verify hypotheses with facts**: validate all assumptions and diagnoses against logs, IPC responses, system processes/events, and reproduction rather than taking them on faith.
+- **Real tests without stubs**: write tests that verify real logic and contracts, with no dummy stubs that unconditionally pass.
+- **Keep `GEMINI.md` up to date**: after significant changes in code, architecture, UI, build, or release workflow, update `GEMINI.md` — remove outdated information and add current details so it stays a concise, accurate source of truth for the project state.
+- **GitHub release notes**: follow [docs/release_notes_template.md](docs/release_notes_template.md) strictly (no emojis, no sections or bullet points about tests — only user-facing changes, fixes, installation, and the AI-authorship note).
+- **Boundaries of responsibility**: do not overwrite or modify the parent rules file `D:\Projects\AI_Projects\ProgramsMods\AGENTS.md`.

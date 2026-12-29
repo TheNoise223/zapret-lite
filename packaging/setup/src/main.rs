@@ -1,22 +1,53 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod sha256;
+
+include!(concat!(env!("OUT_DIR"), "/addons_catalog.rs"));
+
+use std::collections::BTreeSet;
 use std::ffi::c_void;
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PIPE_NAME: &str = r"\\.\pipe\zapret-lite-svc";
 const MB_OK: u32 = 0x0000_0000;
 const MB_ICONERROR: u32 = 0x0000_0010;
+const MB_ICONWARNING: u32 = 0x0000_0030;
+
+const WS_OVERLAPPED: u32 = 0x0000_0000;
+const WS_CAPTION: u32 = 0x00C0_0000;
+const WS_SYSMENU: u32 = 0x0008_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_CHILD: u32 = 0x4000_0000;
+const WS_TABSTOP: u32 = 0x0001_0000;
+const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
+const BS_DEFPUSHBUTTON: u32 = 0x0000_0001;
+const BM_GETCHECK: u32 = 0x00F0;
+const BM_SETCHECK: u32 = 0x00F1;
+const BST_CHECKED: usize = 1;
+const WM_COMMAND: u32 = 0x0111;
+const WM_CLOSE: u32 = 0x0010;
+const WM_DESTROY: u32 = 0x0002;
+const WM_SETFONT: u32 = 0x0030;
+const SW_SHOW: i32 = 5;
+const COLOR_BTNFACE: isize = 16;
+const DEFAULT_GUI_FONT: i32 = 17;
+const ID_BTN_INSTALL: usize = 1001;
+const ID_BTN_CANCEL: usize = 1002;
+const ID_CHK_BASE: usize = 2000;
 
 static PAYLOAD: &[u8] = include_bytes!("../payload.tar.gz");
 
 const PRESERVED_REL_PATHS: &[&str] = &[
     r"configs\settings.json",
+    r"configs\addons_installed.json",
+    r"configs\ui_state.json",
     r"bin\lists\list-general-user.txt",
     r"bin\lists\list-exclude-user.txt",
     r"bin\lists\ipset-exclude-user.txt",
@@ -24,20 +55,344 @@ const PRESERVED_REL_PATHS: &[&str] = &[
     r"bin\lists\list-auto.txt",
 ];
 
+#[repr(C)]
+struct WndClassW {
+    style: u32,
+    lpfn_wnd_proc: Option<unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize>,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: *mut c_void,
+    h_icon: *mut c_void,
+    h_cursor: *mut c_void,
+    hbr_background: *mut c_void,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Msg {
+    hwnd: *mut c_void,
+    message: u32,
+    w_param: usize,
+    l_param: isize,
+    time: u32,
+    pt: Point,
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, utype: u32) -> i32;
+    fn RegisterClassW(wc: *const WndClassW) -> u16;
+    fn CreateWindowExW(
+        ex_style: u32,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: *mut c_void,
+        menu: *mut c_void,
+        instance: *mut c_void,
+        param: *mut c_void,
+    ) -> *mut c_void;
+    fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> isize;
+    fn SendMessageW(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> isize;
+    fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
+    fn UpdateWindow(hwnd: *mut c_void) -> i32;
+    fn GetMessageW(msg: *mut Msg, hwnd: *mut c_void, min: u32, max: u32) -> i32;
+    fn TranslateMessage(msg: *const Msg) -> i32;
+    fn DispatchMessageW(msg: *const Msg) -> isize;
+    fn PostQuitMessage(code: i32);
+    fn DestroyWindow(hwnd: *mut c_void) -> i32;
+    fn GetSystemMetrics(index: i32) -> i32;
+    fn LoadCursorW(instance: *mut c_void, name: *const u16) -> *mut c_void;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn GetStockObject(i: i32) -> *mut c_void;
+}
+
+static DIALOG_ACCEPTED: AtomicBool = AtomicBool::new(false);
+static DIALOG_CHECKBOXES: std::sync::Mutex<Vec<(usize, isize)>> = std::sync::Mutex::new(Vec::new());
+static DIALOG_SELECTED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+unsafe extern "system" fn dialog_wnd_proc(
+    hwnd: *mut c_void,
+    msg: u32,
+    wp: usize,
+    lp: isize,
+) -> isize {
+    match msg {
+        WM_COMMAND => {
+            let id = wp & 0xFFFF;
+            if id == ID_BTN_INSTALL {
+                if let Ok(chks) = DIALOG_CHECKBOXES.lock() {
+                    let mut picked = Vec::new();
+                    for &(idx, chk_hwnd) in chks.iter() {
+                        if SendMessageW(chk_hwnd as *mut c_void, BM_GETCHECK, 0, 0)
+                            == BST_CHECKED as isize
+                        {
+                            picked.push(idx);
+                        }
+                    }
+                    if let Ok(mut sel) = DIALOG_SELECTED.lock() {
+                        *sel = picked;
+                    }
+                }
+                DIALOG_ACCEPTED.store(true, Ordering::SeqCst);
+                let _ = DestroyWindow(hwnd);
+                return 0;
+            } else if id == ID_BTN_CANCEL {
+                DIALOG_ACCEPTED.store(false, Ordering::SeqCst);
+                let _ = DestroyWindow(hwnd);
+                return 0;
+            }
+        }
+        WM_CLOSE => {
+            DIALOG_ACCEPTED.store(false, Ordering::SeqCst);
+            let _ = DestroyWindow(hwnd);
+            return 0;
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            return 0;
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
 }
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn show_error(msg: &str) {
+fn show_msg(title: &str, msg: &str, flags: u32) {
     let t = wide(msg);
-    let c = wide("zapret-lite — ошибка установки");
+    let c = wide(title);
     unsafe {
-        let _ = MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONERROR);
+        let _ = MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | flags);
+    }
+}
+
+fn show_error(msg: &str) {
+    show_msg("zapret-lite — ошибка установки", msg, MB_ICONERROR);
+}
+
+fn show_warning(msg: &str) {
+    show_msg("zapret-lite — дополнения", msg, MB_ICONWARNING);
+}
+
+/// Shows a minimal native Win32 dialog generated directly from `CATALOG_ADDONS`.
+/// Returns `Some(selected_ids)` on Install, `None` on Cancel.
+fn show_options_dialog(initial: &BTreeSet<String>) -> Option<BTreeSet<String>> {
+    DIALOG_ACCEPTED.store(false, Ordering::SeqCst);
+    if let Ok(mut sel) = DIALOG_SELECTED.lock() {
+        sel.clear();
+    }
+
+    let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let cls_name = wide("ZapretLiteSetupOptions");
+    let wc = WndClassW {
+        style: 0,
+        lpfn_wnd_proc: Some(dialog_wnd_proc),
+        cb_cls_extra: 0,
+        cb_wnd_extra: 0,
+        h_instance: hinst,
+        h_icon: std::ptr::null_mut(),
+        h_cursor: unsafe { LoadCursorW(std::ptr::null_mut(), 32512 as *const u16) },
+        hbr_background: COLOR_BTNFACE as *mut c_void,
+        lpsz_menu_name: std::ptr::null(),
+        lpsz_class_name: cls_name.as_ptr(),
+    };
+    unsafe {
+        let _ = RegisterClassW(&wc);
+    }
+
+    let width = 460;
+    let row_h = 44;
+    let height = 132 + (CATALOG_ADDONS.len() as i32 * row_h);
+    let screen_w = unsafe { GetSystemMetrics(0) };
+    let screen_h = unsafe { GetSystemMetrics(1) };
+    let x = (screen_w - width) / 2;
+    let y = (screen_h - height) / 2;
+
+    let title = wide("Установка zapret-lite");
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            cls_name.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            x,
+            y,
+            width,
+            height,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null_mut(),
+        )
+    };
+    if hwnd.is_null() {
+        return Some(initial.clone());
+    }
+
+    let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
+    let static_cls = wide("STATIC");
+    let button_cls = wide("BUTTON");
+
+    let header_txt = wide("Выберите дополнительные настройки и модули:");
+    let h_header = unsafe {
+        CreateWindowExW(
+            0,
+            static_cls.as_ptr(),
+            header_txt.as_ptr(),
+            WS_CHILD | WS_VISIBLE,
+            18,
+            14,
+            width - 44,
+            22,
+            hwnd,
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe {
+        let _ = SendMessageW(h_header, WM_SETFONT, font as usize, 1);
+    }
+
+    let mut checkboxes = Vec::with_capacity(CATALOG_ADDONS.len());
+    for (idx, addon) in CATALOG_ADDONS.iter().enumerate() {
+        let top = 44 + (idx as i32 * row_h);
+        let label = wide(addon.title);
+        let chk = unsafe {
+            CreateWindowExW(
+                0,
+                button_cls.as_ptr(),
+                label.as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                18,
+                top,
+                width - 44,
+                20,
+                hwnd,
+                (ID_CHK_BASE + idx) as *mut c_void,
+                hinst,
+                std::ptr::null_mut(),
+            )
+        };
+        let desc = wide(addon.description);
+        let h_desc = unsafe {
+            CreateWindowExW(
+                0,
+                static_cls.as_ptr(),
+                desc.as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                38,
+                top + 20,
+                width - 66,
+                18,
+                hwnd,
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null_mut(),
+            )
+        };
+        unsafe {
+            let _ = SendMessageW(chk, WM_SETFONT, font as usize, 1);
+            let _ = SendMessageW(h_desc, WM_SETFONT, font as usize, 1);
+            if initial.contains(addon.id) {
+                let _ = SendMessageW(chk, BM_SETCHECK, BST_CHECKED, 0);
+            }
+        }
+        checkboxes.push((idx, chk as isize));
+    }
+    if let Ok(mut chks) = DIALOG_CHECKBOXES.lock() {
+        *chks = checkboxes;
+    }
+
+    let btn_y = height - 76;
+    let ok_txt = wide("Установить");
+    let cancel_txt = wide("Отмена");
+    let btn_ok = unsafe {
+        CreateWindowExW(
+            0,
+            button_cls.as_ptr(),
+            ok_txt.as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+            width - 216,
+            btn_y,
+            96,
+            28,
+            hwnd,
+            ID_BTN_INSTALL as *mut c_void,
+            hinst,
+            std::ptr::null_mut(),
+        )
+    };
+    let btn_cancel = unsafe {
+        CreateWindowExW(
+            0,
+            button_cls.as_ptr(),
+            cancel_txt.as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            width - 112,
+            btn_y,
+            84,
+            28,
+            hwnd,
+            ID_BTN_CANCEL as *mut c_void,
+            hinst,
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe {
+        let _ = SendMessageW(btn_ok, WM_SETFONT, font as usize, 1);
+        let _ = SendMessageW(btn_cancel, WM_SETFONT, font as usize, 1);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = UpdateWindow(hwnd);
+    }
+
+    let mut msg = Msg::default();
+    while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+    }
+    if let Ok(mut chks) = DIALOG_CHECKBOXES.lock() {
+        chks.clear();
+    }
+
+    if DIALOG_ACCEPTED.load(Ordering::SeqCst) {
+        let mut selected = BTreeSet::new();
+        if let Ok(picked) = DIALOG_SELECTED.lock() {
+            for &idx in picked.iter() {
+                if let Some(addon) = CATALOG_ADDONS.get(idx) {
+                    selected.insert(addon.id.to_string());
+                }
+            }
+        }
+        Some(selected)
+    } else {
+        None
     }
 }
 
@@ -60,12 +415,20 @@ struct Options {
     target_dir: PathBuf,
     launch: bool,
     shortcut: bool,
+    update_mode: bool,
+    silent: bool,
+    force_enable: BTreeSet<String>,
+    force_disable: BTreeSet<String>,
 }
 
 fn parse_args() -> Result<Options, String> {
     let mut target_dir = default_install_dir();
     let mut launch = true;
     let mut shortcut = true;
+    let mut update_mode = false;
+    let mut silent = false;
+    let mut force_enable = BTreeSet::new();
+    let mut force_disable = BTreeSet::new();
 
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -78,6 +441,25 @@ fn parse_args() -> Result<Options, String> {
             }
             "--no-launch" => launch = false,
             "--no-shortcut" => shortcut = false,
+            "--update" => update_mode = true,
+            "--silent" => silent = true,
+            "--with-spotify-rpc" => {
+                force_enable.insert("spotify-rpc".to_string());
+            }
+            "--with-addon" => {
+                let id = it
+                    .next()
+                    .ok_or_else(|| "Для --with-addon требуется идентификатор".to_string())?;
+                force_enable.insert(id);
+            }
+            other if other.starts_with("--no-") => {
+                let id = &other["--no-".len()..];
+                if CATALOG_ADDONS.iter().any(|a| a.id == id) {
+                    force_disable.insert(id.to_string());
+                } else {
+                    return Err(format!("Неизвестный параметр: {other}"));
+                }
+            }
             other => return Err(format!("Неизвестный параметр: {other}")),
         }
     }
@@ -85,6 +467,10 @@ fn parse_args() -> Result<Options, String> {
         target_dir,
         launch,
         shortcut,
+        update_mode,
+        silent,
+        force_enable,
+        force_disable,
     })
 }
 
@@ -98,7 +484,6 @@ fn pipe_exchange(req: &str) -> Option<String> {
     Some(line)
 }
 
-/// Shuts down an existing daemon ONLY if it is running from `target_dir`.
 fn stop_existing_if_matching(target_dir: &Path) {
     let Some(status) = pipe_exchange(r#"{"cmd":"status"}"#) else {
         return;
@@ -129,7 +514,6 @@ fn is_preserved_user_file(rel: &Path) -> bool {
         .any(|p| p.eq_ignore_ascii_case(&rel_norm))
 }
 
-/// Stops and removes WinDivert kernel driver services so `WinDivert64.sys` can be replaced.
 fn stop_windivert_drivers() {
     let sc = system32("sc.exe");
     for svc in ["WinDivert", "WinDivert14"] {
@@ -147,6 +531,7 @@ fn stop_windivert_drivers() {
     }
 }
 
+/// Streaming byte comparison (64 KB chunks) to avoid loading large files like `cygwin1.dll` into RAM.
 fn files_identical(a: &Path, b: &Path) -> bool {
     let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else {
         return false;
@@ -154,9 +539,28 @@ fn files_identical(a: &Path, b: &Path) -> bool {
     if ma.len() != mb.len() {
         return false;
     }
-    match (fs::read(a), fs::read(b)) {
-        (Ok(ba), Ok(bb)) => ba == bb,
-        _ => false,
+    let (Ok(mut fa), Ok(mut fb)) = (File::open(a), File::open(b)) else {
+        return false;
+    };
+    let mut ba = [0u8; 65_536];
+    let mut bb = [0u8; 65_536];
+    loop {
+        let Ok(na) = fa.read(&mut ba) else {
+            return false;
+        };
+        if na == 0 {
+            return true;
+        }
+        let mut read_b = 0usize;
+        while read_b < na {
+            match fb.read(&mut bb[read_b..na]) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => read_b += n,
+            }
+        }
+        if ba[..na] != bb[..na] {
+            return false;
+        }
     }
 }
 
@@ -204,7 +608,6 @@ fn copy_tree(stage_root: &Path, cur: &Path, dst_root: &Path) -> Result<(), Strin
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
             }
-            // Keep existing user settings and lists intact when updating.
             if dst.exists() && is_preserved_user_file(rel) {
                 continue;
             }
@@ -242,8 +645,245 @@ fn create_start_menu_shortcut(target_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn load_installed_addons(target_dir: &Path) -> BTreeSet<String> {
+    let path = target_dir.join("configs").join("addons_installed.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return BTreeSet::new();
+    };
+    let mut set = BTreeSet::new();
+    for addon in CATALOG_ADDONS {
+        if addon.kind == AddonKind::BinaryAddon && raw.contains(&format!("\"{}\"", addon.id)) {
+            set.insert(addon.id.to_string());
+        }
+    }
+    set
+}
+
+fn save_installed_addons(target_dir: &Path, release_tag: &str, installed: &BTreeSet<String>) {
+    let cfg_dir = target_dir.join("configs");
+    let _ = fs::create_dir_all(&cfg_dir);
+    let ids: Vec<String> = installed.iter().map(|id| format!("    \"{id}\"")).collect();
+    let json = format!(
+        "{{\n  \"release_tag\": \"{release_tag}\",\n  \"installed\": [\n{}\n  ]\n}}\n",
+        ids.join(",\n")
+    );
+    let _ = fs::write(cfg_dir.join("addons_installed.json"), json);
+}
+
+fn read_json_bool(raw: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\"");
+    let pos = raw.find(&needle)?;
+    let rest = raw[pos + needle.len()..].trim_start().strip_prefix(':')?.trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Patches only `config_toggle` boolean keys in `configs/settings.json` without disturbing other user settings.
+fn patch_settings_toggles(target_dir: &Path, selected: &BTreeSet<String>) {
+    let path = target_dir.join("configs").join("settings.json");
+    let Ok(mut raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    for addon in CATALOG_ADDONS {
+        if addon.kind != AddonKind::ConfigToggle || addon.setting_key.is_empty() {
+            continue;
+        }
+        let val = if selected.contains(addon.id) { "true" } else { "false" };
+        let needle = format!("\"{}\"", addon.setting_key);
+        if let Some(pos) = raw.find(&needle) {
+            let after_key = pos + needle.len();
+            if let Some(colon_rel) = raw[after_key..].find(':') {
+                let val_start_rel = raw[after_key + colon_rel + 1..]
+                    .find(|c: char| !c.is_whitespace())
+                    .unwrap_or(0);
+                let vs = after_key + colon_rel + 1 + val_start_rel;
+                if raw[vs..].starts_with("true") {
+                    raw.replace_range(vs..vs + 4, val);
+                } else if raw[vs..].starts_with("false") {
+                    raw.replace_range(vs..vs + 5, val);
+                }
+            }
+        } else if let Some(close) = raw.rfind('}') {
+            let prefix = if raw[..close].trim_end().ends_with('{') {
+                ""
+            } else {
+                ",\n"
+            };
+            raw.insert_str(close, &format!("{prefix}  \"{}\": {val}\n", addon.setting_key));
+        }
+    }
+    let _ = fs::write(path, raw);
+}
+
+fn find_manifest_sha256(manifest: &str, addon_id: &str) -> Option<(String, String)> {
+    let needle = format!("\"id\"");
+    let mut offset = 0;
+    while let Some(rel) = manifest[offset..].find(&needle) {
+        let pos = offset + rel;
+        let obj_start = manifest[..pos].rfind('{')?;
+        let obj_end = manifest[pos..].find('}')? + pos + 1;
+        let obj = &manifest[obj_start..obj_end];
+        if obj.contains(&format!("\"{addon_id}\"")) {
+            let extract = |k: &str| -> Option<String> {
+                let p = obj.find(&format!("\"{k}\""))?;
+                let r = obj[p + k.len() + 2..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+                let e = r.find('"')?;
+                Some(r[..e].to_string())
+            };
+            let asset = extract("asset")?;
+            let sha = extract("sha256")?;
+            return Some((asset, sha.to_ascii_lowercase()));
+        }
+        offset = obj_end;
+    }
+    None
+}
+
+fn download_file(url: &str, dst: &Path) -> Result<(), String> {
+    let out = Command::new(system32("curl.exe"))
+        .args(["-fSL", "--retry", "2", "--max-time", "90", "-o"])
+        .arg(dst)
+        .arg(url)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("curl.exe: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Ошибка скачивания {url}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn install_selected_binary_addons(
+    tmp_base: &Path,
+    target_dir: &Path,
+    release_tag: &str,
+    selected: &BTreeSet<String>,
+) -> (BTreeSet<String>, Vec<String>) {
+    let wanted: Vec<&CatalogAddon> = CATALOG_ADDONS
+        .iter()
+        .filter(|a| a.kind == AddonKind::BinaryAddon && selected.contains(a.id))
+        .collect();
+    if wanted.is_empty() {
+        return (BTreeSet::new(), Vec::new());
+    }
+
+    let base_url = format!("https://github.com/{GITHUB_REPO}/releases/download/{release_tag}");
+    let manifest_path = tmp_base.join("zapret-lite-addons-manifest.json");
+    if let Err(e) = download_file(
+        &format!("{base_url}/zapret-lite-addons-manifest.json"),
+        &manifest_path,
+    ) {
+        return (BTreeSet::new(), vec![format!("Не удалось загрузить манифест дополнений: {e}")]);
+    }
+    let Ok(manifest_raw) = fs::read_to_string(&manifest_path) else {
+        return (BTreeSet::new(), vec!["Не удалось прочитать манифест дополнений".to_string()]);
+    };
+
+    let mut installed = BTreeSet::new();
+    let mut warnings = Vec::new();
+    for addon in wanted {
+        let Some((asset, expected_sha)) = find_manifest_sha256(&manifest_raw, addon.id) else {
+            warnings.push(format!("Дополнение {} не найдено в манифесте {release_tag}", addon.id));
+            continue;
+        };
+        let archive_path = tmp_base.join(&asset);
+        if let Err(e) = download_file(&format!("{base_url}/{asset}"), &archive_path) {
+            warnings.push(format!("{}: {e}", addon.id));
+            continue;
+        }
+        match sha256::sha256_file_hex(&archive_path) {
+            Ok(actual) if actual == expected_sha => {}
+            Ok(actual) => {
+                warnings.push(format!(
+                    "{}: несовпадение SHA-256 (ожидался {expected_sha}, получен {actual})",
+                    addon.id
+                ));
+                continue;
+            }
+            Err(e) => {
+                warnings.push(format!("{}: ошибка SHA-256: {e}", addon.id));
+                continue;
+            }
+        }
+        let addon_stage = tmp_base.join(format!("addon_stage_{}", addon.id));
+        let _ = fs::remove_dir_all(&addon_stage);
+        if fs::create_dir_all(&addon_stage).is_err() {
+            warnings.push(format!("{}: не удалось создать временную папку", addon.id));
+            continue;
+        }
+        let out = Command::new(system32("tar.exe"))
+            .args([
+                "-xzf",
+                &archive_path.to_string_lossy(),
+                "-C",
+                &addon_stage.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if !matches!(out, Ok(o) if o.status.success()) {
+            warnings.push(format!("{}: ошибка распаковки архива", addon.id));
+            continue;
+        }
+        let dst_dir = match addon.install_mode {
+            InstallMode::ReplaceCore => target_dir.to_path_buf(),
+            InstallMode::Sidecar => target_dir.join("bin").join("addons").join(addon.id),
+            InstallMode::None => continue,
+        };
+        if let Err(e) = copy_tree(&addon_stage, &addon_stage, &dst_dir) {
+            warnings.push(format!("{}: ошибка копирования: {e}", addon.id));
+            continue;
+        }
+        installed.insert(addon.id.to_string());
+    }
+    (installed, warnings)
+}
+
+fn build_initial_selection(target_dir: &Path, opts: &Options) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    let existing_settings = fs::read_to_string(target_dir.join("configs").join("settings.json")).ok();
+    let existing_addons = load_installed_addons(target_dir);
+
+    for addon in CATALOG_ADDONS {
+        let on = match addon.kind {
+            AddonKind::BinaryAddon => existing_addons.contains(addon.id) || addon.default_enabled,
+            AddonKind::ConfigToggle => existing_settings
+                .as_deref()
+                .and_then(|raw| read_json_bool(raw, addon.setting_key))
+                .unwrap_or(addon.default_enabled),
+        };
+        if on {
+            set.insert(addon.id.to_string());
+        }
+    }
+    for id in &opts.force_enable {
+        set.insert(id.clone());
+    }
+    for id in &opts.force_disable {
+        set.remove(id);
+    }
+    set
+}
+
 fn run() -> Result<(), String> {
     let opts = parse_args()?;
+    let initial = build_initial_selection(&opts.target_dir, &opts);
+    let selected = if opts.update_mode || opts.silent {
+        initial
+    } else {
+        match show_options_dialog(&initial) {
+            Some(s) => s,
+            None => return Ok(()), // User cancelled
+        }
+    };
+
     let tmp_base = std::env::temp_dir().join(format!("zapret_lite_setup_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_base);
     fs::create_dir_all(&tmp_base).map_err(|e| format!("mkdir temp: {e}"))?;
@@ -272,14 +912,36 @@ fn run() -> Result<(), String> {
             ));
         }
 
+        let release_tag = fs::read_to_string(stage.join("version.txt"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
         stop_existing_if_matching(&opts.target_dir);
         stop_windivert_drivers();
         fs::create_dir_all(&opts.target_dir)
             .map_err(|e| format!("Не удалось создать {}: {e}", opts.target_dir.display()))?;
         copy_tree(&stage, &stage, &opts.target_dir)?;
 
+        if !opts.update_mode {
+            patch_settings_toggles(&opts.target_dir, &selected);
+        }
+
+        let (installed_bin_addons, addon_warnings) = if !release_tag.is_empty() {
+            install_selected_binary_addons(&tmp_base, &opts.target_dir, &release_tag, &selected)
+        } else {
+            (BTreeSet::new(), Vec::new())
+        };
+        if !installed_bin_addons.is_empty() || !opts.update_mode {
+            save_installed_addons(&opts.target_dir, &release_tag, &installed_bin_addons);
+        }
+        if !addon_warnings.is_empty() && !opts.silent {
+            show_warning(&format!(
+                "Базовая установка выполнена, но часть дополнений не установилась:\n\n{}",
+                addon_warnings.join("\n")
+            ));
+        }
+
         if opts.shortcut {
-            // Shortcut failure should not abort an otherwise working installation.
             let _ = create_start_menu_shortcut(&opts.target_dir);
         }
 

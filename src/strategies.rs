@@ -195,8 +195,32 @@ pub fn all_strategies(root: &Path) -> Vec<StrategyMeta> {
     out
 }
 
+/// Counts total unique strategies (built-in + cached registry) without cloning entries.
+pub fn count(root: &Path) -> usize {
+    let builtins = builtin_strategies();
+    with_registry(root, |reg| {
+        let extra = reg
+            .entries
+            .iter()
+            .filter(|e| !builtins.iter().any(|b| b.id == e.id))
+            .count();
+        builtins.len() + extra
+    })
+}
+
 pub fn find_in(root: &Path, id: &str) -> Option<StrategyMeta> {
-    all_strategies(root).into_iter().find(|s| s.id == id)
+    if let Some(m) = builtin_strategies().into_iter().find(|s| s.id == id) {
+        return Some(m);
+    }
+    with_registry(root, |reg| {
+        reg.entries.iter().find(|e| e.id == id).map(|e| StrategyMeta {
+            id: e.id.clone(),
+            name: e.name.clone(),
+            description: e.description.clone(),
+            engine: e.engine,
+            source: e.source,
+        })
+    })
 }
 
 /// Curated fast subset for watchdog auto-healing and quick auto-tune (~8 candidates).

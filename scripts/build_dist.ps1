@@ -81,6 +81,12 @@ $defaultSettings = @"
 
 Copy-Item "$root\strategies\registry.json" "$stageDir\strategies\" -Force
 
+$cargoToml = Get-Content (Join-Path $root 'Cargo.toml') -Raw -Encoding UTF8
+$releaseTag = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { "v$($Matches[1])-lite" } else { "" }
+if ($releaseTag) {
+    [IO.File]::WriteAllText("$stageDir\version.txt", "$releaseTag`n", $utf8NoBom)
+}
+
 Write-Output "=== 3. Pack payload.tar.gz ==="
 if (Test-Path $payloadPath) { Remove-Item $payloadPath -Force }
 & "$env:SystemRoot\System32\tar.exe" -czf $payloadPath -C $stageDir .
@@ -100,7 +106,10 @@ Copy-Item "$setupDir\target\release\zapret-lite-setup.exe" $outExe -Force
 Remove-Item $stageDir -Recurse -Force
 Remove-Item $payloadPath -Force
 
-Write-Output "=== 5. Output ==="
+Write-Output "=== 5. Build optional addons & manifest ==="
+& (Join-Path $root 'scripts\build_addons.ps1') -ReleaseTag $releaseTag
+
+Write-Output "=== 6. Output ==="
 $item = Get-Item $outExe
 $hash = (Get-FileHash $outExe -Algorithm SHA256).Hash
 Write-Output ("File  : {0}" -f $item.FullName)

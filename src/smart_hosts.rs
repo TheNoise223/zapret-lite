@@ -178,7 +178,7 @@ fn fetch_source(url: &str) -> Result<Vec<(String, String)>, String> {
     let agent = build_http_agent(5);
     let resp = agent
         .get(url)
-        .set("User-Agent", "zapret-lite/1.7.0")
+        .set("User-Agent", concat!("zapret-lite/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| format!("{e}"))?;
     let mut buf = String::new();
@@ -306,7 +306,7 @@ pub fn detect_external_hosts_conflicts(
             };
             if normalized_watched
                 .iter()
-                .any(|w| dom == *w || dom.ends_with(&format!(".{w}")))
+                .any(|w| crate::lists::is_same_or_subdomain(&dom, w))
             {
                 let item = format!("{ip_str} {dom}");
                 if seen.insert(item.clone()) {
@@ -366,10 +366,21 @@ fn read_hkcu_internet_settings_proxy() -> Option<(bool, String)> {
         ) -> i32;
     }
 
-    let subkey = crate::win32::to_wide_null(
-        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-    );
-    let enable_name = crate::win32::to_wide_null("ProxyEnable");
+    let subkey: &[u16] = &[
+        b'S' as u16, b'o' as u16, b'f' as u16, b't' as u16, b'w' as u16, b'a' as u16, b'r' as u16,
+        b'e' as u16, b'\\' as u16, b'M' as u16, b'i' as u16, b'c' as u16, b'r' as u16, b'o' as u16,
+        b's' as u16, b'o' as u16, b'f' as u16, b't' as u16, b'\\' as u16, b'W' as u16, b'i' as u16,
+        b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16, b's' as u16, b'\\' as u16, b'C' as u16,
+        b'u' as u16, b'r' as u16, b'r' as u16, b'e' as u16, b'n' as u16, b't' as u16, b'V' as u16,
+        b'e' as u16, b'r' as u16, b's' as u16, b'i' as u16, b'o' as u16, b'n' as u16, b'\\' as u16,
+        b'I' as u16, b'n' as u16, b't' as u16, b'e' as u16, b'r' as u16, b'n' as u16, b'e' as u16,
+        b't' as u16, b' ' as u16, b'S' as u16, b'e' as u16, b't' as u16, b't' as u16, b'i' as u16,
+        b'n' as u16, b'g' as u16, b's' as u16, 0,
+    ];
+    let enable_name: &[u16] = &[
+        b'P' as u16, b'r' as u16, b'o' as u16, b'x' as u16, b'y' as u16, b'E' as u16, b'n' as u16,
+        b'a' as u16, b'b' as u16, b'l' as u16, b'e' as u16, 0,
+    ];
     let mut enable_val: u32 = 0;
     let mut enable_size: u32 = std::mem::size_of::<u32>() as u32;
     let st = unsafe {
@@ -387,8 +398,11 @@ fn read_hkcu_internet_settings_proxy() -> Option<(bool, String)> {
         return Some((false, String::new()));
     }
 
-    let server_name = crate::win32::to_wide_null("ProxyServer");
-    let mut buf = vec![0u16; 260];
+    let server_name: &[u16] = &[
+        b'P' as u16, b'r' as u16, b'o' as u16, b'x' as u16, b'y' as u16, b'S' as u16, b'e' as u16,
+        b'r' as u16, b'v' as u16, b'e' as u16, b'r' as u16, 0,
+    ];
+    let mut buf = [0u16; 260];
     let mut buf_bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
     let st2 = unsafe {
         RegGetValueW(
@@ -444,7 +458,7 @@ pub fn filter_hosts_entries(
     for (ip, dom) in entries {
         let excluded = normalized_excl
             .iter()
-            .any(|ex| dom == *ex || dom.ends_with(&format!(".{ex}")));
+            .any(|ex| crate::lists::is_same_or_subdomain(&dom, ex));
         if excluded {
             filtered += 1;
         } else {

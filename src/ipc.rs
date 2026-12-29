@@ -60,6 +60,8 @@ pub struct StatusPayload {
     pub last_probe: Option<DiagnosticsReport>,
     pub watchdog_status: String,
     #[serde(default)]
+    pub spotify_rpc_available: bool,
+    #[serde(default)]
     pub spotify_rpc_status: String,
     #[serde(default)]
     pub smart_hosts_active: bool,

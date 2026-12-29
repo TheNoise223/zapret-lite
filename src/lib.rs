@@ -5,6 +5,7 @@ pub mod ipc;
 pub mod lists;
 pub mod probes;
 pub mod smart_hosts;
+#[cfg(feature = "spotify-rpc")]
 pub mod spotify_rpc;
 pub mod strategies;
 pub mod strategy_sync;

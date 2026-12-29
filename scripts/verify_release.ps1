@@ -27,7 +27,13 @@ try {
     if ($LASTEXITCODE -ne 0) { Fail "cargo test --lib failed (exit $LASTEXITCODE)" } else { Pass "cargo test --lib passed" }
 
     # 2. Release build
-    Step "2. Cargo release build"
+    Step "2. Cargo release build (+ optional spotify-rpc check)"
+    cargo check --features spotify-rpc --bins
+    if ($LASTEXITCODE -ne 0) {
+        Fail "cargo check --features spotify-rpc --bins failed (exit $LASTEXITCODE)"
+    } else {
+        Pass "cargo check --features spotify-rpc --bins passed"
+    }
     cargo build --release
     if ($LASTEXITCODE -ne 0) {
         Fail "cargo build --release failed (exit $LASTEXITCODE)"
@@ -119,6 +125,29 @@ try {
                 Fail "Forbidden personal files leaked into dist/: $(($forbidden.Name) -join ', ')"
             } else {
                 Pass "dist/ is clean (no personal lists or settings.json)"
+            }
+            $manifestPath = Join-Path $root "dist\zapret-lite-addons-manifest.json"
+            if (!(Test-Path $manifestPath)) {
+                Fail "Missing dist\zapret-lite-addons-manifest.json"
+            } else {
+                try {
+                    $manifest = Get-Content $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    foreach ($a in $manifest.addons) {
+                        $ap = Join-Path $root "dist\$($a.asset)"
+                        if (!(Test-Path $ap)) {
+                            Fail "Missing addon archive: $($a.asset)"
+                        } else {
+                            $sha = (Get-FileHash $ap -Algorithm SHA256).Hash.ToLowerInvariant()
+                            if ($sha -ne ([string]$a.sha256).ToLowerInvariant()) {
+                                Fail "SHA-256 mismatch for $($a.asset)"
+                            } else {
+                                Pass "Addon $($a.id): $($a.asset) SHA-256 OK"
+                            }
+                        }
+                    }
+                } catch {
+                    Fail "Invalid addons manifest JSON: $($_.Exception.Message)"
+                }
             }
         }
     }

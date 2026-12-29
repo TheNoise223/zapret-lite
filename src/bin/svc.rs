@@ -531,6 +531,7 @@ fn handle_request(sup: &Arc<Supervisor>, req: Request) -> (Response, bool) {
         Request::SetAutostart { enabled } => match std::env::current_exe() {
             Ok(exe) => match set_autostart(enabled, &exe) {
                 Ok(state) => {
+                    sup.set_autostart_cached(state);
                     sup.log(if state {
                         "Автозапуск Windows включён (задача ZapretLite)"
                     } else {
@@ -551,50 +552,82 @@ fn handle_request(sup: &Arc<Supervisor>, req: Request) -> (Response, bool) {
     }
 }
 
+fn is_fast_read_only_request(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::Status
+            | Request::GetLogs
+            | Request::ListMeta
+            | Request::ListStrategies
+            | Request::ListRunningApps
+            | Request::CancelAutoTune
+    )
+}
+
 fn spawn_ipc_server(sup: Arc<Supervisor>, hwnd_raw: isize) {
-    std::thread::spawn(move || loop {
-        let server = match PipeServer::create(PIPE_NAME) {
-            Ok(s) => s,
-            Err(e) => {
-                sup.log(format!("Ошибка создания IPC-канала: {e}"));
-                std::thread::sleep(Duration::from_millis(500));
+    std::thread::Builder::new()
+        .name("ipc-server".to_string())
+        .spawn(move || loop {
+            let server = match PipeServer::create(PIPE_NAME) {
+                Ok(s) => s,
+                Err(e) => {
+                    sup.log(format!("Ошибка создания IPC-канала: {e}"));
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+            };
+            if server.connect().is_err() {
                 continue;
             }
-        };
-        if server.connect().is_err() {
-            continue;
-        }
-        let sup_c = Arc::clone(&sup);
-        std::thread::spawn(move || {
             let line = match server.read_line() {
                 Ok(l) if !l.is_empty() => l,
                 _ => {
                     server.disconnect();
-                    return;
+                    continue;
                 }
             };
-            let (resp, should_shutdown) = match serde_json::from_str::<Request>(&line) {
-                Ok(req) => handle_request(&sup_c, req),
-                Err(e) => (
-                    Response::Error {
-                        message: format!("Неверный запрос: {e}"),
-                    },
-                    false,
-                ),
-            };
-            if let Ok(json) = serde_json::to_string(&resp) {
-                let _ = server.write_line(&json);
+            let parsed = serde_json::from_str::<Request>(&line);
+            let fast = matches!(&parsed, Ok(r) if is_fast_read_only_request(r)) || parsed.is_err();
+            if fast {
+                let (resp, should_shutdown) = match parsed {
+                    Ok(req) => handle_request(&sup, req),
+                    Err(e) => (
+                        Response::Error {
+                            message: format!("Неверный запрос: {e}"),
+                        },
+                        false,
+                    ),
+                };
+                if let Ok(json) = serde_json::to_string(&resp) {
+                    let _ = server.write_line(&json);
+                }
+                server.disconnect();
+                if should_shutdown {
+                    std::thread::sleep(Duration::from_millis(50));
+                    unsafe {
+                        let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+                continue;
             }
-            server.disconnect();
+            let sup_c = Arc::clone(&sup);
+            let req = parsed.unwrap();
+            std::thread::spawn(move || {
+                let (resp, should_shutdown) = handle_request(&sup_c, req);
+                if let Ok(json) = serde_json::to_string(&resp) {
+                    let _ = server.write_line(&json);
+                }
+                server.disconnect();
 
-            if should_shutdown {
-                std::thread::sleep(Duration::from_millis(50));
-                unsafe {
-                    let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+                if should_shutdown {
+                    std::thread::sleep(Duration::from_millis(50));
+                    unsafe {
+                        let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
                 }
-            }
-        });
-    });
+            });
+        })
+        .ok();
 }
 
 fn main() {

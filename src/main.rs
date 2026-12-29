@@ -752,8 +752,9 @@ impl ZapretApp {
                         continue;
                     }
                     self.update_checking = false;
+                    self.update_error = Some(error.clone());
                     if !silent {
-                        self.update_error = Some(error);
+                        self.toast = Some((format!("Ошибка проверки обновлений: {error}"), true, Instant::now()));
                     }
                 }
                 WorkerEvent::DaemonShutdown => {
@@ -1181,10 +1182,12 @@ impl ZapretApp {
                                             .selectable_value(
                                                 &mut selected_id,
                                                 meta.id.clone(),
-                                                format!("{} [{:?}]", meta.name, meta.engine),
+                                                format!("{} [{}]", meta.name, meta.engine.label()),
                                             )
                                             .changed()
                                         {
+                                            // Keep draft_settings in sync so saving dirty Settings does not revert strategy_id.
+                                            self.draft_settings.strategy_id = selected_id.clone();
                                             let _ = self
                                                 .tx
                                                 .send(WorkerCmd::SetStrategy(selected_id.clone()));
@@ -1245,12 +1248,10 @@ impl ZapretApp {
                             );
                         });
                         ui.add_space(6.0);
-                        let details_col_w = (ui.available_width() - 350.0).max(140.0);
                         egui::Grid::new("probe_grid")
                             .num_columns(4)
                             .striped(true)
                             .spacing([14.0, 6.0])
-                            .max_col_width(details_col_w)
                             .show(ui, |ui| {
                                 ui.label(RichText::new("Сервис").weak());
                                 ui.label(RichText::new("Статус").weak());
@@ -1678,7 +1679,7 @@ impl ZapretApp {
                 });
                 ui.label(
                     RichText::new(
-                        "Ранжирование: 0 регрессий канареек → доступность YT + Discord → TG + X → число OK → минимальный отклик.",
+                        "Ранжирование: 0 регрессий канареек → доступность YT + Discord → TG → число OK → минимальный отклик.",
                     )
                     .small()
                     .weak(),
@@ -1810,14 +1811,22 @@ impl ZapretApp {
                 |ui| {
                     Self::card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&self.selected_list).strong());
+                        let title = if self.list_dirty {
+                            format!("{} •", self.selected_list)
+                        } else {
+                            self.selected_list.clone()
+                        };
+                        ui.label(RichText::new(title).strong());
                         if !self.list_editable {
                             ui.label(RichText::new("только чтение").weak());
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if self.list_editable
                                 && ui
-                                    .add_enabled(!self.busy, egui::Button::new("Сохранить"))
+                                    .add_enabled(
+                                        !self.busy && self.list_dirty,
+                                        egui::Button::new("Сохранить"),
+                                    )
                                     .clicked()
                             {
                                 let _ = self.tx.send(WorkerCmd::SaveList(
@@ -2606,8 +2615,9 @@ impl ZapretApp {
                     } else {
                         ui.label(RichText::new("Актуально").size(12.0).weak());
                     }
-                } else if self.update_error.is_some() {
-                    ui.colored_label(Color32::from_rgb(248, 113, 113), "Ошибка");
+                } else if let Some(err) = &self.update_error {
+                    ui.colored_label(Color32::from_rgb(248, 113, 113), "Ошибка проверки")
+                        .on_hover_text(err);
                 } else {
                     ui.label(RichText::new("Не проверялось").size(12.0).weak());
                 }
@@ -2834,7 +2844,15 @@ impl ZapretApp {
                     let _ = self.tx.send(WorkerCmd::RefreshLogs);
                 }
                 if ui.button("Копировать").clicked() {
-                    ui.ctx().copy_text(self.logs.join("\n"));
+                    let filter = self.log_filter.to_lowercase();
+                    let text: String = self
+                        .logs
+                        .iter()
+                        .filter(|line| filter.is_empty() || line.to_lowercase().contains(&filter))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.ctx().copy_text(text);
                     self.toast = Some(("Логи скопированы".into(), false, Instant::now()));
                 }
                 if ui.button("Очистить").clicked() {

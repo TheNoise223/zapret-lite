@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "github_repo": "TheNoise223/zapret-lite",
+  "addons": [
+    {
+      "id": "spotify-rpc",
+      "title": "Spotify RPC (статус трека в Discord)",
+      "description": "Подключает опциональный модуль интеграции со Spotify через Discord RPC.",
+      "kind": "binary_addon",
+      "install_mode": "replace_core",
+      "cargo_feature": "spotify-rpc",
+      "asset": "zapret-lite-addon-spotify-rpc.tar.gz",
+      "default_enabled": false
+    },
+    {
+      "id": "youtube-throttle",
+      "title": "YouTubeThrottle (блокировка замедленных нод)",
+      "description": "Перенаправляет заведомо замедленные ноды googlevideo через hosts.",
+      "kind": "config_toggle",
+      "setting_key": "youtube_throttle_enabled",
+      "default_enabled": true
+    },
+    {
+      "id": "smart-hosts",
+      "title": "SmartHosts (внешние списки маршрутизации)",
+      "description": "Синхронизирует проверенные списки переадресации в hosts.",
+      "kind": "config_toggle",
+      "setting_key": "smart_hosts_enabled",
+      "default_enabled": true
+    }
+  ]
+}
