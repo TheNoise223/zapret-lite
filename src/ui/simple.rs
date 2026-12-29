@@ -151,7 +151,10 @@ pub fn render_simple_overview(
                             ))
                             .color(pal.err),
                         );
-                        if ui.small_button(tr("Исправить", "Repair")).clicked() {
+                        if ui
+                            .button(RichText::new(tr("Исправить", "Repair")).size(12.0))
+                            .clicked()
+                        {
                             action = SimpleOverviewAction::RepairDriver;
                         }
                     });
@@ -169,7 +172,10 @@ pub fn render_simple_overview(
                             )
                             .wrap(),
                         );
-                        if ui.small_button(tr("Исправить", "Repair")).clicked() {
+                        if ui
+                            .button(RichText::new(tr("Исправить", "Repair")).size(12.0))
+                            .clicked()
+                        {
                             action = SimpleOverviewAction::RepairDriver;
                         }
                     });

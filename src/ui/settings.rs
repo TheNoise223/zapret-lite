@@ -159,10 +159,13 @@ pub fn render_settings(
                 .color(pal.text_muted),
             );
             if ui
-                .small_button(tr(
-                    "Открыть smarthosts-exclude-user.txt",
-                    "Open smarthosts-exclude-user.txt",
-                ))
+                .button(
+                    RichText::new(tr(
+                        "Открыть smarthosts-exclude-user.txt",
+                        "Open smarthosts-exclude-user.txt",
+                    ))
+                    .size(12.0),
+                )
                 .clicked()
             {
                 action = SettingsAction::OpenSmartHostsExclude;
@@ -498,7 +501,10 @@ pub fn render_settings(
                 for (idx, app) in cx.draft_settings.app_split_apps.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(app).monospace().size(12.0));
-                        if ui.small_button(tr("Удалить", "Remove")).clicked() {
+                        if ui
+                            .button(RichText::new(tr("Удалить", "Remove")).size(12.0))
+                            .clicked()
+                        {
                             remove_idx = Some(idx);
                         }
                     });
@@ -575,7 +581,7 @@ pub fn render_settings(
                                         } else {
                                             tr("+ Добавить", "+ Add")
                                         };
-                                        if ui.small_button(btn_lbl).clicked() {
+                                        if ui.button(RichText::new(btn_lbl).size(12.0)).clicked() {
                                             if already {
                                                 cx.draft_settings.app_split_apps.retain(|x| {
                                                     x != &name_low
@@ -684,7 +690,10 @@ pub fn render_settings(
                     .small()
                     .color(pal.text_muted),
                 );
-                if ui.small_button(tr("Копировать", "Copy")).clicked() {
+                if ui
+                    .button(RichText::new(tr("Копировать", "Copy")).size(12.0))
+                    .clicked()
+                {
                     action = SettingsAction::CopyText(
                         st.app_root.clone(),
                         tr("Путь скопирован", "Path copied"),

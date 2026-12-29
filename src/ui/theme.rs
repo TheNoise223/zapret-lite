@@ -221,11 +221,17 @@ pub fn apply_palette(ctx: &egui::Context, p: Palette) {
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.inactive.bg_fill = p.bg_control;
     visuals.widgets.inactive.weak_bg_fill = p.bg_control;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(
+        1.0_f32,
+        if p.is_dark { p.border } else { p.border_strong },
+    );
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.hovered.bg_fill = p.bg_control_hover;
     visuals.widgets.hovered.weak_bg_fill = p.bg_control_hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(
+        1.2_f32,
+        if p.is_dark { p.border_strong } else { p.accent },
+    );
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.active.bg_fill = p.bg_control_active;
     visuals.widgets.active.weak_bg_fill = p.bg_control_active;

@@ -220,7 +220,7 @@ pub fn render_strategies(
 
         ui.horizontal_wrapped(|ui| {
             if ui
-                .selectable_label(cx.filter_source.is_none(), tr("Все", "All"))
+                .add(egui::Button::new(tr("Все", "All")).selected(cx.filter_source.is_none()))
                 .clicked()
             {
                 *cx.filter_source = None;
@@ -229,7 +229,7 @@ pub fn render_strategies(
                 let count = cx.strategies.iter().filter(|m| m.source == src).count();
                 let label = format!("{} ({count})", src.label());
                 if ui
-                    .selectable_label(*cx.filter_source == Some(src), label)
+                    .add(egui::Button::new(label).selected(*cx.filter_source == Some(src)))
                     .clicked()
                 {
                     *cx.filter_source = Some(src);
@@ -309,7 +309,7 @@ pub fn render_strategies(
                             );
                             if selected
                                 && ui
-                                    .small_button(tr("Копировать ID", "Copy ID"))
+                                    .button(RichText::new(tr("Копировать ID", "Copy ID")).size(12.0))
                                     .on_hover_text(&meta.id)
                                     .clicked()
                             {

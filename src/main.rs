@@ -685,14 +685,14 @@ impl ZapretApp {
                             );
                             if toast.is_error
                                 && ui
-                                    .small_button(tr("Копировать", "Copy"))
+                                    .button(RichText::new(tr("Копировать", "Copy")).size(12.0))
                                     .on_hover_text(tr("Скопировать текст ошибки", "Copy error text"))
                                     .clicked()
                             {
                                 copy_err = true;
                             }
                             if ui
-                                .small_button("×")
+                                .button(RichText::new("×").size(12.0))
                                 .on_hover_text(tr("Закрыть уведомление", "Dismiss notification"))
                                 .clicked()
                             {
@@ -840,7 +840,7 @@ impl eframe::App for ZapretApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let next_lang = if is_en() { LangMode::Ru } else { LangMode::En };
                     if ui
-                        .small_button(if is_en() { "RU" } else { "EN" })
+                        .button(RichText::new(if is_en() { "RU" } else { "EN" }).size(12.0))
                         .on_hover_text(tr("Переключить интерфейс на английский", "Switch interface to Russian"))
                         .clicked()
                     {
@@ -859,7 +859,10 @@ impl eframe::App for ZapretApp {
                             ),
                         };
                         if ui
-                            .selectable_label(self.draft_settings.ui_mode == mode, mode.label())
+                            .add(
+                                egui::Button::new(mode.label())
+                                    .selected(self.draft_settings.ui_mode == mode),
+                            )
                             .on_hover_text(tooltip)
                             .clicked()
                             && self.draft_settings.ui_mode != mode

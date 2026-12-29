@@ -188,7 +188,7 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                 tr("Настроить", "Customize")
             };
             if ui
-                .selectable_label(*cx.home_edit_mode, btn_text)
+                .add(egui::Button::new(btn_text).selected(*cx.home_edit_mode))
                 .on_hover_text(tr(
                     "Настроить порядок, видимость и плотность блоков (Esc)",
                     "Customize block order, visibility, and density (Esc)",
@@ -313,7 +313,10 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                             ))
                             .color(pal.err),
                         );
-                        if ui.small_button(tr("Открыть настройки", "Open settings")).clicked() {
+                        if ui
+                            .button(RichText::new(tr("Открыть настройки", "Open settings")).size(12.0))
+                            .clicked()
+                        {
                             action = OverviewAction::OpenTab(Tab::Settings);
                         }
                     });
@@ -332,7 +335,10 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                             )
                             .wrap(),
                         );
-                        if ui.small_button(tr("Копировать", "Copy")).clicked() {
+                        if ui
+                            .button(RichText::new(tr("Копировать", "Copy")).size(12.0))
+                            .clicked()
+                        {
                             action = OverviewAction::CopyText(
                                 err.clone(),
                                 tr("Ошибка скопирована", "Error copied"),
@@ -366,9 +372,9 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                 ui.set_max_width(inner_w);
                 ui.horizontal(|ui| {
                     warn_triangle(ui, pal.warn);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .small_button(tr("Игнорировать", "Ignore"))
+                            .button(RichText::new(tr("Игнорировать", "Ignore")).size(12.0))
                             .on_hover_text(tr(
                                 "Скрыть предупреждение до изменения этих записей в hosts",
                                 "Hide this warning until these hosts entries change",
@@ -377,7 +383,7 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                         {
                             action = OverviewAction::DismissHostsWarnings(key_to_dismiss.clone());
                         }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(if is_en() {
@@ -425,7 +431,10 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                         )
                         .wrap(),
                     );
-                    if ui.small_button(tr("Копировать", "Copy")).clicked() {
+                    if ui
+                        .button(RichText::new(tr("Копировать", "Copy")).size(12.0))
+                        .clicked()
+                    {
                         action = OverviewAction::CopyText(
                             st.external_hosts_warnings.join("\n"),
                             tr("Список записей hosts скопирован", "Hosts entries copied"),
@@ -452,7 +461,7 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                         warn_triangle(ui, pal.warn);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .small_button(tr("Игнорировать", "Ignore"))
+                                .button(RichText::new(tr("Игнорировать", "Ignore")).size(12.0))
                                 .on_hover_text(tr(
                                     "Скрыть предупреждение для этого прокси-сервера",
                                     "Hide this warning for this proxy server",
@@ -659,7 +668,7 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                                 }
                             });
                         if ui
-                            .small_button("ID")
+                            .button(RichText::new("ID").size(12.0))
                             .on_hover_text(if is_en() {
                                 format!("Copy ID: {}", st.strategy_id)
                             } else {
