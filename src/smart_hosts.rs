@@ -192,26 +192,96 @@ fn fetch_source(url: &str) -> Result<Vec<(String, String)>, String> {
     Ok(entries)
 }
 
+/// Strict guard matching `rrN---sn-<cluster>.googlevideo.com` as documented in
+/// `bin/lists/youtube-bad-nodes.txt`. Prevents arbitrary domains from ever being
+/// mapped to `127.0.0.2` through the YouTubeThrottle section.
+pub fn is_googlevideo_node_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    let Some(prefix_and_cluster) = h.strip_suffix(".googlevideo.com") else {
+        return false;
+    };
+    let Some((rr, cluster)) = prefix_and_cluster.split_once("---sn-") else {
+        return false;
+    };
+    let Some(digits) = rr.strip_prefix("rr") else {
+        return false;
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if cluster.is_empty()
+        || cluster.len() > 63
+        || cluster.starts_with('-')
+        || cluster.ends_with('-')
+        || !cluster.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return false;
+    }
+    true
+}
+
 pub fn load_youtube_bad_nodes(root: &Path) -> Vec<String> {
     let path = root.join("bin").join("lists").join("youtube-bad-nodes.txt");
     let raw = fs::read_to_string(path).unwrap_or_default();
+    parse_youtube_bad_nodes(&raw)
+}
+
+pub fn parse_youtube_bad_nodes(raw: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for line in raw.lines() {
         let clean = line.split('#').next().unwrap_or("").trim().to_ascii_lowercase();
-        if clean.is_empty()
-            || !clean.contains('.')
-            || !clean
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-        {
+        if clean.is_empty() {
             continue;
         }
-        if seen.insert(clean.clone()) {
+        if is_googlevideo_node_host(&clean) && seen.insert(clean.clone()) {
             out.push(clean);
         }
     }
     out
+}
+
+/// Detects active `googlevideo.com` loopback/unspecified entries outside zapret-lite's
+/// managed `YouTubeThrottle` section (for example, leftover entries from legacy
+/// `ZAPRET2-GUI SMART HOSTS`). Read-only diagnostics.
+pub fn detect_unmanaged_googlevideo_blocks(hosts_text: &str) -> usize {
+    let mut inside_yt = false;
+    let mut seen = HashSet::new();
+    for line in hosts_text.lines() {
+        let trimmed = line.trim();
+        if trimmed == YT_START {
+            inside_yt = true;
+            continue;
+        }
+        if trimmed == YT_END {
+            inside_yt = false;
+            continue;
+        }
+        if inside_yt {
+            continue;
+        }
+        let clean = trimmed.split('#').next().unwrap_or("").trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let mut parts = clean.split_whitespace();
+        let Some(ip_str) = parts.next() else {
+            continue;
+        };
+        let Ok(ip) = ip_str.parse::<IpAddr>() else {
+            continue;
+        };
+        if !(ip.is_loopback() || ip.is_unspecified()) {
+            continue;
+        }
+        for domain in parts {
+            let d = domain.trim().to_ascii_lowercase();
+            if d.ends_with(".googlevideo.com") {
+                seen.insert(d);
+            }
+        }
+    }
+    seen.len()
 }
 
 pub fn should_disable_smart_hosts(now: u64, last_any_ok_epoch: u64) -> bool {
@@ -221,27 +291,133 @@ pub fn should_disable_smart_hosts(now: u64, last_any_ok_epoch: u64) -> bool {
     now.saturating_sub(last_any_ok_epoch) >= SMART_HOSTS_STALE_SECS
 }
 
-fn apply_hosts_sections(
-    smart_body: Option<&str>,
-    yt_body: Option<&str>,
-) -> Result<(), String> {
-    let hosts_path = windows_hosts_path();
-    let existing = fs::read_to_string(&hosts_path)
-        .map_err(|e| format!("Не удалось прочитать hosts: {e}"))?;
+/// Decodes Windows `hosts` bytes without losing Russian cp1251 comments.
+pub fn decode_hosts_bytes(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    bytes.iter().map(|&b| cp1251_char(b)).collect()
+}
 
+fn cp1251_char(b: u8) -> char {
+    match b {
+        0x00..=0x7F => b as char,
+        0xC0..=0xFF => char::from_u32(0x0410 + (b as u32 - 0xC0)).unwrap_or('\u{FFFD}'),
+        _ => CP1251_HIGH[(b - 0x80) as usize],
+    }
+}
+
+const CP1251_HIGH: [char; 64] = [
+    'Ђ', 'Ѓ', '‚', 'ѓ', '„', '…', '†', '‡', '€', '‰', 'Љ', '‹', 'Њ', 'Ќ', 'Ћ', 'Џ',
+    'ђ', '‘', '’', '“', '”', '•', '–', '—', '\u{FFFD}', '™', 'љ', '›', 'њ', 'ќ', 'ћ', 'џ',
+    '\u{00A0}', 'Ў', 'ў', 'Ј', '¤', 'Ґ', '¦', '§', 'Ё', '©', 'Є', '«', '¬', '\u{00AD}', '®', 'Ї',
+    '°', '±', 'І', 'і', 'ґ', 'µ', '¶', '·', 'ё', '№', 'є', '»', 'ј', 'Ѕ', 'ѕ', 'ї',
+];
+
+fn read_hosts_file_at(hosts_path: &Path) -> Result<String, String> {
+    let bytes = fs::read(hosts_path)
+        .map_err(|e| format!("Не удалось прочитать hosts ({}): {e}", hosts_path.display()))?;
+    Ok(decode_hosts_bytes(&bytes))
+}
+
+fn write_hosts_file_atomic(hosts_path: &Path, content: &str) -> Result<(), String> {
+    let tmp = hosts_path.with_extension("tmp.zapret-lite");
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, content.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Нет прав на запись hosts ({}): {e}", hosts_path.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, hosts_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Не удалось заменить hosts ({}): {e}", hosts_path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn flush_dns_cache() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let ipconfig = PathBuf::from(sys_root).join("System32").join("ipconfig.exe");
+    let _ = std::process::Command::new(ipconfig)
+        .arg("/flushdns")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+}
+
+#[cfg(not(windows))]
+fn flush_dns_cache() {}
+
+fn ensure_hosts_backup(hosts_path: &Path) {
     let backup = hosts_path.with_extension("zapret-lite.bak");
     if !backup.exists() {
-        let _ = fs::write(&backup, &existing);
+        if let Ok(raw_bytes) = fs::read(hosts_path) {
+            let _ = fs::write(&backup, raw_bytes);
+        }
     }
+}
+
+fn apply_hosts_sections_to(
+    hosts_path: &Path,
+    smart_body: Option<&str>,
+    yt_body: Option<&str>,
+) -> Result<(bool, usize), String> {
+    let existing = read_hosts_file_at(hosts_path)?;
+    ensure_hosts_backup(hosts_path);
 
     let step1 = upsert_hosts_section(&existing, SMART_START, SMART_END, smart_body);
     let step2 = upsert_hosts_section(&step1, YT_START, YT_END, yt_body);
+    let unmanaged_yt = detect_unmanaged_googlevideo_blocks(&step2);
 
-    if step2 != existing {
-        fs::write(&hosts_path, step2)
-            .map_err(|e| format!("Нет прав на запись hosts ({}): {e}", hosts_path.display()))?;
+    let changed = step2 != existing;
+    if changed {
+        write_hosts_file_atomic(hosts_path, &step2)?;
     }
-    Ok(())
+    Ok((changed, unmanaged_yt))
+}
+
+fn apply_youtube_section_only_to(
+    hosts_path: &Path,
+    yt_body: Option<&str>,
+) -> Result<(bool, usize), String> {
+    let existing = read_hosts_file_at(hosts_path)?;
+    ensure_hosts_backup(hosts_path);
+
+    let updated = upsert_hosts_section(&existing, YT_START, YT_END, yt_body);
+    let unmanaged_yt = detect_unmanaged_googlevideo_blocks(&updated);
+
+    let changed = updated != existing;
+    if changed {
+        write_hosts_file_atomic(hosts_path, &updated)?;
+    }
+    Ok((changed, unmanaged_yt))
+}
+
+fn apply_hosts_sections(
+    smart_body: Option<&str>,
+    yt_body: Option<&str>,
+) -> Result<usize, String> {
+    let hosts_path = windows_hosts_path();
+    let (changed, unmanaged_yt) = apply_hosts_sections_to(&hosts_path, smart_body, yt_body)?;
+    if changed {
+        flush_dns_cache();
+    }
+    Ok(unmanaged_yt)
+}
+
+fn apply_youtube_section_only(yt_body: Option<&str>) -> Result<usize, String> {
+    let hosts_path = windows_hosts_path();
+    let (changed, unmanaged_yt) = apply_youtube_section_only_to(&hosts_path, yt_body)?;
+    if changed {
+        flush_dns_cache();
+    }
+    Ok(unmanaged_yt)
 }
 
 /// Scans Windows `hosts` text outside zapret-lite managed sections (`SmartHosts` and
@@ -321,7 +497,7 @@ pub fn detect_external_hosts_conflicts(
 
 /// Reads the live Windows `hosts` file and returns any external conflicts for `watched_domains`.
 pub fn scan_external_hosts_conflicts(watched_domains: &[String]) -> Vec<String> {
-    let Ok(existing) = fs::read_to_string(windows_hosts_path()) else {
+    let Ok(existing) = read_hosts_file_at(&windows_hosts_path()) else {
         return Vec::new();
     };
     detect_external_hosts_conflicts(&existing, watched_domains)
@@ -454,6 +630,20 @@ pub fn filter_hosts_entries(
     (kept, filtered)
 }
 
+fn mark_youtube_apply_error(st: &mut SmartHostsState, err: &str) {
+    st.youtube_throttle_active = false;
+    st.youtube_blocked_count = 0;
+    st.youtube_status_text = format!("Ошибка hosts: {err}");
+}
+
+fn annotate_unmanaged_youtube(st: &mut SmartHostsState, enabled: bool, unmanaged_yt: usize) {
+    if !enabled && unmanaged_yt > 0 {
+        st.youtube_status_text = format!(
+            "Выключен (внешних записей googlevideo в hosts: {unmanaged_yt})"
+        );
+    }
+}
+
 /// Runs SmartHosts (MALW.link + GeoHide, when enabled) with domain exclusions and applies
 /// YouTubeThrottle (127.0.0.2 blocks for throttled googlevideo CDN nodes) into Windows hosts.
 pub fn refresh_all(
@@ -474,8 +664,14 @@ pub fn refresh_all(
         st.filtered_count = 0;
         st.status_text = "Отключён пользователем".to_string();
         let yt_section = build_youtube_section(root, youtube_throttle_enabled, &mut st);
-        if let Err(err) = apply_hosts_sections(None, yt_section.as_deref()) {
-            st.status_text = format!("Ошибка hosts: {err}");
+        match apply_hosts_sections(None, yt_section.as_deref()) {
+            Ok(unmanaged_yt) => {
+                annotate_unmanaged_youtube(&mut st, youtube_throttle_enabled, unmanaged_yt);
+            }
+            Err(err) => {
+                st.status_text = format!("Ошибка hosts: {err}");
+                mark_youtube_apply_error(&mut st, &err);
+            }
         }
         save_state(root, &st);
         return st;
@@ -541,13 +737,14 @@ pub fn refresh_all(
         None
     } else {
         st.status_text = "Источники временно недоступны (кэш)".to_string();
-        // Keep existing section until 3-day threshold expires
+        // Keep existing SmartHosts section until 3-day threshold expires, while applying YouTubeThrottle.
         let yt_section = build_youtube_section(root, youtube_throttle_enabled, &mut st);
-        if let Ok(existing) = fs::read_to_string(windows_hosts_path()) {
-            let updated =
-                upsert_hosts_section(&existing, YT_START, YT_END, yt_section.as_deref());
-            if updated != existing {
-                let _ = fs::write(windows_hosts_path(), updated);
+        match apply_youtube_section_only(yt_section.as_deref()) {
+            Ok(unmanaged_yt) => {
+                annotate_unmanaged_youtube(&mut st, youtube_throttle_enabled, unmanaged_yt);
+            }
+            Err(err) => {
+                mark_youtube_apply_error(&mut st, &err);
             }
         }
         save_state(root, &st);
@@ -556,8 +753,14 @@ pub fn refresh_all(
 
     let yt_section = build_youtube_section(root, youtube_throttle_enabled, &mut st);
 
-    if let Err(err) = apply_hosts_sections(smart_section.as_deref(), yt_section.as_deref()) {
-        st.status_text = format!("Ошибка hosts: {err}");
+    match apply_hosts_sections(smart_section.as_deref(), yt_section.as_deref()) {
+        Ok(unmanaged_yt) => {
+            annotate_unmanaged_youtube(&mut st, youtube_throttle_enabled, unmanaged_yt);
+        }
+        Err(err) => {
+            st.status_text = format!("Ошибка hosts: {err}");
+            mark_youtube_apply_error(&mut st, &err);
+        }
     }
 
     save_state(root, &st);
@@ -576,10 +779,10 @@ fn build_youtube_section(
         return None;
     }
     let nodes = load_youtube_bad_nodes(root);
-    st.youtube_throttle_active = true;
+    st.youtube_throttle_active = !nodes.is_empty();
     st.youtube_blocked_count = nodes.len();
     if nodes.is_empty() {
-        st.youtube_status_text = "Включён (0 нод в списке)".to_string();
+        st.youtube_status_text = "Включён (0 валидных нод в списке)".to_string();
         None
     } else {
         st.youtube_status_text = format!("Активен ({} нод → 127.0.0.2)", nodes.len());
@@ -697,6 +900,109 @@ mod tests {
                 "217.60.179.6 encore.scdn.co",
             ]
         );
+    }
+
+    #[test]
+    fn googlevideo_node_host_validation() {
+        assert!(is_googlevideo_node_host("rr1---sn-gvnuxaxjvh-n8ml.googlevideo.com"));
+        assert!(is_googlevideo_node_host("RR20---SN-4g5e6nze.googlevideo.com"));
+        assert!(is_googlevideo_node_host("rr123---sn-a5mlrn7z.googlevideo.com"));
+
+        assert!(!is_googlevideo_node_host("google.com"));
+        assert!(!is_googlevideo_node_host("youtube.com"));
+        assert!(!is_googlevideo_node_host("evil.googlevideo.com"));
+        assert!(!is_googlevideo_node_host("rr---sn-abc.googlevideo.com"));
+        assert!(!is_googlevideo_node_host("rr1a---sn-abc.googlevideo.com"));
+        assert!(!is_googlevideo_node_host("rr1---sn-.googlevideo.com"));
+        assert!(!is_googlevideo_node_host("rr1---sn--abc.googlevideo.com"));
+        assert!(!is_googlevideo_node_host("rr1---sn-a.b.googlevideo.com"));
+        assert!(!is_googlevideo_node_host("rr1---sn-abc.googlevideo.com.evil.com"));
+    }
+
+    #[test]
+    fn parse_youtube_bad_nodes_filters_invalid_and_dedupes() {
+        let raw = "\
+# comment
+rr1---sn-gvnuxaxjvh-n8ml.googlevideo.com # inline
+RR1---sn-gvnuxaxjvh-n8ml.googlevideo.com
+rr2---sn-gvnuxaxjvh-n8ml.googlevideo.com
+youtube.com
+google.com
+rr---sn-bad.googlevideo.com
+";
+        let nodes = parse_youtube_bad_nodes(raw);
+        assert_eq!(
+            nodes,
+            vec![
+                "rr1---sn-gvnuxaxjvh-n8ml.googlevideo.com",
+                "rr2---sn-gvnuxaxjvh-n8ml.googlevideo.com",
+            ]
+        );
+    }
+
+    #[test]
+    fn decode_hosts_bytes_handles_utf8_and_cp1251() {
+        assert_eq!(decode_hosts_bytes("127.0.0.1 localhost # тест".as_bytes()), "127.0.0.1 localhost # тест");
+        // "# Привет" in Windows-1251
+        let cp1251 = b"# \xcf\xf0\xe8\xe2\xe5\xf2\r\n127.0.0.1 localhost";
+        assert_eq!(decode_hosts_bytes(cp1251), "# Привет\r\n127.0.0.1 localhost");
+    }
+
+    #[test]
+    fn apply_youtube_section_only_preserves_smart_hosts_and_user_lines() {
+        let dir = std::env::temp_dir().join(format!(
+            "zapret_lite_hosts_test_{}_{}",
+            std::process::id(),
+            now_epoch()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let hosts_path = dir.join("hosts");
+        let initial = "\
+127.0.0.1 localhost\r\n\
+# >>> zapret-lite SmartHosts >>>\r\n\
+1.2.3.4 chatgpt.com\r\n\
+# <<< zapret-lite SmartHosts <<<\r\n";
+        fs::write(&hosts_path, initial).unwrap();
+
+        let (changed1, _) =
+            apply_youtube_section_only_to(&hosts_path, Some("127.0.0.2 rr1---sn-test.googlevideo.com"))
+                .unwrap();
+        assert!(changed1);
+        let after1 = fs::read_to_string(&hosts_path).unwrap();
+        assert!(after1.contains("1.2.3.4 chatgpt.com"));
+        assert!(after1.contains("127.0.0.2 rr1---sn-test.googlevideo.com"));
+        assert!(hosts_path.with_extension("zapret-lite.bak").exists());
+
+        let (changed2, _) =
+            apply_youtube_section_only_to(&hosts_path, Some("127.0.0.2 rr1---sn-test.googlevideo.com"))
+                .unwrap();
+        assert!(!changed2);
+
+        let (changed3, _) = apply_youtube_section_only_to(&hosts_path, None).unwrap();
+        assert!(changed3);
+        let after3 = fs::read_to_string(&hosts_path).unwrap();
+        assert!(after3.contains("1.2.3.4 chatgpt.com"));
+        assert!(!after3.contains(YT_START));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_unmanaged_googlevideo_blocks_finds_legacy_section() {
+        let hosts = "\
+# 127.0.0.2 rr9---sn-commented.googlevideo.com
+# >>> ZAPRET2-GUI SMART HOSTS >>>
+0.0.0.0 yango-ads.com
+127.0.0.2 rr1---sn-gvnuxaxjvh-n8ml.googlevideo.com
+127.0.0.2 rr2---sn-gvnuxaxjvh-n8ml.googlevideo.com
+# <<< ZAPRET2-GUI SMART HOSTS <<<
+# >>> zapret-lite YouTubeThrottle >>>
+127.0.0.2 rr1---sn-gvnuxaxjvh-n8ml.googlevideo.com
+127.0.0.2 rr3---sn-gvnuxaxjvh-n8ml.googlevideo.com
+# <<< zapret-lite YouTubeThrottle <<<
+";
+        assert_eq!(detect_unmanaged_googlevideo_blocks(hosts), 2);
     }
 
     #[test]

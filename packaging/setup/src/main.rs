@@ -21,6 +21,7 @@ const PRESERVED_REL_PATHS: &[&str] = &[
     r"bin\lists\list-exclude-user.txt",
     r"bin\lists\ipset-exclude-user.txt",
     r"bin\lists\smarthosts-exclude-user.txt",
+    r"bin\lists\youtube-bad-nodes.txt",
     r"bin\lists\list-auto.txt",
 ];
 

@@ -504,7 +504,9 @@ fn handle_request(sup: &Arc<Supervisor>, req: Request) -> (Response, bool) {
                 sup.log(format!("Сохранён список {name} ({entries} записей)"));
                 if name == "list-exclude-user.txt" {
                     let _ = sup.prune_auto_list();
-                } else if name == "smarthosts-exclude-user.txt" {
+                } else if name == "smarthosts-exclude-user.txt"
+                    || name == "youtube-bad-nodes.txt"
+                {
                     sup.refresh_smart_hosts_async();
                 }
                 (Response::ListSaved { name, entries }, false)
