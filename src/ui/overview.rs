@@ -667,7 +667,7 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                                 }
                             });
                         if ui
-                            .button(RichText::new("ID").size(12.0))
+                            .add(egui::Button::new(RichText::new("ID").size(12.0)).min_size(egui::vec2(0.0, 26.0)))
                             .on_hover_text(if is_en() {
                                 format!("Copy ID: {}", st.strategy_id)
                             } else {
@@ -683,7 +683,8 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                         if ui
                             .add_enabled(
                                 !cx.busy,
-                                egui::Button::new(tr("Автоподбор (быстрый)", "AutoTune (fast)")),
+                                egui::Button::new(tr("Автоподбор (быстрый)", "AutoTune (fast)"))
+                                    .min_size(egui::vec2(0.0, 26.0)),
                             )
                             .on_hover_text(tr(
                                 "Проверить рекомендуемый набор стратегий и выбрать лучшую",
@@ -696,9 +697,12 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                     };
                     if avail_w >= 540.0 {
                         ui.allocate_ui_with_layout(
-                            egui::vec2(avail_w, 26.0),
+                            egui::vec2(avail_w, 28.0),
                             egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| draw_row(ui, &mut action),
+                            |ui| {
+                                ui.set_min_height(28.0);
+                                draw_row(ui, &mut action);
+                            },
                         );
                     } else {
                         ui.horizontal_wrapped(|ui| draw_row(ui, &mut action));

@@ -143,11 +143,9 @@ pub fn render_updates_section(
                           selected_channel: &mut UpdateChannel,
                           channel_changed: &mut bool,
                           check_clicked: &mut bool| {
+            let btn = egui::Button::new(tr("Проверить", "Check")).min_size(egui::vec2(0.0, 26.0));
             if ui
-                .add_enabled(
-                    !input.busy && !input.checking,
-                    egui::Button::new(tr("Проверить", "Check")),
-                )
+                .add_enabled(!input.busy && !input.checking, btn)
                 .on_hover_text(tr(
                     "Запросить последние релизы на GitHub",
                     "Fetch latest releases from GitHub",
@@ -172,20 +170,22 @@ pub fn render_updates_section(
         };
 
         if avail_w >= 440.0 {
-            let row_h = 26.0;
+            let row_h = 28.0;
             ui.allocate_ui_with_layout(
                 egui::vec2(avail_w, row_h),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
+                    ui.set_min_height(row_h);
                     draw_left(ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.set_min_height(row_h);
                         draw_right(ui, &mut selected_channel, &mut channel_changed, &mut check_clicked);
                     });
                 },
             );
         } else {
             ui.allocate_ui_with_layout(
-                egui::vec2(avail_w, 22.0),
+                egui::vec2(avail_w, 24.0),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     draw_left(ui);
@@ -193,7 +193,7 @@ pub fn render_updates_section(
             );
             ui.add_space(4.0);
             ui.allocate_ui_with_layout(
-                egui::vec2(avail_w, 26.0),
+                egui::vec2(avail_w, 28.0),
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
                     draw_right(ui, &mut selected_channel, &mut channel_changed, &mut check_clicked);

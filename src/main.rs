@@ -801,85 +801,102 @@ impl eframe::App for ZapretApp {
         let mut switch_lang_mode: Option<LangMode> = None;
         egui::TopBottomPanel::top("nav_bar").show(ctx, |ui| {
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("zapret-lite").strong().size(16.0));
-                ui.separator();
-                let mut tabs = vec![(Tab::Overview, tr("Главное", "Home").to_string())];
-                if !is_simple {
-                    tabs.push((
-                        Tab::Strategies,
-                        if self.settings_dirty {
-                            format!("{} •", tr("Стратегии", "Strategies"))
-                        } else {
-                            tr("Стратегии", "Strategies").to_string()
-                        },
-                    ));
-                    tabs.push((
-                        Tab::Lists,
-                        if self.list_dirty {
-                            format!("{} •", tr("Списки", "Lists"))
-                        } else {
-                            tr("Списки", "Lists").to_string()
-                        },
-                    ));
-                }
-                tabs.push((
-                    Tab::Settings,
-                    if self.settings_dirty {
-                        format!("{} •", tr("Настройки", "Settings"))
-                    } else {
-                        tr("Настройки", "Settings").to_string()
-                    },
-                ));
-                if !is_simple {
-                    tabs.push((Tab::Logs, tr("Логи", "Logs").to_string()));
-                }
-                for (tab, label) in tabs {
-                    if ui.selectable_label(self.tab == tab, label).clicked() {
-                        self.switch_tab(tab);
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let next_lang = if is_en() { LangMode::Ru } else { LangMode::En };
-                    if ui
-                        .button(RichText::new(if is_en() { "RU" } else { "EN" }).size(12.0))
-                        .on_hover_text(tr("Переключить интерфейс на английский", "Switch interface to Russian"))
-                        .clicked()
-                    {
-                        switch_lang_mode = Some(next_lang);
-                    }
+            let nav_w = ui.available_width();
+            ui.allocate_ui_with_layout(
+                Vec2::new(nav_w, 28.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_height(28.0);
+                    ui.label(RichText::new("zapret-lite").strong().size(16.0));
                     ui.separator();
-                    for mode in [UiMode::Advanced, UiMode::Simple] {
-                        let tooltip = match mode {
-                            UiMode::Simple => tr(
-                                "Упрощённый интерфейс без лишних терминов",
-                                "Simplified UI without technical jargon",
-                            ),
-                            UiMode::Advanced => tr(
-                                "Стратегии, списки, логи и тонкие параметры",
-                                "Strategies, lists, logs, and advanced settings",
-                            ),
-                        };
-                        if toggle_button(
-                            ui,
-                            mode.label(),
-                            self.draft_settings.ui_mode == mode,
-                            pal,
-                        )
-                        .on_hover_text(tooltip)
-                        .clicked()
-                            && self.draft_settings.ui_mode != mode
-                        {
-                            switch_ui_mode = Some(mode);
+                    let mut tabs = vec![(Tab::Overview, tr("Главное", "Home").to_string())];
+                    if !is_simple {
+                        tabs.push((
+                            Tab::Strategies,
+                            if self.settings_dirty {
+                                format!("{} •", tr("Стратегии", "Strategies"))
+                            } else {
+                                tr("Стратегии", "Strategies").to_string()
+                            },
+                        ));
+                        tabs.push((
+                            Tab::Lists,
+                            if self.list_dirty {
+                                format!("{} •", tr("Списки", "Lists"))
+                            } else {
+                                tr("Списки", "Lists").to_string()
+                            },
+                        ));
+                    }
+                    tabs.push((
+                        Tab::Settings,
+                        if self.settings_dirty {
+                            format!("{} •", tr("Настройки", "Settings"))
+                        } else {
+                            tr("Настройки", "Settings").to_string()
+                        },
+                    ));
+                    if !is_simple {
+                        tabs.push((Tab::Logs, tr("Логи", "Logs").to_string()));
+                    }
+                    for (tab, label) in tabs {
+                        if ui.selectable_label(self.tab == tab, label).clicked() {
+                            self.switch_tab(tab);
                         }
                     }
-                    if self.busy {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.set_min_height(28.0);
+                        let next_lang = if is_en() { LangMode::Ru } else { LangMode::En };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if is_en() { "RU" } else { "EN" }).size(12.0),
+                                )
+                                .min_size(Vec2::new(0.0, 26.0)),
+                            )
+                            .on_hover_text(tr(
+                                "Переключить интерфейс на английский",
+                                "Switch interface to Russian",
+                            ))
+                            .clicked()
+                        {
+                            switch_lang_mode = Some(next_lang);
+                        }
                         ui.separator();
-                        ui.label(RichText::new(tr("Выполняется...", "Working...")).color(pal.warn));
-                        ui.spinner();
-                    }
-                });
-            });
+                        for mode in [UiMode::Advanced, UiMode::Simple] {
+                            let tooltip = match mode {
+                                UiMode::Simple => tr(
+                                    "Упрощённый интерфейс без лишних терминов",
+                                    "Simplified UI without technical jargon",
+                                ),
+                                UiMode::Advanced => tr(
+                                    "Стратегии, списки, логи и тонкие параметры",
+                                    "Strategies, lists, logs, and advanced settings",
+                                ),
+                            };
+                            if toggle_button(
+                                ui,
+                                mode.label(),
+                                self.draft_settings.ui_mode == mode,
+                                pal,
+                            )
+                            .on_hover_text(tooltip)
+                            .clicked()
+                                && self.draft_settings.ui_mode != mode
+                            {
+                                switch_ui_mode = Some(mode);
+                            }
+                        }
+                        if self.busy {
+                            ui.separator();
+                            ui.label(
+                                RichText::new(tr("Выполняется...", "Working...")).color(pal.warn),
+                            );
+                            ui.spinner();
+                        }
+                    });
+                },
+            );
             ui.add_space(4.0);
         });
         if let Some(mode) = switch_lang_mode {

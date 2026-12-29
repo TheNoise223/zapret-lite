@@ -254,7 +254,8 @@ pub fn apply_palette(ctx: &egui::Context, p: Palette) {
     ctx.style_mut(|style| {
         style.spacing.scroll = egui::style::ScrollStyle::solid();
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-        style.spacing.button_padding = Vec2::new(10.0, 5.0);
+        style.spacing.button_padding = Vec2::new(10.0, 4.5);
+        style.spacing.interact_size = Vec2::new(40.0, 26.0);
         style.text_styles.insert(
             TextStyle::Heading,
             FontId::new(18.0, FontFamily::Proportional),
@@ -356,7 +357,8 @@ pub fn toggle_button(
         egui::Button::new(RichText::new(label).color(text_color))
             .fill(fill)
             .stroke(Stroke::new(1.0_f32, border))
-            .corner_radius(CornerRadius::same(5)),
+            .corner_radius(CornerRadius::same(5))
+            .min_size(Vec2::new(0.0, 26.0)),
     )
 }
 
