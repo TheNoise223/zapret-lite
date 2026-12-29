@@ -62,7 +62,8 @@ pub struct DiagnosticsReport {
     pub discord: ProbeMetric,
     pub discord_voice: ProbeMetric,
     pub telegram: ProbeMetric,
-    pub twitter: ProbeMetric,
+    #[serde(default)]
+    pub twitter: Option<ProbeMetric>,
     pub cloudflare: ProbeMetric,
     #[serde(default)]
     pub malw_link: Option<ProbeMetric>,
@@ -138,7 +139,7 @@ impl StrategyProbeResult {
     }
 
     /// Higher tuple is better: zero canary regressions first, then core (YT+DC) availability,
-    /// total availability (YT+DC+TG+X), count of truly Operational endpoints, then lowest latency.
+    /// total availability (YT+DC+TG), count of truly Operational endpoints, then lowest latency.
     pub fn rank_key(
         &self,
     ) -> (
@@ -374,15 +375,14 @@ pub fn run_quick_health() -> (ProbeMetric, ProbeMetric) {
     (yt, dc)
 }
 
-/// Probes YouTube (deep 48 KB), Discord Gateway, Telegram Web, and X in parallel
+/// Probes YouTube (deep 48 KB), Discord Gateway, and Telegram Web in parallel
 /// for scoring auto-tune candidates on availability + latency.
-pub fn run_strategy_probe() -> (ProbeMetric, ProbeMetric, ProbeMetric, ProbeMetric) {
+pub fn run_strategy_probe() -> (ProbeMetric, ProbeMetric, ProbeMetric) {
     let a = agent();
-    let specs: [(&str, &str, bool); 4] = [
+    let specs: [(&str, &str, bool); 3] = [
         ("YouTube (deep 48 KB)", "https://www.youtube.com/", true),
         ("Discord Gateway", "https://discord.com/api/v10/gateway", false),
         ("Telegram Web", "https://web.telegram.org", false),
-        ("X (Twitter)", "https://x.com", false),
     ];
 
     let handles: Vec<_> = specs
@@ -407,11 +407,10 @@ pub fn run_strategy_probe() -> (ProbeMetric, ProbeMetric, ProbeMetric, ProbeMetr
         })
         .collect();
 
-    let twitter = results.pop().unwrap();
     let telegram = results.pop().unwrap();
     let discord = results.pop().unwrap();
     let youtube = results.pop().unwrap();
-    (youtube, discord, telegram, twitter)
+    (youtube, discord, telegram)
 }
 
 /// Parses the first line of `redirector.googlevideo.com/report_mapping`
@@ -503,12 +502,11 @@ pub fn run_full_diagnostics() -> DiagnosticsReport {
     let a = agent();
     let gv_agent = a.clone();
     let gv_handle = std::thread::spawn(move || probe_googlevideo_cdn(&gv_agent));
-    let specs: [(&str, &str, bool); 8] = [
+    let specs: [(&str, &str, bool); 7] = [
         ("YouTube (deep 48 KB)", "https://www.youtube.com/", true),
         ("Discord Gateway", "https://discord.com/api/v10/gateway", false),
         ("Discord Voice", "https://discord.com/api/v10/voice/regions", false),
         ("Telegram Web", "https://web.telegram.org", false),
-        ("X (Twitter)", "https://x.com", false),
         ("Cloudflare", "https://1.1.1.1", false),
         ("MALW.link (SmartHosts)", crate::smart_hosts::MALW_HOSTS_URL, false),
         ("GeoHide (SmartHosts)", crate::smart_hosts::GEOHIDE_HOSTS_URL, false),
@@ -551,7 +549,6 @@ pub fn run_full_diagnostics() -> DiagnosticsReport {
     let geohide = results.pop().unwrap();
     let malw_link = results.pop().unwrap();
     let cloudflare = results.pop().unwrap();
-    let twitter = results.pop().unwrap();
     let telegram = results.pop().unwrap();
     let discord_voice = results.pop().unwrap();
     let discord = results.pop().unwrap();
@@ -563,7 +560,7 @@ pub fn run_full_diagnostics() -> DiagnosticsReport {
         discord,
         discord_voice,
         telegram,
-        twitter,
+        twitter: None,
         cloudflare,
         malw_link: Some(malw_link),
         geohide: Some(geohide),
@@ -659,10 +656,9 @@ mod tests {
                   canary_regressions: u32,
                   yt: (ProbeStatus, Option<u64>),
                   dc: (ProbeStatus, Option<u64>),
-                  tg: (ProbeStatus, Option<u64>),
-                  tw: (ProbeStatus, Option<u64>)| {
-            let score = yt.0.score() + dc.0.score() + tg.0.score() + tw.0.score();
-            let lats: Vec<u64> = [yt.1, dc.1, tg.1, tw.1].into_iter().flatten().collect();
+                  tg: (ProbeStatus, Option<u64>)| {
+            let score = yt.0.score() + dc.0.score() + tg.0.score();
+            let lats: Vec<u64> = [yt.1, dc.1, tg.1].into_iter().flatten().collect();
             let avg = (!lats.is_empty()).then(|| lats.iter().sum::<u64>() / lats.len() as u64);
             StrategyProbeResult {
                 strategy_id: id.into(),
@@ -670,7 +666,7 @@ mod tests {
                 youtube: mk_metric("yt", yt.0, yt.1),
                 discord: mk_metric("dc", dc.0, dc.1),
                 telegram: Some(mk_metric("tg", tg.0, tg.1)),
-                twitter: Some(mk_metric("x", tw.0, tw.1)),
+                twitter: None,
                 canary_regressions,
                 canaries: Vec::new(),
                 score,
@@ -685,17 +681,17 @@ mod tests {
 
         // Full availability with lowest latency beats slower full availability and partial faster ones.
         let list = vec![
-            mk("partial_fast", 0, ok(40), ok(40), ok(40), blk),
-            mk("full_slow", 0, ok(400), ok(400), ok(400), ok(400)),
-            mk("full_fast", 0, ok(150), ok(150), ok(150), ok(150)),
-            mk("no_yt_fast", 0, blk, ok(50), ok(50), ok(50)),
+            mk("partial_fast", 0, ok(40), ok(40), blk),
+            mk("full_slow", 0, ok(400), ok(400), ok(400)),
+            mk("full_fast", 0, ok(150), ok(150), ok(150)),
+            mk("no_yt_fast", 0, blk, ok(50), ok(50)),
         ];
         assert_eq!(pick_winner(&list).unwrap().strategy_id, "full_fast");
 
         // Zero canary regressions beats faster candidate with 1 regression.
         let canary_pref = vec![
-            mk("fast_breaks_spotify", 1, ok(50), ok(50), ok(50), ok(50)),
-            mk("slower_clean", 0, ok(320), ok(320), ok(320), ok(320)),
+            mk("fast_breaks_spotify", 1, ok(50), ok(50), ok(50)),
+            mk("slower_clean", 0, ok(320), ok(320), ok(320)),
         ];
         assert_eq!(
             pick_winner(&canary_pref).unwrap().strategy_id,
@@ -704,22 +700,22 @@ mod tests {
 
         // If all strategies regress canaries, least regressions wins.
         let all_regress = vec![
-            mk("two_reg", 2, ok(50), ok(50), ok(50), ok(50)),
-            mk("one_reg", 1, ok(250), ok(250), ok(250), ok(250)),
+            mk("two_reg", 2, ok(50), ok(50), ok(50)),
+            mk("one_reg", 1, ok(250), ok(250), ok(250)),
         ];
         assert_eq!(pick_winner(&all_regress).unwrap().strategy_id, "one_reg");
 
         // Core YT+DC working beats broken YT even when total score ties.
         let core_tie = vec![
-            mk("broken_yt", 0, blk, ok(50), ok(50), ok(50)),
-            mk("core_ok", 0, ok(300), ok(300), ok(300), blk),
+            mk("broken_yt", 0, blk, ok(50), ok(50)),
+            mk("core_ok", 0, ok(300), ok(300), blk),
         ];
         assert_eq!(pick_winner(&core_tie).unwrap().strategy_id, "core_ok");
 
         // Truly Operational endpoint beats two Degraded endpoints with the same score.
         let deg_tie = vec![
-            mk("two_degraded", 0, deg(80), deg(80), blk, blk),
-            mk("one_ok", 0, ok(500), blk, blk, blk),
+            mk("two_degraded", 0, deg(80), deg(80), blk),
+            mk("one_ok", 0, ok(500), blk, blk),
         ];
         assert_eq!(pick_winner(&deg_tie).unwrap().strategy_id, "one_ok");
     }

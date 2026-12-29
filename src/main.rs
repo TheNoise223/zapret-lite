@@ -1272,7 +1272,6 @@ impl ZapretApp {
                                     if !block.compact {
                                         Self::draw_probe_row(ui, &rep.discord_voice);
                                         Self::draw_probe_row(ui, &rep.telegram);
-                                        Self::draw_probe_row(ui, &rep.twitter);
                                         Self::draw_probe_row(ui, &rep.cloudflare);
                                     }
                                     if let Some(m) = &rep.malw_link {
@@ -1316,7 +1315,6 @@ impl ZapretApp {
                                             "Discord Gateway",
                                             "Discord Voice",
                                             "Telegram Web",
-                                            "X (Twitter)",
                                             "Cloudflare",
                                             "MALW.link (SmartHosts)",
                                             "GeoHide (SmartHosts)",
@@ -1691,7 +1689,7 @@ impl ZapretApp {
                     .max_height(260.0)
                     .show(ui, |ui| {
                         egui::Grid::new("tune_grid")
-                            .num_columns(8)
+                            .num_columns(7)
                             .striped(true)
                             .spacing([12.0, 4.0])
                             .show(ui, |ui| {
@@ -1701,7 +1699,6 @@ impl ZapretApp {
                                 ui.label(RichText::new("YT").weak());
                                 ui.label(RichText::new("DC").weak());
                                 ui.label(RichText::new("TG").weak());
-                                ui.label(RichText::new("X").weak());
                                 ui.label(RichText::new("Ср. отклик").weak());
                                 ui.end_row();
                                 for r in &self.tune_results {
@@ -1755,17 +1752,6 @@ impl ZapretApp {
                                         r.discord.status.label(),
                                     );
                                     match &r.telegram {
-                                        Some(m) => {
-                                            ui.colored_label(
-                                                Self::status_badge_color(m.status),
-                                                m.status.label(),
-                                            );
-                                        }
-                                        None => {
-                                            ui.label("—");
-                                        }
-                                    }
-                                    match &r.twitter {
                                         Some(m) => {
                                             ui.colored_label(
                                                 Self::status_badge_color(m.status),
