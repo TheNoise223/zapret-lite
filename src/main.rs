@@ -4673,39 +4673,32 @@ fn parse_release_notes(notes: &str, latest_tag: &str) -> Vec<MdBlock> {
 fn spans_to_layout_job(spans: &[MdSpan], base_size: f32, base_color: Color32) -> egui::text::LayoutJob {
     use egui::text::{LayoutJob, TextFormat};
     let mut job = LayoutJob::default();
-    let row_h = (base_size * 1.4).round();
     let plain_fmt = TextFormat {
         font_id: egui::FontId::new(base_size, FontFamily::Proportional),
         color: base_color,
-        valign: egui::Align::Center,
-        line_height: Some(row_h),
         ..Default::default()
     };
     let bold_fmt = TextFormat {
         font_id: egui::FontId::new(base_size, FontFamily::Proportional),
         color: Color32::from_rgb(241, 245, 249),
-        valign: egui::Align::Center,
-        line_height: Some(row_h),
         ..Default::default()
     };
+    // Match proportional font metrics so inline code shares the exact baseline (consola has extra lineGap).
     let code_fmt = TextFormat {
-        font_id: egui::FontId::new((base_size - 0.5).max(10.5), FontFamily::Monospace),
+        font_id: egui::FontId::new(base_size, FontFamily::Proportional),
         color: Color32::from_rgb(186, 230, 253),
         background: Color32::from_rgb(36, 45, 61),
-        valign: egui::Align::Center,
         ..Default::default()
     };
     let link_fmt = TextFormat {
         font_id: egui::FontId::new(base_size, FontFamily::Proportional),
         color: Color32::from_rgb(96, 165, 250),
-        valign: egui::Align::Center,
-        line_height: Some(row_h),
         ..Default::default()
     };
 
     let mut after_code = false;
     for span in spans {
-        let lead = if after_code { 2.0 } else { 0.0 };
+        let lead = if after_code { 1.5 } else { 0.0 };
         match span {
             MdSpan::Plain(t) => {
                 job.append(t, lead, plain_fmt.clone());
@@ -4716,7 +4709,7 @@ fn spans_to_layout_job(spans: &[MdSpan], base_size: f32, base_color: Color32) ->
                 after_code = false;
             }
             MdSpan::Code(t) => {
-                job.append(" ", 2.0, code_fmt.clone());
+                job.append(" ", 1.5, code_fmt.clone());
                 job.append(t, 0.0, code_fmt.clone());
                 job.append(" ", 0.0, code_fmt.clone());
                 after_code = true;
