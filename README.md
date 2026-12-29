@@ -15,6 +15,10 @@
 
 Скачайте `zapret-lite-setup.exe` из раздела [Releases](https://github.com/TheNoise223/zapret-lite/releases) и запустите установщик.
 
+## Нашли баг/ошибку?
+
+Создайте [Issue](https://github.com/TheNoise223/zapret-lite/issues/new?template=bug_report.yml) или для тех кому лень создавать аккаунт в Github:[Написать Разработчику](https://t.me/The_Noise223)
+
 ## Сборка из исходников
 
 ```powershell
