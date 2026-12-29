@@ -9,7 +9,7 @@ use zapret_lite::updater::UpdateInfo;
 
 use super::markdown::MdCache;
 use super::state::{hosts_warnings_key, proxy_warning_key};
-use super::theme::{card, status_dot, status_pill_sized, warn_triangle, Palette};
+use super::theme::{card, status_dot, status_pill_sized, toggle_button, warn_triangle, Palette};
 use super::updates::{render_updates_section, UpdatesAction, UpdatesViewInput};
 use super::Tab;
 
@@ -187,8 +187,7 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
             } else {
                 tr("Настроить", "Customize")
             };
-            if ui
-                .add(egui::Button::new(btn_text).selected(*cx.home_edit_mode))
+            if toggle_button(ui, btn_text, *cx.home_edit_mode, pal)
                 .on_hover_text(tr(
                     "Настроить порядок, видимость и плотность блоков (Esc)",
                     "Customize block order, visibility, and density (Esc)",

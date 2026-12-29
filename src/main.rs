@@ -20,7 +20,9 @@ use ui::simple::{
 };
 use ui::state::{load_ui_state, save_ui_state, ThemeMode, UiState, MIN_HEIGHT, MIN_WIDTH};
 use ui::strategies::{render_strategies, StrategiesAction, StrategiesCtx, StrategyFilterCache};
-use ui::theme::{apply_palette, load_windows_fonts, status_dot, window_icon_for_palette, Palette};
+use ui::theme::{
+    apply_palette, load_windows_fonts, status_dot, toggle_button, window_icon_for_palette, Palette,
+};
 use ui::updates::UpdatesAction;
 use ui::worker::{spawn_worker, WorkerCmd, WorkerEvent};
 use ui::{ConfirmAction, Tab, ToastItem};
@@ -858,13 +860,14 @@ impl eframe::App for ZapretApp {
                                 "Strategies, lists, logs, and advanced settings",
                             ),
                         };
-                        if ui
-                            .add(
-                                egui::Button::new(mode.label())
-                                    .selected(self.draft_settings.ui_mode == mode),
-                            )
-                            .on_hover_text(tooltip)
-                            .clicked()
+                        if toggle_button(
+                            ui,
+                            mode.label(),
+                            self.draft_settings.ui_mode == mode,
+                            pal,
+                        )
+                        .on_hover_text(tooltip)
+                        .clicked()
                             && self.draft_settings.ui_mode != mode
                         {
                             switch_ui_mode = Some(mode);

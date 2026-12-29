@@ -89,9 +89,26 @@ pub fn render_lists(
                             if item.editable { "" } else { " [RO]" }
                         );
                         let resp = ui.add(
-                            egui::Button::new(RichText::new(&text).size(12.5))
-                                .selected(active)
-                                .truncate(),
+                            egui::Button::new(
+                                RichText::new(&text).size(12.5).color(if active {
+                                    egui::Color32::WHITE
+                                } else {
+                                    pal.text_primary
+                                }),
+                            )
+                            .fill(if active { pal.accent } else { pal.bg_control })
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                if active {
+                                    pal.accent
+                                } else if pal.is_dark {
+                                    pal.border
+                                } else {
+                                    pal.border_strong
+                                },
+                            ))
+                            .corner_radius(egui::CornerRadius::same(5))
+                            .truncate(),
                         );
                         if resp.on_hover_text(list_tooltip(item)).clicked() && !active {
                             *action = ListsAction::SelectList(item.name.clone());

@@ -7,7 +7,7 @@ use zapret_lite::probes::{ProbeStatus, StrategyProbeResult};
 use zapret_lite::strategies::{StrategyMeta, StrategySource};
 
 use super::overview::status_badge_color;
-use super::theme::{badge, card, Palette};
+use super::theme::{badge, card, toggle_button, Palette};
 
 #[derive(Default)]
 pub struct StrategyFilterCache {
@@ -219,19 +219,13 @@ pub fn render_strategies(
         ui.add_space(6.0);
 
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add(egui::Button::new(tr("Все", "All")).selected(cx.filter_source.is_none()))
-                .clicked()
-            {
+            if toggle_button(ui, tr("Все", "All"), cx.filter_source.is_none(), pal).clicked() {
                 *cx.filter_source = None;
             }
             for src in StrategySource::ALL {
                 let count = cx.strategies.iter().filter(|m| m.source == src).count();
                 let label = format!("{} ({count})", src.label());
-                if ui
-                    .add(egui::Button::new(label).selected(*cx.filter_source == Some(src)))
-                    .clicked()
-                {
+                if toggle_button(ui, &label, *cx.filter_source == Some(src), pal).clicked() {
                     *cx.filter_source = Some(src);
                 }
             }

@@ -331,6 +331,35 @@ pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
         });
 }
 
+/// Consistent rounded toggle button with high-contrast text in both Dark and Light themes
+/// (avoids egui's square-cornered `Button::selected` fill and dark-on-accent text).
+pub fn toggle_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    p: Palette,
+) -> egui::Response {
+    let text_color = if selected {
+        Color32::WHITE
+    } else {
+        p.text_primary
+    };
+    let fill = if selected { p.accent } else { p.bg_control };
+    let border = if selected {
+        p.accent
+    } else if p.is_dark {
+        p.border
+    } else {
+        p.border_strong
+    };
+    ui.add(
+        egui::Button::new(RichText::new(label).color(text_color))
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, border))
+            .corner_radius(CornerRadius::same(5)),
+    )
+}
+
 pub fn status_pill_sized(
     ui: &mut egui::Ui,
     p: Palette,
