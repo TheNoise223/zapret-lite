@@ -14,6 +14,7 @@ const MB_OK: u32 = 0x0000_0000;
 const MB_YESNO: u32 = 0x0000_0004;
 const MB_ICONERROR: u32 = 0x0000_0010;
 const MB_ICONQUESTION: u32 = 0x0000_0020;
+const MB_ICONWARNING: u32 = 0x0000_0030;
 const MB_TOPMOST: u32 = 0x0004_0000;
 const IDYES: i32 = 6;
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
@@ -88,6 +89,26 @@ fn confirm_close_zapret() -> bool {
             text.as_ptr(),
             caption.as_ptr(),
             MB_YESNO | MB_ICONQUESTION | MB_TOPMOST,
+        ) == IDYES
+    }
+}
+
+fn format_force_kill_prompt(left: &[String]) -> String {
+    format!(
+        "Не удалось закрыть процессы: {}.\n\nЗавершить их принудительно и продолжить обновление?",
+        left.join(", ")
+    )
+}
+
+fn confirm_force_kill_zapret(left: &[String]) -> bool {
+    let text = wide(&format_force_kill_prompt(left));
+    let caption = wide("zapret-lite — принудительное завершение");
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_TOPMOST,
         ) == IDYES
     }
 }
@@ -190,8 +211,9 @@ fn pipe_exchange(req: &str) -> Option<String> {
     Some(line)
 }
 
-/// Prompts user if any zapret process is running, then stops daemon, GUI, engines, and drivers.
-/// Returns `Ok(false)` when user declines closing zapret.
+/// Prompts user if any zapret process is running, tries graceful shutdown first,
+/// and shows a second confirmation dialog before force-killing stubborn processes.
+/// Returns `Ok(false)` when user cancels.
 fn prompt_and_stop_running_zapret() -> Result<bool, String> {
     let pipe_alive = OpenOptions::new().read(true).write(true).open(PIPE_NAME).is_ok();
     let procs = running_zapret_processes();
@@ -202,18 +224,40 @@ fn prompt_and_stop_running_zapret() -> Result<bool, String> {
         return Ok(false);
     }
 
+    let taskkill = system32("taskkill.exe");
+
+    // 1. Try graceful close first (pipe shutdown + gentle WM_CLOSE for GUI).
     if pipe_alive {
         let _ = pipe_exchange(r#"{"cmd":"shutdown"}"#);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            if OpenOptions::new().read(true).write(true).open(PIPE_NAME).is_err() {
-                break;
+    }
+    let _ = Command::new(&taskkill)
+        .args(["/IM", "zapret-lite.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let wait_until = |timeout: Duration| -> Vec<String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = running_zapret_processes();
+            if left.is_empty() || Instant::now() >= deadline {
+                return left;
             }
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(150));
         }
+    };
+
+    let left = wait_until(Duration::from_secs(3));
+    if left.is_empty() {
+        stop_windivert_drivers();
+        std::thread::sleep(Duration::from_millis(250));
+        return Ok(true);
     }
 
-    let taskkill = system32("taskkill.exe");
+    // 2. Ask before force-killing processes that didn't exit gracefully.
+    if !confirm_force_kill_zapret(&left) {
+        return Ok(false);
+    }
+
     for exe in ZAPRET_PROCESSES {
         let _ = Command::new(&taskkill)
             .args(["/F", "/T", "/IM", exe])
@@ -222,20 +266,15 @@ fn prompt_and_stop_running_zapret() -> Result<bool, String> {
     }
     stop_windivert_drivers();
 
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let left = running_zapret_processes();
-        if left.is_empty() {
-            std::thread::sleep(Duration::from_millis(250));
-            return Ok(true);
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "Не удалось завершить процессы: {}. Закройте их вручную и повторите установку.",
-                left.join(", ")
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(150));
+    let still_left = wait_until(Duration::from_secs(3));
+    if still_left.is_empty() {
+        std::thread::sleep(Duration::from_millis(250));
+        Ok(true)
+    } else {
+        Err(format!(
+            "Не удалось завершить процессы даже принудительно: {}. Закройте их вручную и повторите установку.",
+            still_left.join(", ")
+        ))
     }
 }
 
@@ -443,5 +482,13 @@ mod tests {
         assert!(matches_zapret_process("Winws2.exe"));
         assert!(!matches_zapret_process("zapret-lite-setup.exe"));
         assert!(!matches_zapret_process("explorer.exe"));
+    }
+
+    #[test]
+    fn force_kill_prompt_lists_remaining_processes() {
+        let msg = format_force_kill_prompt(&["winws.exe".into(), "zapret-lite-svc.exe".into()]);
+        assert!(msg.contains("winws.exe, zapret-lite-svc.exe"));
+        assert!(msg.contains("принудительно"));
+        assert!(msg.contains("продолжить обновление"));
     }
 }
