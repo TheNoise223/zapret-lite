@@ -4,10 +4,22 @@ use crate::updater::CURRENT_VERSION;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimpleWarning {
+    pub key: String,
+    pub persistent: bool,
     pub text: String,
     pub details: Option<String>,
     pub is_error: bool,
     pub show_repair: bool,
+}
+
+pub fn external_hosts_warning_key(entries: &[String]) -> String {
+    let mut sorted: Vec<&str> = entries.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    format!("external_hosts:{}", sorted.join("|"))
+}
+
+pub fn proxy_warning_key(msg: &str) -> String {
+    format!("system_proxy:{}", msg.trim())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +79,8 @@ pub fn human_warning_lines(st: &StatusPayload) -> Vec<SimpleWarning> {
             format!("Служба: v{}, окно: v{CURRENT_VERSION}.", st.daemon_version)
         };
         out.push(SimpleWarning {
+            key: format!("daemon_outdated:{}", st.daemon_version),
+            persistent: false,
             text: "Фоновая часть программы ещё не обновилась. Закройте программу через значок рядом с часами («Выход») и откройте её заново.".into(),
             details: Some(details),
             is_error: false,
@@ -75,6 +89,8 @@ pub fn human_warning_lines(st: &StatusPayload) -> Vec<SimpleWarning> {
     }
     if !st.elevated {
         out.push(SimpleWarning {
+            key: "no_elevation".into(),
+            persistent: false,
             text: "Нужны права администратора, чтобы программа могла работать с сетью. Закройте её и запустите правой кнопкой → «Запуск от имени администратора».".into(),
             details: None,
             is_error: true,
@@ -83,6 +99,8 @@ pub fn human_warning_lines(st: &StatusPayload) -> Vec<SimpleWarning> {
     }
     if st.running && !st.windivert_running {
         out.push(SimpleWarning {
+            key: "windivert_down".into(),
+            persistent: false,
             text: "Системный компонент для работы с сетью остановился.".into(),
             details: None,
             is_error: true,
@@ -100,6 +118,8 @@ pub fn human_warning_lines(st: &StatusPayload) -> Vec<SimpleWarning> {
             "Во время работы произошла ошибка. Нажмите «Исправить» или перезапустите защиту."
         };
         out.push(SimpleWarning {
+            key: format!("last_error:{err}"),
+            persistent: false,
             text: text.into(),
             details: Some(err.clone()),
             is_error: true,
@@ -120,16 +140,20 @@ pub fn human_warning_lines(st: &StatusPayload) -> Vec<SimpleWarning> {
             preview.join(", ")
         };
         out.push(SimpleWarning {
+            key: external_hosts_warning_key(&st.external_hosts_warnings),
+            persistent: true,
             text: "Другая программа или ручные настройки Windows могут мешать работе некоторых сервисов (например, Spotify или Steam).".into(),
             details: Some(summary),
             is_error: false,
             show_repair: false,
         });
     }
-    if st.system_proxy_warning.is_some() {
+    if let Some(proxy_warn) = &st.system_proxy_warning {
         out.push(SimpleWarning {
+            key: proxy_warning_key(proxy_warn),
+            persistent: true,
             text: "В Windows включён прокси-сервер — из-за него ускорение YouTube может не работать. Если используете прокси или VPN, попробуйте отключить его для YouTube.".into(),
-            details: st.system_proxy_warning.clone(),
+            details: Some(proxy_warn.clone()),
             is_error: false,
             show_repair: false,
         });
@@ -318,6 +342,23 @@ mod tests {
             assert!(!w.text.contains("127.0.0.2"), "jargon leaked: {}", w.text);
         }
         assert!(warnings.iter().any(|w| w.show_repair));
+        assert!(warnings
+            .iter()
+            .any(|w| w.key.starts_with("external_hosts:") && w.persistent));
+        assert!(warnings
+            .iter()
+            .any(|w| w.key.starts_with("system_proxy:") && w.persistent));
+        assert!(warnings
+            .iter()
+            .any(|w| w.key == "no_elevation" && !w.persistent));
+        assert_ne!(
+            external_hosts_warning_key(&["1.2.3.4 a.com".into()]),
+            external_hosts_warning_key(&["1.2.3.4 a.com".into(), "5.6.7.8 b.com".into()])
+        );
+        assert_eq!(
+            external_hosts_warning_key(&["b.com".into(), "a.com".into()]),
+            external_hosts_warning_key(&["a.com".into(), "b.com".into()])
+        );
 
         let mut old_daemon = st.clone();
         old_daemon.daemon_version.clear();

@@ -226,6 +226,8 @@ pub struct Settings {
     pub update_channel: UpdateChannel,
     #[serde(default = "default_legacy_ui_mode")]
     pub ui_mode: UiMode,
+    #[serde(default)]
+    pub dismissed_warnings: Vec<String>,
     #[serde(default = "default_home_layout")]
     pub home_layout: Vec<HomeBlockConfig>,
 }
@@ -251,6 +253,7 @@ impl Default for Settings {
             spotify_rpc_client_id: String::new(),
             update_channel: UpdateChannel::Stable,
             ui_mode: UiMode::Simple,
+            dismissed_warnings: Vec::new(),
             home_layout: default_home_layout(),
         }
     }
@@ -291,6 +294,14 @@ impl Settings {
             }
         }
         self.app_split_apps = normalized_apps;
+        let mut normalized_warn: Vec<String> = Vec::with_capacity(self.dismissed_warnings.len());
+        for raw in self.dismissed_warnings.drain(..) {
+            let clean = raw.trim().to_string();
+            if !clean.is_empty() && !normalized_warn.iter().any(|x| x == &clean) {
+                normalized_warn.push(clean);
+            }
+        }
+        self.dismissed_warnings = normalized_warn;
         self
     }
 
@@ -542,5 +553,11 @@ mod tests {
         let roundtrip_json = serde_json::to_string(&switched).unwrap();
         let roundtrip: Settings = serde_json::from_str(&roundtrip_json).unwrap();
         assert_eq!(roundtrip.ui_mode, UiMode::Simple);
+
+        let mut hidden = switched.clone();
+        hidden.dismissed_warnings = vec!["system_proxy:127.0.0.1:10809".into(), " ".into(), "system_proxy:127.0.0.1:10809".into()];
+        let hidden = hidden.normalized();
+        assert_eq!(hidden.dismissed_warnings, vec!["system_proxy:127.0.0.1:10809"]);
+        assert!(!switched.engine_affecting_diff(&hidden));
     }
 }

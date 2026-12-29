@@ -18,8 +18,8 @@ use zapret_lite::lists::ListMeta;
 use zapret_lite::probes::{DiagnosticsReport, ProbeMetric, ProbeStatus, StrategyProbeResult};
 use zapret_lite::strategies::{builtin_strategies, StrategyMeta, StrategySource};
 use zapret_lite::ui_text::{
-    build_support_report, human_smart_hosts_status, human_toast, human_warning_lines,
-    human_youtube_status, SimpleStateTone,
+    build_support_report, external_hosts_warning_key, human_smart_hosts_status, human_toast,
+    human_warning_lines, human_youtube_status, proxy_warning_key, SimpleStateTone,
 };
 use zapret_lite::updater::{
     check_for_update, download_and_launch_installer, load_whats_new_state, mark_whats_new_seen,
@@ -594,6 +594,7 @@ struct ZapretApp {
     update_error: Option<String>,
     initial_update_checked: bool,
     whats_new_popup: Option<(String, String, String)>,
+    session_hidden_warnings: std::collections::HashSet<String>,
     home_edit_mode: bool,
     daemon_gone: bool,
     app_split_manual_input: String,
@@ -651,6 +652,7 @@ impl ZapretApp {
             update_error: None,
             initial_update_checked: false,
             whats_new_popup,
+            session_hidden_warnings: std::collections::HashSet::new(),
             home_edit_mode: false,
             daemon_gone: false,
             app_split_manual_input: String::new(),
@@ -736,17 +738,57 @@ impl ZapretApp {
         self.draft_settings.ui_mode == UiMode::Simple
     }
 
+    fn is_warning_hidden(&self, key: &str) -> bool {
+        self.session_hidden_warnings.contains(key)
+            || self.draft_settings.dismissed_warnings.iter().any(|k| k == key)
+    }
+
+    fn dismiss_warning(&mut self, key: String, persistent: bool) {
+        if persistent
+            && self
+                .status
+                .as_ref()
+                .is_some_and(|s| s.daemon_version == CURRENT_VERSION)
+        {
+            let k = key.clone();
+            self.save_setting_now(|s| {
+                if !s.dismissed_warnings.iter().any(|x| x == &k) {
+                    s.dismissed_warnings.push(k.clone());
+                }
+            });
+        } else {
+            self.session_hidden_warnings.insert(key);
+        }
+    }
+
+    fn restore_hidden_warnings(&mut self) {
+        self.session_hidden_warnings.clear();
+        if !self.draft_settings.dismissed_warnings.is_empty() {
+            if self
+                .status
+                .as_ref()
+                .is_some_and(|s| s.daemon_version == CURRENT_VERSION)
+            {
+                self.save_setting_now(|s| s.dismissed_warnings.clear());
+            } else {
+                self.draft_settings.dismissed_warnings.clear();
+            }
+        }
+    }
+
     fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 WorkerEvent::Status(st) => {
                     if !self.settings_dirty {
                         let prev_ui_mode = self.draft_settings.ui_mode;
+                        let prev_dismissed = self.draft_settings.dismissed_warnings.clone();
                         let had_status = self.status.is_some();
                         self.draft_settings = st.settings.clone();
-                        // Keep local ui_mode if an older daemon strips the unknown field.
+                        // Keep local ui_mode/dismissed_warnings if an older daemon strips unknown fields.
                         if had_status && st.daemon_version != CURRENT_VERSION {
                             self.draft_settings.ui_mode = prev_ui_mode;
+                            self.draft_settings.dismissed_warnings = prev_dismissed;
                         }
                     }
                     if self.probe.is_none() {
@@ -981,8 +1023,14 @@ impl ZapretApp {
             return;
         };
 
-        let warnings = human_warning_lines(&st);
-        for (idx, w) in warnings.iter().enumerate() {
+        let all_warnings = human_warning_lines(&st);
+        let mut hidden_warnings = 0usize;
+        let mut dismiss_target: Option<(String, bool)> = None;
+        for (idx, w) in all_warnings.iter().enumerate() {
+            if self.is_warning_hidden(&w.key) {
+                hidden_warnings += 1;
+                continue;
+            }
             let (bg, border, text_col) = if w.is_error {
                 (
                     Color32::from_rgb(55, 24, 28),
@@ -1005,11 +1053,12 @@ impl ZapretApp {
                 .show(ui, |ui| {
                     ui.set_min_width(inner_w);
                     ui.set_max_width(inner_w);
-                    let stack_repair = inner_w < 460.0;
-                    if w.show_repair && !stack_repair {
-                        ui.horizontal(|ui| {
+                    ui.horizontal(|ui| {
+                        let actions_w = if w.show_repair { 175.0 } else { 76.0 };
+                        let stack_actions = inner_w < actions_w + 190.0;
+                        if !stack_actions {
                             ui.vertical(|ui| {
-                                ui.set_max_width((inner_w - 115.0).max(140.0));
+                                ui.set_max_width((inner_w - actions_w).max(140.0));
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(format!("⚠ {}", w.text))
@@ -1023,33 +1072,47 @@ impl ZapretApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui
-                                        .add_enabled(!self.busy, egui::Button::new("Исправить"))
+                                        .small_button("Скрыть")
+                                        .on_hover_text("Скрыть это предупреждение")
                                         .clicked()
+                                    {
+                                        dismiss_target = Some((w.key.clone(), w.persistent));
+                                    }
+                                    if w.show_repair
+                                        && ui
+                                            .add_enabled(!self.busy, egui::Button::new("Исправить"))
+                                            .clicked()
                                     {
                                         let _ = self.tx.send(WorkerCmd::RepairDriver);
                                     }
                                 },
                             );
-                        });
-                    } else {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("⚠ {}", w.text))
-                                    .color(text_col)
-                                    .size(12.8),
-                            )
-                            .wrap(),
-                        );
-                        if w.show_repair {
-                            ui.add_space(6.0);
-                            if ui
-                                .add_enabled(!self.busy, egui::Button::new("Исправить"))
-                                .clicked()
-                            {
-                                let _ = self.tx.send(WorkerCmd::RepairDriver);
-                            }
+                        } else {
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("⚠ {}", w.text))
+                                            .color(text_col)
+                                            .size(12.8),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if w.show_repair
+                                        && ui
+                                            .add_enabled(!self.busy, egui::Button::new("Исправить"))
+                                            .clicked()
+                                    {
+                                        let _ = self.tx.send(WorkerCmd::RepairDriver);
+                                    }
+                                    if ui.small_button("Скрыть").clicked() {
+                                        dismiss_target = Some((w.key.clone(), w.persistent));
+                                    }
+                                });
+                            });
                         }
-                    }
+                    });
                     if let Some(details) = &w.details {
                         ui.add_space(4.0);
                         egui::CollapsingHeader::new(
@@ -1068,6 +1131,9 @@ impl ZapretApp {
                     }
                 });
             ui.add_space(8.0);
+        }
+        if let Some((key, persistent)) = dismiss_target {
+            self.dismiss_warning(key, persistent);
         }
 
         // Hero status card (adapts between side-by-side and stacked layout on narrow windows)
@@ -1351,6 +1417,20 @@ impl ZapretApp {
         Self::card(ui, |ui| {
             self.render_updates_section_simple(ui, "home_simple_update_notes");
         });
+
+        if hidden_warnings > 0 {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Скрыто предупреждений: {hidden_warnings}"))
+                        .size(11.5)
+                        .weak(),
+                );
+                if ui.small_button("Показать").clicked() {
+                    self.restore_hidden_warnings();
+                }
+            });
+        }
     }
 
     fn render_overview(&mut self, ui: &mut egui::Ui) {
@@ -1365,6 +1445,50 @@ impl ZapretApp {
             return;
         };
 
+        let mut critical_warnings: Vec<(String, String)> = Vec::new();
+        if st.daemon_version != CURRENT_VERSION {
+            let found = if st.daemon_version.is_empty() {
+                "старее 1.9.0".to_string()
+            } else {
+                format!("v{}", st.daemon_version)
+            };
+            critical_warnings.push((
+                format!("daemon_outdated:{}", st.daemon_version),
+                format!(
+                    "Запущена старая версия службы zapret-lite-svc ({found}, GUI v{CURRENT_VERSION}). Завершите службу через трей («Выход») и откройте программу заново, иначе новые настройки интерфейса не сохранятся."
+                ),
+            ));
+        }
+        if !st.elevated {
+            critical_warnings.push((
+                "no_elevation".into(),
+                "Нет прав администратора (нужен UAC для драйвера WinDivert и hosts)".into(),
+            ));
+        }
+        if st.running && !st.windivert_running {
+            critical_warnings.push((
+                "windivert_down".into(),
+                "Драйвер WinDivert не активен — воспользуйтесь «Починить драйвер» в Настройках"
+                    .into(),
+            ));
+        }
+        if let Some(err) = &st.last_error {
+            critical_warnings.push((
+                format!("last_error:{err}"),
+                format!("Ошибка службы: {err}"),
+            ));
+        }
+        let ext_key = (!st.external_hosts_warnings.is_empty())
+            .then(|| external_hosts_warning_key(&st.external_hosts_warnings));
+        let proxy_key = st.system_proxy_warning.as_deref().map(proxy_warning_key);
+
+        let hidden_warnings_adv = critical_warnings
+            .iter()
+            .filter(|(k, _)| self.is_warning_hidden(k))
+            .count()
+            + usize::from(ext_key.as_deref().is_some_and(|k| self.is_warning_hidden(k)))
+            + usize::from(proxy_key.as_deref().is_some_and(|k| self.is_warning_hidden(k)));
+
         // Top bar of "Главное" with Customize toggle
         ui.horizontal(|ui| {
             ui.label(RichText::new("Главное").size(16.0).strong());
@@ -1376,6 +1500,13 @@ impl ZapretApp {
                 };
                 if ui.selectable_label(self.home_edit_mode, btn_text).clicked() {
                     self.home_edit_mode = !self.home_edit_mode;
+                }
+                if hidden_warnings_adv > 0
+                    && ui
+                        .small_button(format!("Показать предупреждения ({hidden_warnings_adv})"))
+                        .clicked()
+                {
+                    self.restore_hidden_warnings();
                 }
             });
         });
@@ -1446,33 +1577,13 @@ impl ZapretApp {
         }
 
         // Critical warnings banner (always visible when something needs immediate attention)
-        let mut warnings: Vec<String> = Vec::new();
-        if st.daemon_version != CURRENT_VERSION {
-            let found = if st.daemon_version.is_empty() {
-                "старее 1.9.0".to_string()
-            } else {
-                format!("v{}", st.daemon_version)
-            };
-            warnings.push(format!(
-                "Запущена старая версия службы zapret-lite-svc ({found}, GUI v{CURRENT_VERSION}). Завершите службу через трей («Выход») и откройте программу заново, иначе новые настройки интерфейса не сохранятся."
-            ));
-        }
-        if !st.elevated {
-            warnings.push(
-                "Нет прав администратора (нужен UAC для драйвера WinDivert и hosts)".into(),
-            );
-        }
-        if st.running && !st.windivert_running {
-            warnings.push(
-                "Драйвер WinDivert не активен — воспользуйтесь «Починить драйвер» в Настройках"
-                    .into(),
-            );
-        }
-        if let Some(err) = &st.last_error {
-            warnings.push(format!("Ошибка службы: {err}"));
-        }
-        if !warnings.is_empty() {
+        let visible_critical: Vec<(String, String)> = critical_warnings
+            .into_iter()
+            .filter(|(k, _)| !self.is_warning_hidden(k))
+            .collect();
+        if !visible_critical.is_empty() {
             let inner_w = (ui.available_width() - 22.0).max(120.0);
+            let mut hide_critical = false;
             egui::Frame::NONE
                 .fill(Color32::from_rgb(55, 24, 28))
                 .stroke(Stroke::new(1.0_f32, Color32::from_rgb(239, 68, 68)))
@@ -1481,21 +1592,41 @@ impl ZapretApp {
                 .show(ui, |ui| {
                     ui.set_min_width(inner_w);
                     ui.set_max_width(inner_w);
-                    for w in &warnings {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("⚠ {w}"))
-                                    .color(Color32::from_rgb(252, 165, 165)),
-                            )
-                            .wrap(),
-                        );
-                    }
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_max_width((inner_w - 76.0).max(140.0));
+                            for (_, w) in &visible_critical {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("⚠ {w}"))
+                                            .color(Color32::from_rgb(252, 165, 165)),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            if ui
+                                .small_button("Скрыть")
+                                .on_hover_text("Скрыть до перезапуска окна")
+                                .clicked()
+                            {
+                                hide_critical = true;
+                            }
+                        });
+                    });
                 });
+            if hide_critical {
+                for (k, _) in visible_critical {
+                    self.dismiss_warning(k, false);
+                }
+            }
             ui.add_space(8.0);
         }
 
-        if !st.external_hosts_warnings.is_empty() {
+        if let Some(key) = ext_key.filter(|k| !self.is_warning_hidden(k)) {
             let inner_w = (ui.available_width() - 22.0).max(120.0);
+            let mut hide_ext = false;
             egui::Frame::NONE
                 .fill(Color32::from_rgb(54, 42, 18))
                 .stroke(Stroke::new(1.0_f32, Color32::from_rgb(245, 158, 11)))
@@ -1504,44 +1635,65 @@ impl ZapretApp {
                 .show(ui, |ui| {
                     ui.set_min_width(inner_w);
                     ui.set_max_width(inner_w);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "⚠ Внешние записи в файле hosts ({} шт.) вне секций zapret-lite — пересекаются с включёнными пресетами исключений (файл не изменяется автоматически):",
-                                st.external_hosts_warnings.len()
-                            ))
-                            .color(Color32::from_rgb(253, 224, 71))
-                            .strong(),
-                        )
-                        .wrap(),
-                    );
-                    let preview: Vec<&str> = st
-                        .external_hosts_warnings
-                        .iter()
-                        .take(5)
-                        .map(String::as_str)
-                        .collect();
-                    let extra = st.external_hosts_warnings.len().saturating_sub(5);
-                    let summary = if extra > 0 {
-                        format!("{} (+ ещё {})", preview.join(", "), extra)
-                    } else {
-                        preview.join(", ")
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(summary)
-                                .monospace()
-                                .size(11.5)
-                                .color(Color32::from_rgb(254, 240, 138)),
-                        )
-                        .wrap(),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_max_width((inner_w - 76.0).max(140.0));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "⚠ Внешние записи в файле hosts ({} шт.) вне секций zapret-lite — пересекаются с включёнными пресетами исключений (файл не изменяется автоматически):",
+                                        st.external_hosts_warnings.len()
+                                    ))
+                                    .color(Color32::from_rgb(253, 224, 71))
+                                    .strong(),
+                                )
+                                .wrap(),
+                            );
+                            let preview: Vec<&str> = st
+                                .external_hosts_warnings
+                                .iter()
+                                .take(5)
+                                .map(String::as_str)
+                                .collect();
+                            let extra = st.external_hosts_warnings.len().saturating_sub(5);
+                            let summary = if extra > 0 {
+                                format!("{} (+ ещё {})", preview.join(", "), extra)
+                            } else {
+                                preview.join(", ")
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(summary)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(254, 240, 138)),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            if ui
+                                .small_button("Скрыть")
+                                .on_hover_text("Скрыть это предупреждение")
+                                .clicked()
+                            {
+                                hide_ext = true;
+                            }
+                        });
+                    });
                 });
+            if hide_ext {
+                self.dismiss_warning(key, true);
+            }
             ui.add_space(8.0);
         }
 
-        if let Some(proxy_warn) = &st.system_proxy_warning {
+        if let (Some(proxy_warn), Some(key)) = (
+            &st.system_proxy_warning,
+            proxy_key.filter(|k| !self.is_warning_hidden(k)),
+        ) {
             let inner_w = (ui.available_width() - 22.0).max(120.0);
+            let mut hide_proxy = false;
             egui::Frame::NONE
                 .fill(Color32::from_rgb(54, 42, 18))
                 .stroke(Stroke::new(1.0_f32, Color32::from_rgb(245, 158, 11)))
@@ -1550,15 +1702,32 @@ impl ZapretApp {
                 .show(ui, |ui| {
                     ui.set_min_width(inner_w);
                     ui.set_max_width(inner_w);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("⚠ {proxy_warn}"))
-                                .color(Color32::from_rgb(253, 224, 71))
-                                .size(12.0),
-                        )
-                        .wrap(),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_max_width((inner_w - 76.0).max(140.0));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("⚠ {proxy_warn}"))
+                                        .color(Color32::from_rgb(253, 224, 71))
+                                        .size(12.0),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            if ui
+                                .small_button("Скрыть")
+                                .on_hover_text("Скрыть это предупреждение")
+                                .clicked()
+                            {
+                                hide_proxy = true;
+                            }
+                        });
+                    });
                 });
+            if hide_proxy {
+                self.dismiss_warning(key, true);
+            }
             ui.add_space(8.0);
         }
 
