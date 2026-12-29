@@ -345,12 +345,16 @@ impl Supervisor {
             } else {
                 sh.status_text.clone()
             },
-            youtube_throttle_status: if sh.youtube_status_text.is_empty() {
-                if settings.youtube_throttle_enabled {
-                    "Включён (применяется)".to_string()
+            youtube_throttle_status: if !settings.youtube_throttle_enabled {
+                if sh.youtube_status_text.starts_with("Выключен") {
+                    sh.youtube_status_text.clone()
                 } else {
                     "Выключен".to_string()
                 }
+            } else if sh.youtube_status_text.is_empty()
+                || sh.youtube_status_text.starts_with("Выключен")
+            {
+                "Включён (применяется)".to_string()
             } else {
                 sh.youtube_status_text.clone()
             },
@@ -584,14 +588,20 @@ impl Supervisor {
         let excluded = exclusions::smart_hosts_excluded_domains(&self.root, settings);
         let watched = exclusions::watched_hosts_conflict_domains(settings);
         std::thread::spawn(move || {
-            let updated = crate::smart_hosts::refresh_all(
+            let st = crate::smart_hosts::refresh_all(
                 &root_clone,
                 sh_enabled,
                 yt_enabled,
                 &excluded,
                 &watched,
             );
-            sup.inner.lock().unwrap().smart_hosts_state = updated;
+            if st.youtube_status_text.starts_with("Ошибка") {
+                sup.log(format!("YouTubeThrottle: {}", st.youtube_status_text));
+            }
+            if st.status_text.starts_with("Ошибка") {
+                sup.log(format!("SmartHosts: {}", st.status_text));
+            }
+            sup.inner.lock().unwrap().smart_hosts_state = st;
         });
     }
 

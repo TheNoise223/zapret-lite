@@ -16,6 +16,7 @@ const LISTS: &[(&str, &str, bool)] = &[
     ("list-exclude-user.txt", "Свои исключения (мимо обхода)", true),
     ("ipset-exclude-user.txt", "Свои IP-исключения", true),
     ("smarthosts-exclude-user.txt", "Исключения для SmartHosts", true),
+    ("youtube-bad-nodes.txt", "Замедленные ноды YouTube (127.0.0.2)", true),
     ("list-auto.txt", "Авто-список (--hostlist-auto)", true),
     ("list-general.txt", "Базовый список доменов", false),
     ("list-google.txt", "Google / YouTube", false),

@@ -3,7 +3,7 @@ use eframe::egui::{self, RichText};
 use zapret_lite::config::{Settings, SplitTunnelMode};
 use zapret_lite::i18n::{is_en, tr};
 use zapret_lite::ipc::StatusPayload;
-use zapret_lite::probes::StrategyProbeResult;
+use zapret_lite::probes::{ProbeStatus, StrategyProbeResult};
 use zapret_lite::strategies::{StrategyMeta, StrategySource};
 
 use super::overview::status_badge_color;
@@ -89,6 +89,24 @@ pub struct StrategiesCtx<'a> {
     pub busy: bool,
     pub tune_results: &'a [StrategyProbeResult],
     pub tune_applied: Option<&'a str>,
+}
+
+fn draw_table_cell(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    add: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    ui.allocate_ui_with_layout(
+        egui::Vec2::new(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            ui.set_max_width(width);
+            add(ui);
+        },
+    )
+    .response
 }
 
 pub fn render_strategies(
@@ -423,99 +441,195 @@ pub fn render_strategies(
                 .color(pal.text_muted),
             );
             ui.add_space(6.0);
-            egui::ScrollArea::both()
-                .id_salt("tune_results_scroll")
-                .max_height(260.0)
-                .show(ui, |ui| {
-                    egui::Grid::new("tune_grid")
-                        .num_columns(7)
-                        .striped(true)
-                        .spacing([12.0, 4.0])
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(tr("Стратегия", "Strategy")).color(pal.text_muted));
-                            ui.label(RichText::new(tr("Балл", "Score")).color(pal.text_muted));
-                            ui.label(RichText::new(tr("Канарейки", "Canaries")).color(pal.text_muted));
-                            ui.label(RichText::new("YT").color(pal.text_muted));
-                            ui.label(RichText::new("DC").color(pal.text_muted));
-                            ui.label(RichText::new("TG").color(pal.text_muted));
-                            ui.label(RichText::new(tr("Ср. отклик", "Avg latency")).color(pal.text_muted));
-                            ui.end_row();
-                            for r in cx.tune_results {
+            let scroll_reserve = ui.spacing().scroll.allocated_width() + 4.0;
+            let avail_w = (ui.available_width() - scroll_reserve).max(200.0);
+            let gap = 6.0_f32;
+            let total_gaps = gap * 6.0;
+            let wide_status = avail_w >= 820.0;
+            let status_w = if wide_status { 104.0 } else { 76.0 };
+            let score_w = 40.0;
+            let canary_w = 88.0;
+            let latency_w = 64.0;
+            let fixed = score_w + canary_w + status_w * 3.0 + latency_w + total_gaps;
+            let strat_w = (avail_w - fixed).max(160.0);
+            let table_w = fixed + strat_w;
+            let row_h = 22.0_f32;
+            let need_h_scroll = avail_w + 1.0 < table_w;
+            let status_label = |st: ProbeStatus| -> &'static str {
+                if !wide_status && st == ProbeStatus::Degraded {
+                    tr("Медленно", "Slow")
+                } else {
+                    st.label()
+                }
+            };
+
+            let draw_table = |ui: &mut egui::Ui| {
+                // Sticky column header
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    draw_table_cell(ui, strat_w, row_h, |ui| {
+                        ui.label(RichText::new(tr("Стратегия", "Strategy")).color(pal.text_muted));
+                    });
+                    draw_table_cell(ui, score_w, row_h, |ui| {
+                        ui.label(RichText::new(tr("Балл", "Score")).color(pal.text_muted));
+                    });
+                    draw_table_cell(ui, canary_w, row_h, |ui| {
+                        ui.label(RichText::new(tr("Канарейки", "Canaries")).color(pal.text_muted));
+                    });
+                    draw_table_cell(ui, status_w, row_h, |ui| {
+                        ui.label(RichText::new("YT").color(pal.text_muted));
+                    });
+                    draw_table_cell(ui, status_w, row_h, |ui| {
+                        ui.label(RichText::new("DC").color(pal.text_muted));
+                    });
+                    draw_table_cell(ui, status_w, row_h, |ui| {
+                        ui.label(RichText::new("TG").color(pal.text_muted));
+                    });
+                    draw_table_cell(ui, latency_w, row_h, |ui| {
+                        ui.label(RichText::new(tr("Отклик", "Latency")).color(pal.text_muted));
+                    });
+                });
+                ui.separator();
+
+                egui::ScrollArea::vertical()
+                    .id_salt("tune_results_v_scroll")
+                    .auto_shrink([false, true])
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        ui.set_min_width(table_w);
+                        for (idx, r) in cx.tune_results.iter().enumerate() {
+                            let row_rect = egui::Rect::from_min_size(
+                                ui.cursor().min,
+                                egui::Vec2::new(table_w, row_h),
+                            );
+                            if idx % 2 == 1 {
+                                ui.painter()
+                                    .rect_filled(row_rect, 2.0, pal.bg_card_subtle);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
                                 let is_winner = cx.tune_applied == Some(r.strategy_id.as_str());
-                                if is_winner {
-                                    ui.horizontal(|ui| {
+                                draw_table_cell(ui, strat_w, row_h, |ui| {
+                                    if is_winner {
                                         badge(ui, tr("ЛУЧШАЯ", "BEST"), pal.ok, pal.ok_bg);
-                                        ui.label(RichText::new(&r.strategy_id).strong());
-                                    });
-                                } else {
-                                    ui.label(&r.strategy_id);
-                                }
-                                ui.label(format!("{}/{}", r.score, r.max_score()));
-                                let canary_resp = if r.canaries.is_empty() {
-                                    ui.label(RichText::new("—").color(pal.text_muted))
-                                } else if r.canary_regressions > 0 {
-                                    ui.colored_label(
-                                        pal.err,
-                                        if is_en() {
+                                    }
+                                    let text = if is_winner {
+                                        RichText::new(&r.strategy_id).strong()
+                                    } else {
+                                        RichText::new(&r.strategy_id)
+                                    };
+                                    ui.add(egui::Label::new(text).truncate())
+                                        .on_hover_text(&r.strategy_id);
+                                });
+                                draw_table_cell(ui, score_w, row_h, |ui| {
+                                    ui.label(format!("{}/{}", r.score, r.max_score()));
+                                });
+                                draw_table_cell(ui, canary_w, row_h, |ui| {
+                                    let canary_resp = if r.canaries.is_empty() {
+                                        ui.label(RichText::new("—").color(pal.text_muted))
+                                    } else if r.canary_regressions > 0 {
+                                        let label = if is_en() {
                                             format!("Regression ({})", r.canary_regressions)
                                         } else {
                                             format!("Регрессия ({})", r.canary_regressions)
-                                        },
-                                    )
-                                } else if r
-                                    .canaries
-                                    .iter()
-                                    .all(|c| c.message.contains("baseline"))
-                                {
-                                    ui.label(
-                                        RichText::new(tr("Пропущена", "Skipped"))
-                                            .color(pal.text_muted),
-                                    )
-                                } else {
-                                    ui.colored_label(pal.ok, "OK")
-                                };
-                                if !r.canaries.is_empty() {
-                                    let details: Vec<String> = r
+                                        };
+                                        ui.add(
+                                            egui::Label::new(RichText::new(label).color(pal.err))
+                                                .truncate(),
+                                        )
+                                    } else if r
                                         .canaries
                                         .iter()
-                                        .map(|c| format!("{}: {}", c.target, c.message))
-                                        .collect();
-                                    canary_resp.on_hover_text(details.join("\n"));
-                                }
-                                ui.colored_label(
-                                    status_badge_color(r.youtube.status, pal),
-                                    r.youtube.status.label(),
-                                );
-                                ui.colored_label(
-                                    status_badge_color(r.discord.status, pal),
-                                    r.discord.status.label(),
-                                );
-                                match &r.telegram {
+                                        .all(|c| c.message.contains("baseline"))
+                                    {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(tr("Пропущена", "Skipped"))
+                                                    .color(pal.text_muted),
+                                            )
+                                            .truncate(),
+                                        )
+                                    } else {
+                                        ui.colored_label(pal.ok, "OK")
+                                    };
+                                    if !r.canaries.is_empty() {
+                                        let details: Vec<String> = r
+                                            .canaries
+                                            .iter()
+                                            .map(|c| format!("{}: {}", c.target, c.message))
+                                            .collect();
+                                        canary_resp.on_hover_text(details.join("\n"));
+                                    }
+                                });
+                                draw_table_cell(ui, status_w, row_h, |ui| {
+                                    let m = &r.youtube;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(status_label(m.status))
+                                                .color(status_badge_color(m.status, pal)),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(format!("{}: {}", m.status.label(), m.message));
+                                });
+                                draw_table_cell(ui, status_w, row_h, |ui| {
+                                    let m = &r.discord;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(status_label(m.status))
+                                                .color(status_badge_color(m.status, pal)),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(format!("{}: {}", m.status.label(), m.message));
+                                });
+                                draw_table_cell(ui, status_w, row_h, |ui| match &r.telegram {
                                     Some(m) => {
-                                        ui.colored_label(
-                                            status_badge_color(m.status, pal),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(status_label(m.status))
+                                                    .color(status_badge_color(m.status, pal)),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{}: {}",
                                             m.status.label(),
-                                        );
+                                            m.message
+                                        ));
                                     }
                                     None => {
                                         ui.label("—");
                                     }
-                                }
-                                ui.label(
-                                    r.average_ms
-                                        .map(|m| {
-                                            if is_en() {
-                                                format!("{m} ms")
-                                            } else {
-                                                format!("{m} мс")
-                                            }
-                                        })
-                                        .unwrap_or_else(|| "—".into()),
-                                );
-                                ui.end_row();
-                            }
-                        });
-                });
+                                });
+                                draw_table_cell(ui, latency_w, row_h, |ui| {
+                                    ui.label(
+                                        r.average_ms
+                                            .map(|m| {
+                                                if is_en() {
+                                                    format!("{m} ms")
+                                                } else {
+                                                    format!("{m} мс")
+                                                }
+                                            })
+                                            .unwrap_or_else(|| "—".into()),
+                                    );
+                                });
+                            });
+                        }
+                    });
+            };
+
+            if need_h_scroll {
+                egui::ScrollArea::horizontal()
+                    .id_salt("tune_results_h_scroll")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        draw_table(ui);
+                    });
+            } else {
+                draw_table(ui);
+            }
         });
     }
 

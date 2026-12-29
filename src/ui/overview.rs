@@ -514,52 +514,36 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                     if !block.compact {
                         ui.add_space(10.0);
                         let gap = 8.0;
-                        let pill_w = ((ui.available_width() - gap) / 2.0).max(140.0);
+                        let avail_w = ui.available_width();
                         let strat_label = cx
                             .strategies
                             .iter()
                             .find(|m| m.id == st.strategy_id)
                             .map(|m| m.name.as_str())
                             .unwrap_or(&st.strategy_id);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            status_pill_sized(
-                                ui,
-                                pal,
+                        let pills = [
+                            (
                                 tr("Стратегия", "Strategy"),
                                 strat_label,
                                 if st.running { pal.ok } else { pal.text_muted },
-                                pill_w,
-                            );
-                            status_pill_sized(
-                                ui,
-                                pal,
+                            ),
+                            (
                                 tr("Режим фильтрации", "Filtering mode"),
                                 st.settings.split_tunnel_mode.short_label(),
                                 pal.info,
-                                pill_w,
-                            );
-                        });
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            status_pill_sized(
-                                ui,
-                                pal,
+                            ),
+                            (
                                 "YouTubeThrottle",
-                                &st.youtube_throttle_status,
+                                st.youtube_throttle_status.as_str(),
                                 if st.settings.youtube_throttle_enabled {
                                     pal.ok
                                 } else {
                                     pal.text_muted
                                 },
-                                pill_w,
-                            );
-                            status_pill_sized(
-                                ui,
-                                pal,
+                            ),
+                            (
                                 "SmartHosts",
-                                &st.smart_hosts_status,
+                                st.smart_hosts_status.as_str(),
                                 if !st.settings.smart_hosts_enabled {
                                     pal.text_muted
                                 } else if st.smart_hosts_active {
@@ -567,9 +551,29 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                                 } else {
                                     pal.warn
                                 },
-                                pill_w,
-                            );
-                        });
+                            ),
+                        ];
+                        if avail_w < 460.0 {
+                            for (i, (lbl, val, acc)) in pills.iter().enumerate() {
+                                if i > 0 {
+                                    ui.add_space(6.0);
+                                }
+                                status_pill_sized(ui, pal, lbl, val, *acc, avail_w);
+                            }
+                        } else {
+                            let pill_w = ((avail_w - gap) / 2.0).max(140.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                status_pill_sized(ui, pal, pills[0].0, pills[0].1, pills[0].2, pill_w);
+                                status_pill_sized(ui, pal, pills[1].0, pills[1].1, pills[1].2, pill_w);
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                status_pill_sized(ui, pal, pills[2].0, pills[2].1, pills[2].2, pill_w);
+                                status_pill_sized(ui, pal, pills[3].0, pills[3].1, pills[3].2, pill_w);
+                            });
+                        }
                     }
                 });
             }

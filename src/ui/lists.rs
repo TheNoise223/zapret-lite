@@ -29,6 +29,10 @@ fn list_tooltip<'a>(item: &'a ListMeta) -> &'a str {
             "Исключения для SmartHosts",
             "Exclusions for SmartHosts",
         ),
+        "youtube-bad-nodes.txt" => tr(
+            "Замедленные ноды YouTube (127.0.0.2)",
+            "Throttled YouTube CDN nodes (127.0.0.2)",
+        ),
         "list-auto.txt" => tr("Авто-список (--hostlist-auto)", "Auto-list (--hostlist-auto)"),
         "list-general.txt" => tr("Базовый список доменов", "Base domain list"),
         "list-google.txt" => "Google / YouTube",
