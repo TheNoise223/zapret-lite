@@ -38,8 +38,8 @@ impl ProbeStatus {
     pub fn label(self) -> &'static str {
         match self {
             Self::Operational => "OK",
-            Self::Degraded => "Медленно/обрыв",
-            Self::Blocked => "Недоступно",
+            Self::Degraded => crate::i18n::tr("Медленно/обрыв", "Slow/drop"),
+            Self::Blocked => crate::i18n::tr("Недоступно", "Unavailable"),
         }
     }
 }

@@ -1,6 +1,7 @@
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 
 use zapret_lite::config::{Settings, UiMode, UpdateChannel};
+use zapret_lite::i18n::{is_en, tr, LangMode};
 use zapret_lite::ipc::StatusPayload;
 use zapret_lite::probes::{DiagnosticsReport, ProbeStatus};
 use zapret_lite::updater::UpdateInfo;
@@ -37,9 +38,9 @@ pub enum SimpleOverviewAction {
 
 fn simple_probe_label(st: ProbeStatus) -> &'static str {
     match st {
-        ProbeStatus::Operational => "Работает",
-        ProbeStatus::Degraded => "Медленно",
-        ProbeStatus::Blocked => "Не открывается",
+        ProbeStatus::Operational => tr("Работает", "Working"),
+        ProbeStatus::Degraded => tr("Медленно", "Slow"),
+        ProbeStatus::Blocked => tr("Не открывается", "Blocked"),
     }
 }
 
@@ -55,7 +56,10 @@ fn human_youtube(rep: &DiagnosticsReport) -> (ProbeStatus, &'static str) {
     if rep.youtube.status == ProbeStatus::Operational {
         if let Some(gv) = &rep.googlevideo {
             if gv.status != ProbeStatus::Operational {
-                return (ProbeStatus::Degraded, "Видео может тормозить");
+                return (
+                    ProbeStatus::Degraded,
+                    tr("Видео может тормозить", "Video may buffer"),
+                );
             }
         }
     }
@@ -75,29 +79,35 @@ pub fn render_simple_overview(
                 ui.horizontal_wrapped(|ui| {
                     warn_triangle(ui, pal.err);
                     ui.label(
-                        RichText::new("Не удалось запустить фоновую часть программы")
-                            .strong()
-                            .color(pal.err),
+                        RichText::new(tr(
+                            "Не удалось запустить фоновую часть программы",
+                            "Could not start the background service",
+                        ))
+                        .strong()
+                        .color(pal.err),
                     );
                 });
                 ui.add_space(4.0);
                 ui.add(egui::Label::new(RichText::new(err).size(12.5)).wrap());
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Повторить").clicked() {
+                    if ui.button(tr("Повторить", "Retry")).clicked() {
                         action = SimpleOverviewAction::RetryDaemon;
                     }
-                    if ui.button("Скопировать ошибку").clicked() {
+                    if ui.button(tr("Скопировать ошибку", "Copy error")).clicked() {
                         action = SimpleOverviewAction::CopyText(
                             err.to_string(),
-                            "Ошибка скопирована",
+                            tr("Ошибка скопирована", "Error copied"),
                         );
                     }
                 });
             } else {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Подключение к службе zapret-lite...");
+                    ui.label(tr(
+                        "Подключение к службе zapret-lite...",
+                        "Connecting to zapret-lite service...",
+                    ));
                 });
             }
         });
@@ -121,8 +131,11 @@ pub fn render_simple_overview(
                         warn_triangle(ui, pal.err);
                         ui.add(
                             egui::Label::new(
-                                RichText::new("Нужны права администратора, чтобы программа могла работать с сетью. Перезапустите её от имени администратора.")
-                                    .color(pal.err),
+                                RichText::new(tr(
+                                    "Нужны права администратора, чтобы программа могла работать с сетью. Перезапустите её от имени администратора.",
+                                    "Administrator privileges are required to filter network traffic. Please restart as administrator.",
+                                ))
+                                .color(pal.err),
                             )
                             .wrap(),
                         );
@@ -132,10 +145,13 @@ pub fn render_simple_overview(
                     ui.horizontal_wrapped(|ui| {
                         warn_triangle(ui, pal.err);
                         ui.label(
-                            RichText::new("Системный компонент для работы с сетью остановился.")
-                                .color(pal.err),
+                            RichText::new(tr(
+                                "Системный компонент для работы с сетью остановился.",
+                                "The network driver component stopped.",
+                            ))
+                            .color(pal.err),
                         );
-                        if ui.small_button("Исправить").clicked() {
+                        if ui.small_button(tr("Исправить", "Repair")).clicked() {
                             action = SimpleOverviewAction::RepairDriver;
                         }
                     });
@@ -145,12 +161,15 @@ pub fn render_simple_overview(
                         warn_triangle(ui, pal.err);
                         ui.add(
                             egui::Label::new(
-                                RichText::new("Во время работы произошла ошибка. Нажмите «Исправить» или перезапустите защиту.")
-                                    .color(pal.err),
+                                RichText::new(tr(
+                                    "Во время работы произошла ошибка. Нажмите «Исправить» или перезапустите защиту.",
+                                    "An error occurred. Click Repair or restart protection.",
+                                ))
+                                .color(pal.err),
                             )
                             .wrap(),
                         );
-                        if ui.small_button("Исправить").clicked() {
+                        if ui.small_button(tr("Исправить", "Repair")).clicked() {
                             action = SimpleOverviewAction::RepairDriver;
                         }
                     });
@@ -165,20 +184,29 @@ pub fn render_simple_overview(
             let (dot_color, title, subtitle) = if st.auto_tune_running {
                 (
                     pal.warn,
-                    "Подбираем лучший вариант...",
-                    "Пожалуйста, подождите — это займёт меньше минуты.",
+                    tr("Подбираем лучший вариант...", "Finding the best strategy..."),
+                    tr(
+                        "Пожалуйста, подождите — это займёт меньше минуты.",
+                        "Please wait — this takes less than a minute.",
+                    ),
                 )
             } else if st.running {
                 (
                     pal.ok,
-                    "Защита включена",
-                    "YouTube, Discord и выбранные сайты работают в фоне.",
+                    tr("Защита включена", "Protection active"),
+                    tr(
+                        "YouTube, Discord и выбранные сайты работают в фоне.",
+                        "YouTube, Discord, and selected sites are handled in the background.",
+                    ),
                 )
             } else {
                 (
                     pal.text_muted,
-                    "Защита выключена",
-                    "Нажмите «Включить», чтобы восстановить доступ к сервисам.",
+                    tr("Защита выключена", "Protection paused"),
+                    tr(
+                        "Нажмите «Включить», чтобы восстановить доступ к сервисам.",
+                        "Click Enable to restore access to services.",
+                    ),
                 )
             };
             status_dot(ui, dot_color, 7.0);
@@ -188,9 +216,9 @@ pub fn render_simple_overview(
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (btn_label, btn_fill) = if st.running {
-                    ("Выключить", Color32::from_rgb(153, 27, 27))
+                    (tr("Выключить", "Disable"), Color32::from_rgb(153, 27, 27))
                 } else {
-                    ("Включить", pal.accent)
+                    (tr("Включить", "Enable"), pal.accent)
                 };
                 if ui
                     .add_enabled(
@@ -214,13 +242,18 @@ pub fn render_simple_overview(
         if st.auto_tune_running && st.auto_tune_total > 0 {
             ui.add_space(10.0);
             let frac = (st.auto_tune_done as f32 / st.auto_tune_total as f32).clamp(0.0, 1.0);
+            let progress_text = if is_en() {
+                format!("Checked {} of {}", st.auto_tune_done, st.auto_tune_total)
+            } else {
+                format!("Проверено {} из {}", st.auto_tune_done, st.auto_tune_total)
+            };
             ui.horizontal(|ui| {
                 ui.add(
                     egui::ProgressBar::new(frac)
-                        .text(format!("Проверено {} из {}", st.auto_tune_done, st.auto_tune_total))
+                        .text(progress_text)
                         .desired_width((ui.available_width() - 105.0).max(140.0)),
                 );
-                if ui.button("Отмена").clicked() {
+                if ui.button(tr("Отмена", "Cancel")).clicked() {
                     action = SimpleOverviewAction::CancelAutoTune;
                 }
             });
@@ -228,14 +261,20 @@ pub fn render_simple_overview(
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(!cx.busy, egui::Button::new("Подобрать автоматически"))
-                    .on_hover_text("Сам проверит варианты и включит лучший рабочий")
+                    .add_enabled(
+                        !cx.busy,
+                        egui::Button::new(tr("Подобрать автоматически", "Auto-pick best")),
+                    )
+                    .on_hover_text(tr(
+                        "Сам проверит варианты и включит лучший рабочий",
+                        "Tests presets automatically and applies the best working one",
+                    ))
                     .clicked()
                 {
                     action = SimpleOverviewAction::AutoTuneFast;
                 }
                 if ui
-                    .add_enabled(!cx.busy, egui::Button::new("Проверить сайты"))
+                    .add_enabled(!cx.busy, egui::Button::new(tr("Проверить сайты", "Check sites")))
                     .clicked()
                 {
                     action = SimpleOverviewAction::RunProbe;
@@ -246,13 +285,18 @@ pub fn render_simple_overview(
 
     ui.add_space(10.0);
     card(ui, pal, |ui| {
-        ui.label(RichText::new("Проверка сервисов").size(15.0).strong());
+        ui.label(
+            RichText::new(tr("Проверка сервисов", "Service checks"))
+                .size(15.0)
+                .strong(),
+        );
         ui.add_space(6.0);
         egui::Grid::new("simple_probe_grid")
             .num_columns(2)
             .striped(true)
             .spacing([24.0, 6.0])
             .show(ui, |ui| {
+                let regular_label = tr("Обычные сайты", "Regular sites");
                 if let Some(rep) = cx.probe {
                     let (yt_st, yt_txt) = human_youtube(rep);
                     let rows = [
@@ -268,7 +312,7 @@ pub fn render_simple_overview(
                             simple_probe_label(rep.telegram.status),
                         ),
                         (
-                            "Обычные сайты",
+                            regular_label,
                             rep.cloudflare.status,
                             simple_probe_label(rep.cloudflare.status),
                         ),
@@ -279,13 +323,13 @@ pub fn render_simple_overview(
                         ui.end_row();
                     }
                 } else {
-                    for name in ["YouTube", "Discord", "Telegram", "Обычные сайты"] {
+                    for name in ["YouTube", "Discord", "Telegram", regular_label] {
                         ui.label(RichText::new(name).strong());
                         ui.label(
                             RichText::new(if cx.busy {
-                                "Проверка..."
+                                tr("Проверка...", "Checking...")
                             } else {
-                                "Нажмите «Проверить сайты»"
+                                tr("Нажмите «Проверить сайты»", "Click \"Check sites\"")
                             })
                             .color(pal.text_muted),
                         );
@@ -324,6 +368,7 @@ pub struct SimpleSettingsCtx<'a> {
     pub draft_settings: &'a mut Settings,
     pub settings_dirty: &'a mut bool,
     pub theme_mode: &'a mut ThemeMode,
+    pub lang_mode: &'a mut LangMode,
     pub busy: bool,
     pub update_channel: UpdateChannel,
     pub update_info: Option<&'a UpdateInfo>,
@@ -335,6 +380,7 @@ pub struct SimpleSettingsCtx<'a> {
 pub enum SimpleSettingsAction {
     None,
     ThemeChanged(ThemeMode),
+    LangChanged(LangMode),
     SetAutostart(bool),
     RepairDriver,
     SwitchToAdvanced,
@@ -350,13 +396,22 @@ pub fn render_simple_settings(
     let autostart_now = cx.status.map(|s| s.autostart_enabled).unwrap_or(false);
 
     card(ui, pal, |ui| {
-        ui.label(RichText::new("Оформление").size(15.0).strong());
+        ui.label(RichText::new(tr("Оформление", "Appearance")).size(15.0).strong());
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label("Тема интерфейса:");
+            ui.label(tr("Тема интерфейса:", "Theme:"));
             for mode in ThemeMode::ALL {
                 if ui.radio_value(cx.theme_mode, mode, mode.label()).changed() {
                     action = SimpleSettingsAction::ThemeChanged(mode);
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Язык интерфейса:", "Language:"));
+            for mode in LangMode::ALL {
+                if ui.radio_value(cx.lang_mode, mode, mode.label()).changed() {
+                    action = SimpleSettingsAction::LangChanged(mode);
                 }
             }
         });
@@ -364,12 +419,19 @@ pub fn render_simple_settings(
 
     ui.add_space(10.0);
     card(ui, pal, |ui| {
-        ui.label(RichText::new("Основные настройки").size(15.0).strong());
+        ui.label(
+            RichText::new(tr("Основные настройки", "Basic settings"))
+                .size(15.0)
+                .strong(),
+        );
         ui.add_space(6.0);
         if ui
             .checkbox(
                 &mut cx.draft_settings.auto_start_bypass,
-                "Включать защиту автоматически при запуске",
+                tr(
+                    "Включать защиту автоматически при запуске",
+                    "Enable protection automatically on startup",
+                ),
             )
             .changed()
         {
@@ -378,7 +440,10 @@ pub fn render_simple_settings(
         if ui
             .checkbox(
                 &mut cx.draft_settings.youtube_throttle_enabled,
-                "Ускорять загрузку видео на YouTube",
+                tr(
+                    "Ускорять загрузку видео на YouTube",
+                    "Speed up YouTube video loading (YouTubeThrottle)",
+                ),
             )
             .changed()
         {
@@ -387,7 +452,10 @@ pub fn render_simple_settings(
         if ui
             .checkbox(
                 &mut cx.draft_settings.smart_hosts_enabled,
-                "Помогать зарубежным сайтам открываться",
+                tr(
+                    "Помогать зарубежным сайтам открываться",
+                    "Help external sites connect (SmartHosts)",
+                ),
             )
             .changed()
         {
@@ -396,7 +464,10 @@ pub fn render_simple_settings(
         if ui
             .checkbox(
                 &mut cx.draft_settings.notifications_enabled,
-                "Показывать уведомления рядом с часами",
+                tr(
+                    "Показывать уведомления рядом с часами",
+                    "Show tray notifications",
+                ),
             )
             .changed()
         {
@@ -405,7 +476,10 @@ pub fn render_simple_settings(
         if ui
             .checkbox(
                 &mut cx.draft_settings.watchdog_enabled,
-                "Автоматически чинить обход при сбое",
+                tr(
+                    "Автоматически чинить обход при сбое",
+                    "Automatically recover bypass on failure",
+                ),
             )
             .changed()
         {
@@ -413,17 +487,24 @@ pub fn render_simple_settings(
         }
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!(
-                "Запуск вместе с Windows: {}",
-                if autostart_now { "включён" } else { "выключен" }
-            ));
+            ui.label(if is_en() {
+                format!(
+                    "Start with Windows: {}",
+                    if autostart_now { "enabled" } else { "disabled" }
+                )
+            } else {
+                format!(
+                    "Запуск вместе с Windows: {}",
+                    if autostart_now { "включён" } else { "выключен" }
+                )
+            });
             if ui
                 .add_enabled(
                     !cx.busy,
                     egui::Button::new(if autostart_now {
-                        "Выключить"
+                        tr("Выключить", "Disable")
                     } else {
-                        "Включить"
+                        tr("Включить", "Enable")
                     }),
                 )
                 .clicked()
@@ -434,22 +515,35 @@ pub fn render_simple_settings(
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(!cx.busy, egui::Button::new("Починить соединение"))
+                .add_enabled(
+                    !cx.busy,
+                    egui::Button::new(tr("Починить соединение", "Repair connection")),
+                )
                 .clicked()
             {
                 action = SimpleSettingsAction::RepairDriver;
             }
-            if ui.button("Открыть расширенные настройки").clicked() {
+            if ui
+                .button(tr("Открыть расширенные настройки", "Open advanced settings"))
+                .clicked()
+            {
                 action = SimpleSettingsAction::SwitchToAdvanced;
             }
         });
         ui.add_space(6.0);
         ui.add(
             egui::Label::new(
-                RichText::new(format!(
-                    "Нужно исключить отдельную программу, настроить игровые порты или править списки сайтов? Переключитесь на «{}» режим вверху окна.",
-                    UiMode::Advanced.label()
-                ))
+                RichText::new(if is_en() {
+                    format!(
+                        "Need to exclude a specific app, tweak game ports, or edit domain lists? Switch to \"{}\" mode at the top.",
+                        UiMode::Advanced.label()
+                    )
+                } else {
+                    format!(
+                        "Нужно исключить отдельную программу, настроить игровые порты или править списки сайтов? Переключитесь на «{}» режим вверху окна.",
+                        UiMode::Advanced.label()
+                    )
+                })
                 .size(12.0)
                 .color(pal.text_muted),
             )

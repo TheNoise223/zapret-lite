@@ -1,5 +1,6 @@
 use eframe::egui::{self, RichText, Vec2};
 
+use zapret_lite::i18n::tr;
 use zapret_lite::lists::ListMeta;
 
 use super::theme::{card, Palette};
@@ -11,6 +12,30 @@ pub enum ListsAction {
     Refresh,
     PruneAuto,
     RequestClearAuto,
+}
+
+fn list_tooltip<'a>(item: &'a ListMeta) -> &'a str {
+    match item.name.as_str() {
+        "list-general-user.txt" => tr(
+            "Свои домены (включить в обход)",
+            "Custom domains (include in bypass)",
+        ),
+        "list-exclude-user.txt" => tr(
+            "Свои исключения (мимо обхода)",
+            "Custom exclusions (bypass winws)",
+        ),
+        "ipset-exclude-user.txt" => tr("Свои IP-исключения", "Custom IP exclusions"),
+        "smarthosts-exclude-user.txt" => tr(
+            "Исключения для SmartHosts",
+            "Exclusions for SmartHosts",
+        ),
+        "list-auto.txt" => tr("Авто-список (--hostlist-auto)", "Auto-list (--hostlist-auto)"),
+        "list-general.txt" => tr("Базовый список доменов", "Base domain list"),
+        "list-google.txt" => "Google / YouTube",
+        "list-exclude.txt" => tr("Базовые исключения", "Base exclusions"),
+        "ipset-exclude.txt" => tr("Базовые IP-исключения", "Base IP exclusions"),
+        _ => item.label.as_str(),
+    }
 }
 
 pub fn render_lists(
@@ -36,10 +61,14 @@ pub fn render_lists(
 
     let render_sidebar = |ui: &mut egui::Ui, action: &mut ListsAction| {
         card(ui, pal, |ui| {
-            ui.label(RichText::new("Списки (bin/lists)").strong());
+            ui.label(RichText::new(tr("Списки (bin/lists)", "Lists (bin/lists)")).strong());
             ui.add_space(4.0);
             if lists.is_empty() {
-                ui.label(RichText::new("Загрузка списков...").small().color(pal.text_muted));
+                ui.label(
+                    RichText::new(tr("Загрузка списков...", "Loading lists..."))
+                        .small()
+                        .color(pal.text_muted),
+                );
                 return;
             }
             egui::ScrollArea::vertical()
@@ -60,7 +89,7 @@ pub fn render_lists(
                                 .selected(active)
                                 .truncate(),
                         );
-                        if resp.on_hover_text(&item.label).clicked() && !active {
+                        if resp.on_hover_text(list_tooltip(item)).clicked() && !active {
                             *action = ListsAction::SelectList(item.name.clone());
                         }
                     }
@@ -82,37 +111,52 @@ pub fn render_lists(
                 ui.label(RichText::new(title).strong());
                 if !list_editable {
                     ui.label(
-                        RichText::new("только чтение")
+                        RichText::new(tr("только чтение", "read-only"))
                             .small()
                             .color(pal.text_muted),
                     );
                 }
                 if list_editable
                     && ui
-                        .add_enabled(!busy && *list_dirty, egui::Button::new("Сохранить"))
-                        .on_hover_text("Сохранить текущий файл списка (Ctrl+S)")
+                        .add_enabled(!busy && *list_dirty, egui::Button::new(tr("Сохранить", "Save")))
+                        .on_hover_text(tr(
+                            "Сохранить текущий файл списка (Ctrl+S)",
+                            "Save current list file (Ctrl+S)",
+                        ))
                         .clicked()
                 {
                     *action = ListsAction::Save;
                 }
                 if ui
-                    .button("Обновить")
-                    .on_hover_text("Перечитать список с диска (F5)")
+                    .button(tr("Обновить", "Refresh"))
+                    .on_hover_text(tr("Перечитать список с диска (F5)", "Reload list from disk (F5)"))
                     .clicked()
                 {
                     *action = ListsAction::Refresh;
                 }
                 if selected_list == "list-auto.txt" {
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Вычистить исключения"))
-                        .on_hover_text("Удалить из авто-списка домены, входящие в пресеты и исключения")
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new(tr("Вычистить исключения", "Prune exclusions")),
+                        )
+                        .on_hover_text(tr(
+                            "Удалить из авто-списка домены, входящие в пресеты и исключения",
+                            "Remove domains matching presets and exclusions from list-auto.txt",
+                        ))
                         .clicked()
                     {
                         *action = ListsAction::PruneAuto;
                     }
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Очистить авто-список"))
-                        .on_hover_text("Полностью очистить list-auto.txt с сохранением комментариев")
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new(tr("Очистить авто-список", "Clear auto-list")),
+                        )
+                        .on_hover_text(tr(
+                            "Полностью очистить list-auto.txt с сохранением комментариев",
+                            "Clear all learned entries from list-auto.txt keeping header comments",
+                        ))
                         .clicked()
                     {
                         *action = ListsAction::RequestClearAuto;

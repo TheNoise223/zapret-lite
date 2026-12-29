@@ -1,6 +1,7 @@
 use eframe::egui::{self, RichText};
 
 use zapret_lite::config::{Settings, SplitTunnelMode};
+use zapret_lite::i18n::{is_en, tr};
 use zapret_lite::ipc::StatusPayload;
 use zapret_lite::probes::StrategyProbeResult;
 use zapret_lite::strategies::{StrategyMeta, StrategySource};
@@ -57,18 +58,22 @@ pub enum StrategiesAction {
 
 fn split_mode_description(mode: SplitTunnelMode) -> &'static str {
     match mode {
-        SplitTunnelMode::Strict => {
-            "«Строгий» ограничивает обход только узким набором целевых сервисов."
-        }
-        SplitTunnelMode::DomainsOnly => {
-            "«Только домены» применяет обход к спискам доменов и Discord, не затрагивая 33 тыс. общих CDN-подсетей (безопаснее для Spotify, Steam и сторонних программ)."
-        }
-        SplitTunnelMode::Full => {
-            "«Полный» применяет обход к спискам доменов и широкому IP-фильтру (максимальный охват, выше риск побочек)."
-        }
-        SplitTunnelMode::GameMode => {
-            "«Игровой» включает полный режим плюс пользовательские диапазоны TCP/UDP-портов."
-        }
+        SplitTunnelMode::Strict => tr(
+            "«Строгий» ограничивает обход только узким набором целевых сервисов.",
+            "Strict restricts bypass to a narrow set of target services.",
+        ),
+        SplitTunnelMode::DomainsOnly => tr(
+            "«Только домены» применяет обход к спискам доменов и Discord, не затрагивая 33 тыс. общих CDN-подсетей (безопаснее для Spotify, Steam и сторонних программ).",
+            "Domains only applies bypass to domain lists and Discord without touching 33k broad CDN subnets (safer for Spotify, Steam, and other apps).",
+        ),
+        SplitTunnelMode::Full => tr(
+            "«Полный» применяет обход к спискам доменов и широкому IP-фильтру (максимальный охват, выше риск побочек).",
+            "Full applies bypass to domain lists and the broad IP filter (maximum coverage, higher risk of side effects).",
+        ),
+        SplitTunnelMode::GameMode => tr(
+            "«Игровой» включает полный режим плюс пользовательские диапазоны TCP/UDP-портов.",
+            "Game Mode enables Full mode plus custom TCP/UDP game port ranges.",
+        ),
     }
 }
 
@@ -99,11 +104,11 @@ pub fn render_strategies(
     card(ui, pal, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new(format!(
-                    "Стратегии ({} / {})",
-                    filtered.len(),
-                    cx.strategies.len()
-                ))
+                RichText::new(if is_en() {
+                    format!("Strategies ({} / {})", filtered.len(), cx.strategies.len())
+                } else {
+                    format!("Стратегии ({} / {})", filtered.len(), cx.strategies.len())
+                })
                 .size(15.0)
                 .strong(),
             );
@@ -111,20 +116,31 @@ pub fn render_strategies(
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             let all_count = cx.strategies.len();
+            let all_label = if is_en() {
+                format!("AutoTune (all {all_count})")
+            } else {
+                format!("Автоподбор (все {all_count})")
+            };
             if ui
-                .add_enabled(
-                    !cx.busy && all_count > 0,
-                    egui::Button::new(format!("Автоподбор (все {all_count})")),
-                )
-                .on_hover_text("Проверить все стратегии из реестра и применить лучшую")
+                .add_enabled(!cx.busy && all_count > 0, egui::Button::new(all_label))
+                .on_hover_text(tr(
+                    "Проверить все стратегии из реестра и применить лучшую",
+                    "Test every strategy in the registry and apply the best one",
+                ))
                 .clicked()
             {
                 let ids: Vec<String> = cx.strategies.iter().map(|m| m.id.clone()).collect();
                 action = StrategiesAction::AutoTune(Some(ids));
             }
             if ui
-                .add_enabled(!cx.busy, egui::Button::new("Автоподбор (быстрый)"))
-                .on_hover_text("Проверить рекомендуемый быстрый набор стратегий")
+                .add_enabled(
+                    !cx.busy,
+                    egui::Button::new(tr("Автоподбор (быстрый)", "AutoTune (fast)")),
+                )
+                .on_hover_text(tr(
+                    "Проверить рекомендуемый быстрый набор стратегий",
+                    "Test the recommended fast subset of strategies",
+                ))
                 .clicked()
             {
                 action = StrategiesAction::AutoTune(None);
@@ -132,9 +148,12 @@ pub fn render_strategies(
             if ui
                 .add_enabled(
                     !cx.busy && !filtered.is_empty(),
-                    egui::Button::new("Проверить фильтр"),
+                    egui::Button::new(tr("Проверить фильтр", "Test filtered")),
                 )
-                .on_hover_text("Запустить автоподбор только среди отфильтрованных стратегий")
+                .on_hover_text(tr(
+                    "Запустить автоподбор только среди отфильтрованных стратегий",
+                    "Run AutoTune only on currently filtered strategies",
+                ))
                 .clicked()
             {
                 let ids: Vec<String> = filtered
@@ -144,8 +163,14 @@ pub fn render_strategies(
                 action = StrategiesAction::AutoTune(Some(ids));
             }
             if ui
-                .add_enabled(!cx.busy, egui::Button::new("Синхронизировать с GitHub"))
-                .on_hover_text("Обновить реестр стратегий и Lua-скрипты из репозиториев")
+                .add_enabled(
+                    !cx.busy,
+                    egui::Button::new(tr("Синхронизировать с GitHub", "Sync from GitHub")),
+                )
+                .on_hover_text(tr(
+                    "Обновить реестр стратегий и Lua-скрипты из репозиториев",
+                    "Update strategy registry and Lua scripts from upstream repositories",
+                ))
                 .clicked()
             {
                 action = StrategiesAction::SyncStrategies;
@@ -167,7 +192,7 @@ pub fn render_strategies(
                             .text(text)
                             .desired_width((ui.available_width() - 105.0).max(150.0)),
                     );
-                    if ui.button("Остановить").clicked() {
+                    if ui.button(tr("Остановить", "Stop")).clicked() {
                         action = StrategiesAction::CancelAutoTune;
                     }
                 });
@@ -177,7 +202,7 @@ pub fn render_strategies(
 
         ui.horizontal_wrapped(|ui| {
             if ui
-                .selectable_label(cx.filter_source.is_none(), "Все")
+                .selectable_label(cx.filter_source.is_none(), tr("Все", "All"))
                 .clicked()
             {
                 *cx.filter_source = None;
@@ -195,12 +220,15 @@ pub fn render_strategies(
         });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label("Поиск:");
+            ui.label(tr("Поиск:", "Search:"));
             let clear_w = if cx.search.is_empty() { 0.0 } else { 30.0 };
             let search_w = (ui.available_width() - clear_w).max(120.0);
             let resp = ui.add(
                 egui::TextEdit::singleline(cx.search)
-                    .hint_text("Фильтр по названию или ID стратегии...")
+                    .hint_text(tr(
+                        "Фильтр по названию или ID стратегии...",
+                        "Filter by strategy name or ID...",
+                    ))
                     .desired_width(search_w),
             );
             if cx.focus_search {
@@ -209,7 +237,7 @@ pub fn render_strategies(
             if !cx.search.is_empty()
                 && ui
                     .small_button("×")
-                    .on_hover_text("Очистить поиск")
+                    .on_hover_text(tr("Очистить поиск", "Clear search"))
                     .clicked()
             {
                 cx.search.clear();
@@ -221,10 +249,13 @@ pub fn render_strategies(
         if filtered.is_empty() {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("По заданным фильтрам ничего не найдено.")
-                        .color(pal.text_muted),
+                    RichText::new(tr(
+                        "По заданным фильтрам ничего не найдено.",
+                        "No strategies match the current filter.",
+                    ))
+                    .color(pal.text_muted),
                 );
-                if ui.button("Сбросить фильтр").clicked() {
+                if ui.button(tr("Сбросить фильтр", "Reset filter")).clicked() {
                     cx.search.clear();
                     *cx.filter_source = None;
                 }
@@ -260,7 +291,7 @@ pub fn render_strategies(
                             );
                             if selected
                                 && ui
-                                    .small_button("Копировать ID")
+                                    .small_button(tr("Копировать ID", "Copy ID"))
                                     .on_hover_text(&meta.id)
                                     .clicked()
                             {
@@ -275,9 +306,12 @@ pub fn render_strategies(
     ui.add_space(10.0);
     card(ui, pal, |ui| {
         ui.label(
-            RichText::new("Режим фильтрации и игровые порты")
-                .size(15.0)
-                .strong(),
+            RichText::new(tr(
+                "Режим фильтрации и игровые порты",
+                "Filtering mode and game ports",
+            ))
+            .size(15.0)
+            .strong(),
         );
         ui.add_space(4.0);
         ui.add(
@@ -305,7 +339,7 @@ pub fn render_strategies(
         });
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label("TCP порты игр:");
+            ui.label(tr("TCP порты игр:", "Game TCP ports:"));
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut cx.draft_settings.game_filter_tcp)
@@ -316,7 +350,7 @@ pub fn render_strategies(
                 *cx.settings_dirty = true;
             }
             ui.add_space(12.0);
-            ui.label("UDP порты игр:");
+            ui.label(tr("UDP порты игр:", "Game UDP ports:"));
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut cx.draft_settings.game_filter_udp)
@@ -330,9 +364,12 @@ pub fn render_strategies(
         if *cx.settings_dirty {
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Изменения сохраняются кнопкой «Сохранить» на нижней панели.")
-                    .small()
-                    .color(pal.warn),
+                RichText::new(tr(
+                    "Изменения сохраняются кнопкой «Сохранить» на нижней панели.",
+                    "Click Save on the bottom bar to apply changes.",
+                ))
+                .small()
+                .color(pal.warn),
             );
         }
     });
@@ -342,10 +379,11 @@ pub fn render_strategies(
         card(ui, pal, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(format!(
-                        "Результаты автоподбора ({})",
-                        cx.tune_results.len()
-                    ))
+                    RichText::new(if is_en() {
+                        format!("AutoTune results ({})", cx.tune_results.len())
+                    } else {
+                        format!("Результаты автоподбора ({})", cx.tune_results.len())
+                    })
                     .size(15.0)
                     .strong(),
                 );
@@ -356,21 +394,31 @@ pub fn render_strategies(
                         .find(|r| r.strategy_id == winner_id)
                     {
                         ui.label(
-                            RichText::new(format!(
-                                "· Лучшая: {winner_id} ({}/{}, ср. {} мс)",
-                                w.score,
-                                w.max_score(),
-                                w.average_ms.unwrap_or(0)
-                            ))
+                            RichText::new(if is_en() {
+                                format!(
+                                    "· Best: {winner_id} ({}/{}, avg {} ms)",
+                                    w.score,
+                                    w.max_score(),
+                                    w.average_ms.unwrap_or(0)
+                                )
+                            } else {
+                                format!(
+                                    "· Лучшая: {winner_id} ({}/{}, ср. {} мс)",
+                                    w.score,
+                                    w.max_score(),
+                                    w.average_ms.unwrap_or(0)
+                                )
+                            })
                             .color(pal.ok),
                         );
                     }
                 }
             });
             ui.label(
-                RichText::new(
+                RichText::new(tr(
                     "Ранжирование: 0 регрессий канареек → доступность YT + Discord → TG → число OK → минимальный отклик.",
-                )
+                    "Ranking: 0 canary regressions → YT + Discord reachable → TG → OK count → lowest latency.",
+                ))
                 .small()
                 .color(pal.text_muted),
             );
@@ -384,19 +432,19 @@ pub fn render_strategies(
                         .striped(true)
                         .spacing([12.0, 4.0])
                         .show(ui, |ui| {
-                            ui.label(RichText::new("Стратегия").color(pal.text_muted));
-                            ui.label(RichText::new("Балл").color(pal.text_muted));
-                            ui.label(RichText::new("Канарейки").color(pal.text_muted));
+                            ui.label(RichText::new(tr("Стратегия", "Strategy")).color(pal.text_muted));
+                            ui.label(RichText::new(tr("Балл", "Score")).color(pal.text_muted));
+                            ui.label(RichText::new(tr("Канарейки", "Canaries")).color(pal.text_muted));
                             ui.label(RichText::new("YT").color(pal.text_muted));
                             ui.label(RichText::new("DC").color(pal.text_muted));
                             ui.label(RichText::new("TG").color(pal.text_muted));
-                            ui.label(RichText::new("Ср. отклик").color(pal.text_muted));
+                            ui.label(RichText::new(tr("Ср. отклик", "Avg latency")).color(pal.text_muted));
                             ui.end_row();
                             for r in cx.tune_results {
                                 let is_winner = cx.tune_applied == Some(r.strategy_id.as_str());
                                 if is_winner {
                                     ui.horizontal(|ui| {
-                                        badge(ui, "ЛУЧШАЯ", pal.ok, pal.ok_bg);
+                                        badge(ui, tr("ЛУЧШАЯ", "BEST"), pal.ok, pal.ok_bg);
                                         ui.label(RichText::new(&r.strategy_id).strong());
                                     });
                                 } else {
@@ -408,14 +456,21 @@ pub fn render_strategies(
                                 } else if r.canary_regressions > 0 {
                                     ui.colored_label(
                                         pal.err,
-                                        format!("Регрессия ({})", r.canary_regressions),
+                                        if is_en() {
+                                            format!("Regression ({})", r.canary_regressions)
+                                        } else {
+                                            format!("Регрессия ({})", r.canary_regressions)
+                                        },
                                     )
                                 } else if r
                                     .canaries
                                     .iter()
                                     .all(|c| c.message.contains("baseline"))
                                 {
-                                    ui.label(RichText::new("Пропущена").color(pal.text_muted))
+                                    ui.label(
+                                        RichText::new(tr("Пропущена", "Skipped"))
+                                            .color(pal.text_muted),
+                                    )
                                 } else {
                                     ui.colored_label(pal.ok, "OK")
                                 };
@@ -448,7 +503,13 @@ pub fn render_strategies(
                                 }
                                 ui.label(
                                     r.average_ms
-                                        .map(|m| format!("{m} мс"))
+                                        .map(|m| {
+                                            if is_en() {
+                                                format!("{m} ms")
+                                            } else {
+                                                format!("{m} мс")
+                                            }
+                                        })
                                         .unwrap_or_else(|| "—".into()),
                                 );
                                 ui.end_row();

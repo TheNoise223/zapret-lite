@@ -1,6 +1,7 @@
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 
 use zapret_lite::config::{default_home_layout, HomeBlockConfig, HomeBlockId, UpdateChannel};
+use zapret_lite::i18n::{is_en, tr};
 use zapret_lite::ipc::StatusPayload;
 use zapret_lite::probes::{DiagnosticsReport, ProbeMetric, ProbeStatus};
 use zapret_lite::strategies::StrategyMeta;
@@ -52,9 +53,19 @@ pub fn format_uptime(secs: u64) -> String {
     let m = (secs % 3600) / 60;
     let s = secs % 60;
     if h > 0 {
-        format!("{h}ч {m:02}м {s:02}с")
+        if is_en() {
+            format!("{h}h {m:02}m {s:02}s")
+        } else {
+            format!("{h}ч {m:02}м {s:02}с")
+        }
     } else if m > 0 {
-        format!("{m}м {s:02}с")
+        if is_en() {
+            format!("{m}m {s:02}s")
+        } else {
+            format!("{m}м {s:02}с")
+        }
+    } else if is_en() {
+        format!("{s}s")
     } else {
         format!("{s}с")
     }
@@ -85,7 +96,13 @@ fn draw_probe_row(ui: &mut egui::Ui, m: &ProbeMetric, pal: Palette) {
     ui.colored_label(status_badge_color(m.status, pal), m.status.label());
     ui.label(
         m.latency_ms
-            .map(|ms| format!("{ms} мс"))
+            .map(|ms| {
+                if is_en() {
+                    format!("{ms} ms")
+                } else {
+                    format!("{ms} мс")
+                }
+            })
             .unwrap_or_else(|| "—".into()),
     );
     ui.add(egui::Label::new(RichText::new(&m.message).size(12.0)).wrap());
@@ -95,16 +112,16 @@ fn draw_probe_row(ui: &mut egui::Ui, m: &ProbeMetric, pal: Palette) {
 fn draw_probe_skeleton_row(ui: &mut egui::Ui, target: &str, busy: bool, pal: Palette) {
     ui.label(target);
     if busy {
-        ui.colored_label(pal.warn, "Проверка...");
+        ui.colored_label(pal.warn, tr("Проверка...", "Checking..."));
     } else {
-        ui.label(RichText::new("Ожидание").color(pal.text_muted));
+        ui.label(RichText::new(tr("Ожидание", "Pending")).color(pal.text_muted));
     }
     ui.label("—");
     ui.label(
         RichText::new(if busy {
-            "Запрос выполняется..."
+            tr("Запрос выполняется...", "Probing...")
         } else {
-            "Нажмите «Проверить сейчас»"
+            tr("Нажмите «Проверить сейчас»", "Click \"Check now\"")
         })
         .size(12.0)
         .color(pal.text_muted),
@@ -121,44 +138,56 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                 ui.horizontal(|ui| {
                     warn_triangle(ui, pal.err);
                     ui.label(
-                        RichText::new("Не удалось подключиться к службе zapret-lite-svc")
-                            .strong()
-                            .color(pal.err),
+                        RichText::new(tr(
+                            "Не удалось подключиться к службе zapret-lite-svc",
+                            "Could not connect to zapret-lite-svc daemon",
+                        ))
+                        .strong()
+                        .color(pal.err),
                     );
                 });
                 ui.add_space(4.0);
                 ui.add(egui::Label::new(RichText::new(err).size(12.5)).wrap());
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Повторить").clicked() {
+                    if ui.button(tr("Повторить", "Retry")).clicked() {
                         action = OverviewAction::RetryDaemon;
                     }
-                    if ui.button("Скопировать ошибку").clicked() {
-                        action = OverviewAction::CopyText(err.to_string(), "Ошибка скопирована");
+                    if ui.button(tr("Скопировать ошибку", "Copy error")).clicked() {
+                        action = OverviewAction::CopyText(
+                            err.to_string(),
+                            tr("Ошибка скопирована", "Error copied"),
+                        );
                     }
                 });
             } else {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Подключение к службе zapret-lite-svc...");
+                    ui.label(tr(
+                        "Подключение к службе zapret-lite-svc...",
+                        "Connecting to zapret-lite-svc daemon...",
+                    ));
                 });
             }
         });
         return action;
     };
 
-    // Top bar of "Главное" with Customize toggle
+    // Top bar of "Главное" / "Home" with Customize toggle
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Главное").size(16.0).strong());
+        ui.label(RichText::new(tr("Главное", "Home")).size(16.0).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let btn_text = if *cx.home_edit_mode {
-                "Готово"
+                tr("Готово", "Done")
             } else {
-                "Настроить"
+                tr("Настроить", "Customize")
             };
             if ui
                 .selectable_label(*cx.home_edit_mode, btn_text)
-                .on_hover_text("Настроить порядок, видимость и плотность блоков (Esc)")
+                .on_hover_text(tr(
+                    "Настроить порядок, видимость и плотность блоков (Esc)",
+                    "Customize block order, visibility, and density (Esc)",
+                ))
                 .clicked()
             {
                 *cx.home_edit_mode = !*cx.home_edit_mode;
@@ -173,12 +202,15 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
         card(ui, pal, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new("Конструктор вкладки «Главное»")
+                    RichText::new(tr("Конструктор вкладки «Главное»", "Home layout"))
                         .size(14.5)
                         .strong(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Сбросить по умолчанию").clicked() {
+                    if ui
+                        .button(tr("Сбросить по умолчанию", "Reset defaults"))
+                        .clicked()
+                    {
                         *cx.home_layout = default_home_layout();
                         layout_changed = true;
                     }
@@ -196,26 +228,29 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled(idx + 1 < len, egui::Button::new("↓"))
-                            .on_hover_text("Переместить блок ниже")
+                            .on_hover_text(tr("Переместить блок ниже", "Move block down"))
                             .clicked()
                         {
                             swap_pair = Some((idx, idx + 1));
                         }
                         if ui
                             .add_enabled(idx > 0, egui::Button::new("↑"))
-                            .on_hover_text("Переместить блок выше")
+                            .on_hover_text(tr("Переместить блок выше", "Move block up"))
                             .clicked()
                         {
                             swap_pair = Some((idx, idx - 1));
                         }
                         let mode_label = if block.compact {
-                            "Компактный"
+                            tr("Компактный", "Compact")
                         } else {
-                            "Подробный"
+                            tr("Подробный", "Detailed")
                         };
                         if ui
                             .button(mode_label)
-                            .on_hover_text("Переключить объём деталей в карточке")
+                            .on_hover_text(tr(
+                                "Переключить объём деталей в карточке",
+                                "Toggle card detail level",
+                            ))
                             .clicked()
                         {
                             block.compact = !block.compact;
@@ -253,8 +288,11 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                         warn_triangle(ui, pal.err);
                         ui.add(
                             egui::Label::new(
-                                RichText::new("Нет прав администратора (нужен UAC для драйвера WinDivert и hosts)")
-                                    .color(pal.err),
+                                RichText::new(tr(
+                                    "Нет прав администратора (нужен UAC для драйвера WinDivert и hosts)",
+                                    "Missing administrator privileges (UAC required for WinDivert and hosts)",
+                                ))
+                                .color(pal.err),
                             )
                             .wrap(),
                         );
@@ -264,9 +302,13 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                     ui.horizontal_wrapped(|ui| {
                         warn_triangle(ui, pal.err);
                         ui.label(
-                            RichText::new("Драйвер WinDivert не активен.").color(pal.err),
+                            RichText::new(tr(
+                                "Драйвер WinDivert не активен.",
+                                "WinDivert driver is not active.",
+                            ))
+                            .color(pal.err),
                         );
-                        if ui.small_button("Открыть настройки").clicked() {
+                        if ui.small_button(tr("Открыть настройки", "Open settings")).clicked() {
                             action = OverviewAction::OpenTab(Tab::Settings);
                         }
                     });
@@ -276,12 +318,20 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                         warn_triangle(ui, pal.err);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!("Ошибка службы: {err}")).color(pal.err),
+                                RichText::new(if is_en() {
+                                    format!("Daemon error: {err}")
+                                } else {
+                                    format!("Ошибка службы: {err}")
+                                })
+                                .color(pal.err),
                             )
                             .wrap(),
                         );
-                        if ui.small_button("Копировать").clicked() {
-                            action = OverviewAction::CopyText(err.clone(), "Ошибка скопирована");
+                        if ui.small_button(tr("Копировать", "Copy")).clicked() {
+                            action = OverviewAction::CopyText(
+                                err.clone(),
+                                tr("Ошибка скопирована", "Error copied"),
+                            );
                         }
                     });
                 }
@@ -303,10 +353,17 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                     warn_triangle(ui, pal.warn);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!(
-                                "Внешние записи в файле hosts ({} шт.) вне секций zapret-lite — пересекаются с пресетами исключений:",
-                                st.external_hosts_warnings.len()
-                            ))
+                            RichText::new(if is_en() {
+                                format!(
+                                    "External hosts entries ({}) outside zapret-lite sections overlap with exclusion presets:",
+                                    st.external_hosts_warnings.len()
+                                )
+                            } else {
+                                format!(
+                                    "Внешние записи в файле hosts ({} шт.) вне секций zapret-lite — пересекаются с пресетами исключений:",
+                                    st.external_hosts_warnings.len()
+                                )
+                            })
                             .color(pal.warn)
                             .strong(),
                         )
@@ -321,7 +378,11 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                     .collect();
                 let extra = st.external_hosts_warnings.len().saturating_sub(5);
                 let summary = if extra > 0 {
-                    format!("{} (+ ещё {})", preview.join(", "), extra)
+                    if is_en() {
+                        format!("{} (+ {extra} more)", preview.join(", "))
+                    } else {
+                        format!("{} (+ ещё {extra})", preview.join(", "))
+                    }
                 } else {
                     preview.join(", ")
                 };
@@ -335,10 +396,10 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                         )
                         .wrap(),
                     );
-                    if ui.small_button("Копировать").clicked() {
+                    if ui.small_button(tr("Копировать", "Copy")).clicked() {
                         action = OverviewAction::CopyText(
                             st.external_hosts_warnings.join("\n"),
-                            "Список записей hosts скопирован",
+                            tr("Список записей hosts скопирован", "Hosts entries copied"),
                         );
                     }
                 });
@@ -385,26 +446,29 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                 card(ui, pal, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         let (dot_color, title) = if st.auto_tune_running {
-                            (pal.warn, "Автоподбор стратегии...")
+                            (pal.warn, tr("Автоподбор стратегии...", "Auto-tuning strategy..."))
                         } else if st.running {
-                            (pal.ok, "Обход активен")
+                            (pal.ok, tr("Обход активен", "Bypass active"))
                         } else {
-                            (pal.text_muted, "Обход остановлен")
+                            (pal.text_muted, tr("Обход остановлен", "Bypass stopped"))
                         };
                         status_dot(ui, dot_color, 6.5);
                         ui.label(RichText::new(title).size(19.0).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .add_enabled(!cx.busy, egui::Button::new("Перезапустить"))
-                                .on_hover_text("Перезапустить движок winws / winws2")
+                                .add_enabled(!cx.busy, egui::Button::new(tr("Перезапустить", "Restart")))
+                                .on_hover_text(tr(
+                                    "Перезапустить движок winws / winws2",
+                                    "Restart winws / winws2 engine",
+                                ))
                                 .clicked()
                             {
                                 action = OverviewAction::Restart;
                             }
                             let (btn_label, btn_fill) = if st.running {
-                                ("Выключить", Color32::from_rgb(153, 27, 27))
+                                (tr("Выключить", "Stop"), Color32::from_rgb(153, 27, 27))
                             } else {
-                                ("Включить", pal.accent)
+                                (tr("Включить", "Start"), pal.accent)
                             };
                             if ui
                                 .add_enabled(
@@ -441,7 +505,7 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                                     .text(text)
                                     .desired_width((ui.available_width() - 105.0).max(140.0)),
                             );
-                            if ui.button("Отмена").clicked() {
+                            if ui.button(tr("Отмена", "Cancel")).clicked() {
                                 action = OverviewAction::CancelAutoTune;
                             }
                         });
@@ -462,7 +526,7 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                             status_pill_sized(
                                 ui,
                                 pal,
-                                "Стратегия",
+                                tr("Стратегия", "Strategy"),
                                 strat_label,
                                 if st.running { pal.ok } else { pal.text_muted },
                                 pill_w,
@@ -470,7 +534,7 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                             status_pill_sized(
                                 ui,
                                 pal,
-                                "Режим фильтрации",
+                                tr("Режим фильтрации", "Filtering mode"),
                                 st.settings.split_tunnel_mode.short_label(),
                                 pal.info,
                                 pill_w,
@@ -519,7 +583,10 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                         .map(|m| format!("{} [{}]", m.name, m.engine.label()))
                         .unwrap_or_else(|| st.strategy_id.clone());
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Быстрый выбор стратегии").strong());
+                        ui.label(
+                            RichText::new(tr("Быстрый выбор стратегии", "Quick strategy picker"))
+                                .strong(),
+                        );
                         let mut selected_id = st.strategy_id.clone();
                         egui::ComboBox::from_id_salt("home_quick_strategy")
                             .selected_text(current_name)
@@ -540,17 +607,27 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                             });
                         if ui
                             .small_button("ID")
-                            .on_hover_text(format!("Скопировать ID: {}", st.strategy_id))
+                            .on_hover_text(if is_en() {
+                                format!("Copy ID: {}", st.strategy_id)
+                            } else {
+                                format!("Скопировать ID: {}", st.strategy_id)
+                            })
                             .clicked()
                         {
                             action = OverviewAction::CopyText(
                                 st.strategy_id.clone(),
-                                "ID стратегии скопирован",
+                                tr("ID стратегии скопирован", "Strategy ID copied"),
                             );
                         }
                         if ui
-                            .add_enabled(!cx.busy, egui::Button::new("Автоподбор (быстрый)"))
-                            .on_hover_text("Проверить рекомендуемый набор стратегий и выбрать лучшую")
+                            .add_enabled(
+                                !cx.busy,
+                                egui::Button::new(tr("Автоподбор (быстрый)", "AutoTune (fast)")),
+                            )
+                            .on_hover_text(tr(
+                                "Проверить рекомендуемый набор стратегий и выбрать лучшую",
+                                "Test the recommended strategy subset and pick the best one",
+                            ))
                             .clicked()
                         {
                             action = OverviewAction::AutoTuneFast;
@@ -559,16 +636,29 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                     if !block.compact {
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new(format!(
-                                "Доступно стратегий: {}  ·  Режим: {}  ·  Авто-список: {}",
-                                st.strategies_count,
-                                st.settings.split_tunnel_mode.label(),
-                                if st.settings.auto_hostlist_enabled {
-                                    "вкл"
-                                } else {
-                                    "выкл"
-                                }
-                            ))
+                            RichText::new(if is_en() {
+                                format!(
+                                    "Strategies: {}  ·  Mode: {}  ·  Auto-list: {}",
+                                    st.strategies_count,
+                                    st.settings.split_tunnel_mode.label(),
+                                    if st.settings.auto_hostlist_enabled {
+                                        "on"
+                                    } else {
+                                        "off"
+                                    }
+                                )
+                            } else {
+                                format!(
+                                    "Доступно стратегий: {}  ·  Режим: {}  ·  Авто-список: {}",
+                                    st.strategies_count,
+                                    st.settings.split_tunnel_mode.label(),
+                                    if st.settings.auto_hostlist_enabled {
+                                        "вкл"
+                                    } else {
+                                        "выкл"
+                                    }
+                                )
+                            })
                             .size(12.0)
                             .color(pal.text_muted),
                         );
@@ -578,7 +668,11 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
             HomeBlockId::Probes => {
                 card(ui, pal, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Проверка доступности").size(15.0).strong());
+                        ui.label(
+                            RichText::new(tr("Проверка доступности", "Connectivity probes"))
+                                .size(15.0)
+                                .strong(),
+                        );
                         if let Some(rep) = cx.probe {
                             if rep.timestamp_epoch > 0 {
                                 ui.label(
@@ -593,8 +687,14 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .add_enabled(!cx.busy, egui::Button::new("Проверить сейчас"))
-                                .on_hover_text("Выполнить живую проверку всех хостов (F5)")
+                                .add_enabled(
+                                    !cx.busy,
+                                    egui::Button::new(tr("Проверить сейчас", "Check now")),
+                                )
+                                .on_hover_text(tr(
+                                    "Выполнить живую проверку всех хостов (F5)",
+                                    "Run live connectivity checks for all hosts (F5)",
+                                ))
                                 .clicked()
                             {
                                 action = OverviewAction::RunProbe;
@@ -607,10 +707,10 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                         .striped(true)
                         .spacing([14.0, 6.0])
                         .show(ui, |ui| {
-                            ui.label(RichText::new("Сервис").color(pal.text_muted));
-                            ui.label(RichText::new("Статус").color(pal.text_muted));
-                            ui.label(RichText::new("Отклик").color(pal.text_muted));
-                            ui.label(RichText::new("Подробности").color(pal.text_muted));
+                            ui.label(RichText::new(tr("Сервис", "Service")).color(pal.text_muted));
+                            ui.label(RichText::new(tr("Статус", "Status")).color(pal.text_muted));
+                            ui.label(RichText::new(tr("Отклик", "Latency")).color(pal.text_muted));
+                            ui.label(RichText::new(tr("Подробности", "Details")).color(pal.text_muted));
                             ui.end_row();
                             if let Some(rep) = cx.probe {
                                 draw_probe_row(ui, &rep.youtube, pal);
@@ -653,7 +753,11 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                                 if !block.compact {
                                     for c in &rep.canaries {
                                         let mut tagged = c.clone();
-                                        tagged.target = format!("Канарейка: {}", c.target);
+                                        tagged.target = if is_en() {
+                                            format!("Canary: {}", c.target)
+                                        } else {
+                                            format!("Канарейка: {}", c.target)
+                                        };
                                         draw_probe_row(ui, &tagged, pal);
                                     }
                                 }
@@ -714,13 +818,23 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                         .unwrap_or_else(|| st.engine.clone());
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!(
-                                "Движок: {}  ·  Аптайм: {}  ·  Память: {:.1} / {:.1} МБ",
-                                pid_str,
-                                format_uptime(st.uptime_secs),
-                                st.engine_ws_mb,
-                                st.daemon_ws_mb,
-                            ))
+                            RichText::new(if is_en() {
+                                format!(
+                                    "Engine: {}  ·  Uptime: {}  ·  Memory: {:.1} / {:.1} MB",
+                                    pid_str,
+                                    format_uptime(st.uptime_secs),
+                                    st.engine_ws_mb,
+                                    st.daemon_ws_mb,
+                                )
+                            } else {
+                                format!(
+                                    "Движок: {}  ·  Аптайм: {}  ·  Память: {:.1} / {:.1} МБ",
+                                    pid_str,
+                                    format_uptime(st.uptime_secs),
+                                    st.engine_ws_mb,
+                                    st.daemon_ws_mb,
+                                )
+                            })
                             .size(12.0)
                             .color(pal.text_muted),
                         )
@@ -730,26 +844,41 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                         ui.add_space(4.0);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!(
-                                    "WinDivert: {}  ·  Права: {}  ·  Watchdog: {}  ·  Программы: {}  ·  Стратегий: {}",
-                                    if st.windivert_running {
-                                        "активен"
-                                    } else {
-                                        "остановлен"
-                                    },
-                                    if st.elevated {
-                                        "администратор"
-                                    } else {
-                                        "обычные"
-                                    },
-                                    st.watchdog_status,
-                                    if st.app_split_status.is_empty() {
-                                        st.settings.app_split_mode.label()
-                                    } else {
-                                        &st.app_split_status
-                                    },
-                                    st.strategies_count,
-                                ))
+                                RichText::new(if is_en() {
+                                    format!(
+                                        "WinDivert: {}  ·  Privileges: {}  ·  Watchdog: {}  ·  Apps: {}  ·  Strategies: {}",
+                                        if st.windivert_running { "active" } else { "stopped" },
+                                        if st.elevated { "admin" } else { "standard" },
+                                        st.watchdog_status,
+                                        if st.app_split_status.is_empty() {
+                                            st.settings.app_split_mode.label()
+                                        } else {
+                                            &st.app_split_status
+                                        },
+                                        st.strategies_count,
+                                    )
+                                } else {
+                                    format!(
+                                        "WinDivert: {}  ·  Права: {}  ·  Watchdog: {}  ·  Программы: {}  ·  Стратегий: {}",
+                                        if st.windivert_running {
+                                            "активен"
+                                        } else {
+                                            "остановлен"
+                                        },
+                                        if st.elevated {
+                                            "администратор"
+                                        } else {
+                                            "обычные"
+                                        },
+                                        st.watchdog_status,
+                                        if st.app_split_status.is_empty() {
+                                            st.settings.app_split_mode.label()
+                                        } else {
+                                            &st.app_split_status
+                                        },
+                                        st.strategies_count,
+                                    )
+                                })
                                 .size(12.0)
                                 .color(pal.text_muted),
                             )
@@ -761,12 +890,12 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
             HomeBlockId::MiniLogs => {
                 card(ui, pal, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Мини-логи службы").strong());
+                        ui.label(RichText::new(tr("Мини-логи службы", "Service mini-logs")).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Открыть логи").clicked() {
+                            if ui.button(tr("Открыть логи", "Open logs")).clicked() {
                                 action = OverviewAction::OpenTab(Tab::Logs);
                             }
-                            if ui.button("Обновить").clicked() {
+                            if ui.button(tr("Обновить", "Refresh")).clicked() {
                                 action = OverviewAction::RefreshLogs;
                             }
                         });
@@ -775,9 +904,12 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                     let limit = if block.compact { 5 } else { 12 };
                     if cx.logs.is_empty() {
                         ui.label(
-                            RichText::new("Логи ещё не загружены — нажмите «Обновить».")
-                                .size(11.5)
-                                .color(pal.text_muted),
+                            RichText::new(tr(
+                                "Логи ещё не загружены — нажмите «Обновить».",
+                                "Logs not loaded yet — click Refresh.",
+                            ))
+                            .size(11.5)
+                            .color(pal.text_muted),
                         );
                     } else {
                         let start = cx.logs.len().saturating_sub(limit);
@@ -801,9 +933,10 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
     if !rendered_any {
         card(ui, pal, |ui| {
             ui.label(
-                RichText::new(
+                RichText::new(tr(
                     "Все блоки скрыты. Нажмите «Настроить» в правом верхнем углу, чтобы вернуть нужные.",
-                )
+                    "All blocks are hidden. Click Customize in the top right to restore them.",
+                ))
                 .color(pal.text_muted),
             );
         });

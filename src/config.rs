@@ -22,19 +22,31 @@ impl SplitTunnelMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Strict => "Строгий (YouTube + Discord)",
-            Self::DomainsOnly => "Только домены (рекомендуется)",
-            Self::Full => "Полный (домены + ipset-all)",
-            Self::GameMode => "Игровой (Full + порты игр)",
+            Self::Strict => crate::i18n::tr(
+                "Строгий (YouTube + Discord)",
+                "Strict (YouTube + Discord)",
+            ),
+            Self::DomainsOnly => crate::i18n::tr(
+                "Только домены (рекомендуется)",
+                "Domains only (recommended)",
+            ),
+            Self::Full => crate::i18n::tr(
+                "Полный (домены + ipset-all)",
+                "Full (domains + ipset-all)",
+            ),
+            Self::GameMode => crate::i18n::tr(
+                "Игровой (Full + порты игр)",
+                "Game Mode (Full + game ports)",
+            ),
         }
     }
 
     pub fn short_label(self) -> &'static str {
         match self {
-            Self::Strict => "Строгий",
-            Self::DomainsOnly => "Только домены",
-            Self::Full => "Полный",
-            Self::GameMode => "Игровой",
+            Self::Strict => crate::i18n::tr("Строгий", "Strict"),
+            Self::DomainsOnly => crate::i18n::tr("Только домены", "Domains only"),
+            Self::Full => crate::i18n::tr("Полный", "Full"),
+            Self::GameMode => crate::i18n::tr("Игровой", "Game Mode"),
         }
     }
 }
@@ -53,17 +65,26 @@ impl AppSplitMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "Все программы",
-            Self::ExcludeSelected => "Кроме выбранных",
-            Self::OnlySelected => "Только выбранные",
+            Self::All => crate::i18n::tr("Все программы", "All apps"),
+            Self::ExcludeSelected => crate::i18n::tr("Кроме выбранных", "Exclude selected"),
+            Self::OnlySelected => crate::i18n::tr("Только выбранные", "Only selected"),
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::All => "Обход DPI применяется ко всему трафику (дополнительный фильтр не запускается)",
-            Self::ExcludeSelected => "Выбранные .exe (и программы из включённых пресетов) идут напрямую мимо winws",
-            Self::OnlySelected => "Обход DPI применяется только к выбранным .exe, остальной трафик идёт напрямую",
+            Self::All => crate::i18n::tr(
+                "Обход DPI применяется ко всему трафику (дополнительный фильтр не запускается)",
+                "DPI bypass applies to all traffic (no extra filter runs)",
+            ),
+            Self::ExcludeSelected => crate::i18n::tr(
+                "Выбранные .exe (и программы из включённых пресетов) идут напрямую мимо winws",
+                "Selected .exe files (and apps from enabled presets) bypass winws directly",
+            ),
+            Self::OnlySelected => crate::i18n::tr(
+                "Обход DPI применяется только к выбранным .exe, остальной трафик идёт напрямую",
+                "DPI bypass applies only to selected .exe files; all other traffic goes direct",
+            ),
         }
     }
 }
@@ -89,8 +110,8 @@ impl UpdateChannel {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Stable => "Стабильный (Stable)",
-            Self::Beta => "Бета (Pre-release)",
+            Self::Stable => crate::i18n::tr("Стабильный (Stable)", "Stable"),
+            Self::Beta => crate::i18n::tr("Бета (Pre-release)", "Beta (Pre-release)"),
         }
     }
 
@@ -125,12 +146,18 @@ impl HomeBlockId {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Status => "Статус и управление обходом",
-            Self::QuickStrategy => "Быстрый выбор стратегии",
-            Self::Probes => "Проверка доступности",
-            Self::Updates => "Обновления приложения",
-            Self::Telemetry => "Техническая телеметрия",
-            Self::MiniLogs => "Мини-логи службы",
+            Self::Status => crate::i18n::tr(
+                "Статус и управление обходом",
+                "Bypass status & controls",
+            ),
+            Self::QuickStrategy => crate::i18n::tr(
+                "Быстрый выбор стратегии",
+                "Quick strategy picker",
+            ),
+            Self::Probes => crate::i18n::tr("Проверка доступности", "Connectivity probes"),
+            Self::Updates => crate::i18n::tr("Обновления приложения", "App updates"),
+            Self::Telemetry => crate::i18n::tr("Техническая телеметрия", "Telemetry"),
+            Self::MiniLogs => crate::i18n::tr("Мини-логи службы", "Service mini-logs"),
         }
     }
 }
@@ -194,8 +221,8 @@ impl UiMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Simple => "Простой",
-            Self::Advanced => "Расширенный",
+            Self::Simple => crate::i18n::tr("Простой", "Simple"),
+            Self::Advanced => crate::i18n::tr("Расширенный", "Advanced"),
         }
     }
 }

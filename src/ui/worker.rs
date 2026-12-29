@@ -7,6 +7,7 @@ use eframe::egui;
 
 use zapret_lite::app_split::RunningAppInfo;
 use zapret_lite::config::{Settings, UpdateChannel};
+use zapret_lite::i18n::{is_en, tr};
 use zapret_lite::ipc::{is_daemon_alive, send_request, Request, Response, StatusPayload};
 use zapret_lite::lists::ListMeta;
 use zapret_lite::probes::{DiagnosticsReport, StrategyProbeResult};
@@ -133,8 +134,13 @@ fn ensure_daemon_once() -> Result<(), String> {
     if is_daemon_alive() {
         return Ok(());
     }
-    spawn_sibling_exe("zapret-lite-svc.exe")
-        .map_err(|e| format!("Не удалось запустить zapret-lite-svc.exe: {e}"))?;
+    spawn_sibling_exe("zapret-lite-svc.exe").map_err(|e| {
+        if is_en() {
+            format!("Failed to launch zapret-lite-svc.exe: {e}")
+        } else {
+            format!("Не удалось запустить zapret-lite-svc.exe: {e}")
+        }
+    })?;
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
         if is_daemon_alive() {
@@ -142,7 +148,11 @@ fn ensure_daemon_once() -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Err("Служба zapret-lite-svc не ответила за 4 секунды. Убедитесь, что приложение запущено от имени администратора и не заблокировано антивирусом.".to_string())
+    Err(tr(
+        "Служба zapret-lite-svc не ответила за 4 секунды. Убедитесь, что приложение запущено от имени администратора и не заблокировано антивирусом.",
+        "zapret-lite-svc did not respond within 4 seconds. Make sure the app is running as administrator and not blocked by antivirus.",
+    )
+    .to_string())
 }
 
 pub fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEvent>) {
@@ -254,7 +264,10 @@ pub fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEv
                             match send_request(&Request::Start) {
                                 Ok(Response::Status(st)) => {
                                     emit_status_if_changed(st, true, &mut last_status_fp, win_focused);
-                                    send_ev(WorkerEvent::Toast("Обход запущен".into(), false));
+                                    send_ev(WorkerEvent::Toast(
+                                        tr("Обход запущен", "Bypass started").into(),
+                                        false,
+                                    ));
                                 }
                                 Ok(Response::Error { message }) | Err(message) => {
                                     send_ev(WorkerEvent::Toast(message, true));
@@ -268,7 +281,10 @@ pub fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEv
                             match send_request(&Request::Stop) {
                                 Ok(Response::Status(st)) => {
                                     emit_status_if_changed(st, true, &mut last_status_fp, win_focused);
-                                    send_ev(WorkerEvent::Toast("Обход остановлен".into(), false));
+                                    send_ev(WorkerEvent::Toast(
+                                        tr("Обход остановлен", "Bypass stopped").into(),
+                                        false,
+                                    ));
                                 }
                                 Ok(Response::Error { message }) | Err(message) => {
                                     send_ev(WorkerEvent::Toast(message, true));
@@ -282,7 +298,10 @@ pub fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEv
                             match send_request(&Request::Restart) {
                                 Ok(Response::Status(st)) => {
                                     emit_status_if_changed(st, true, &mut last_status_fp, win_focused);
-                                    send_ev(WorkerEvent::Toast("Обход перезапущен".into(), false));
+                                    send_ev(WorkerEvent::Toast(
+                                        tr("Обход перезапущен", "Bypass restarted").into(),
+                                        false,
+                                    ));
                                 }
                                 Ok(Response::Error { message }) | Err(message) => {
                                     send_ev(WorkerEvent::Toast(message, true));
@@ -299,7 +318,11 @@ pub fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEv
                                 Ok(Response::Status(st)) => {
                                     emit_status_if_changed(st, true, &mut last_status_fp, win_focused);
                                     send_ev(WorkerEvent::Toast(
-                                        format!("Стратегия переключена: {id}"),
+                                        if is_en() {
+                                            format!("Strategy switched: {id}")
+                                        } else {
+                                            format!("Стратегия переключена: {id}")
+                                        },
                                         false,
                                     ));
                                 }
@@ -322,7 +345,7 @@ pub fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEv
                                     emit_status_if_changed(st, true, &mut last_status_fp, win_focused);
                                     if !quiet_toast {
                                         send_ev(WorkerEvent::Toast(
-                                            "Настройки сохранены".into(),
+                                            tr("Настройки сохранены", "Settings saved").into(),
                                             false,
                                         ));
                                     }
@@ -371,12 +394,21 @@ pub fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEv
                                                 .iter()
                                                 .find(|r| &r.strategy_id == id)
                                                 .map(|r| {
-                                                    format!(
-                                                        "Лучшая стратегия: {id} ({}/{}, ср. {} мс)",
-                                                        r.score,
-                                                        r.max_score(),
-                                                        r.average_ms.unwrap_or(0)
-                                                    )
+                                                    if is_en() {
+                                                        format!(
+                                                            "Best strategy: {id} ({}/{}, avg {} ms)",
+                                                            r.score,
+                                                            r.max_score(),
+                                                            r.average_ms.unwrap_or(0)
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "Лучшая стратегия: {id} ({}/{}, ср. {} мс)",
+                                                            r.score,
+                                                            r.max_score(),
+                                                            r.average_ms.unwrap_or(0)
+                                                        )
+                                                    }
                                                 })
                                         });
                                         emit(WorkerEvent::AutoTune {
@@ -389,8 +421,18 @@ pub fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEv
                                             emit(WorkerEvent::Status(st));
                                         }
                                         let msg = summary.unwrap_or_else(|| match applied_strategy {
-                                            Some(id) => format!("Автоподбор применил: {id}"),
-                                            None => "Рабочая стратегия не найдена".into(),
+                                            Some(id) => {
+                                                if is_en() {
+                                                    format!("AutoTune applied: {id}")
+                                                } else {
+                                                    format!("Автоподбор применил: {id}")
+                                                }
+                                            }
+                                            None => tr(
+                                                "Рабочая стратегия не найдена",
+                                                "No working strategy found",
+                                            )
+                                            .into(),
                                         });
                                         emit(WorkerEvent::Toast(msg, false));
                                     }
@@ -405,7 +447,11 @@ pub fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEv
                         WorkerCmd::CancelAutoTune => {
                             let _ = send_request(&Request::CancelAutoTune);
                             send_ev(WorkerEvent::Toast(
-                                "Запрошена остановка автоподбора...".into(),
+                                tr(
+                                    "Запрошена остановка автоподбора...",
+                                    "Stopping AutoTune...",
+                                )
+                                .into(),
                                 false,
                             ));
                         }
@@ -425,14 +471,25 @@ pub fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEv
                                         emit_status_if_changed(st, true, &mut last_status_fp, win_focused);
                                     }
                                     send_ev(WorkerEvent::Toast(
-                                        format!(
-                                            "Синхронизировано: {} (FV1 {}, FV2 {}, kinlay0 {}, Lua {})",
-                                            report.total,
-                                            report.flowseal_v1,
-                                            report.flowseal_v2,
-                                            report.kinlay0_v2,
-                                            report.zapret2_lua
-                                        ),
+                                        if is_en() {
+                                            format!(
+                                                "Synced: {} (FV1 {}, FV2 {}, kinlay0 {}, Lua {})",
+                                                report.total,
+                                                report.flowseal_v1,
+                                                report.flowseal_v2,
+                                                report.kinlay0_v2,
+                                                report.zapret2_lua
+                                            )
+                                        } else {
+                                            format!(
+                                                "Синхронизировано: {} (FV1 {}, FV2 {}, kinlay0 {}, Lua {})",
+                                                report.total,
+                                                report.flowseal_v1,
+                                                report.flowseal_v2,
+                                                report.kinlay0_v2,
+                                                report.zapret2_lua
+                                            )
+                                        },
                                         false,
                                     ));
                                 }
@@ -480,9 +537,15 @@ pub fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEv
                             match send_request(&Request::PruneAutoList) {
                                 Ok(Response::AutoListUpdated { removed, remaining }) => {
                                     send_ev(WorkerEvent::Toast(
-                                        format!(
-                                            "Авто-список очищен от исключений: удалено {removed}, осталось {remaining}"
-                                        ),
+                                        if is_en() {
+                                            format!(
+                                                "Auto-list pruned: removed {removed}, remaining {remaining}"
+                                            )
+                                        } else {
+                                            format!(
+                                                "Авто-список очищен от исключений: удалено {removed}, осталось {remaining}"
+                                            )
+                                        },
                                         false,
                                     ));
                                     if let Ok(Response::Lists { items }) =
@@ -508,9 +571,15 @@ pub fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEv
                             match send_request(&Request::ClearAutoList) {
                                 Ok(Response::AutoListUpdated { removed, remaining }) => {
                                     send_ev(WorkerEvent::Toast(
-                                        format!(
-                                            "Авто-список очищен: удалено {removed}, осталось {remaining}"
-                                        ),
+                                        if is_en() {
+                                            format!(
+                                                "Auto-list cleared: removed {removed}, remaining {remaining}"
+                                            )
+                                        } else {
+                                            format!(
+                                                "Авто-список очищен: удалено {removed}, осталось {remaining}"
+                                            )
+                                        },
                                         false,
                                     ));
                                     if let Ok(Response::Lists { items }) =
@@ -571,9 +640,9 @@ pub fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEv
                                     emit_status_if_changed(st, true, &mut last_status_fp, win_focused);
                                     send_ev(WorkerEvent::Toast(
                                         if enabled {
-                                            "Автозапуск Windows включён".into()
+                                            tr("Автозапуск Windows включён", "Windows autostart enabled").into()
                                         } else {
-                                            "Автозапуск Windows выключен".into()
+                                            tr("Автозапуск Windows выключен", "Windows autostart disabled").into()
                                         },
                                         false,
                                     ));
@@ -616,7 +685,11 @@ pub fn spawn_worker(ctx: egui::Context) -> (Sender<WorkerCmd>, Receiver<WorkerEv
                         WorkerCmd::InstallAppUpdate(url) => {
                             send_ev(WorkerEvent::Busy(true));
                             send_ev(WorkerEvent::Toast(
-                                "Скачивание обновления zapret-lite...".into(),
+                                tr(
+                                    "Скачивание обновления zapret-lite...",
+                                    "Downloading zapret-lite update...",
+                                )
+                                .into(),
                                 false,
                             ));
                             match download_and_launch_installer(&url) {

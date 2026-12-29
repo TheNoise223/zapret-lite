@@ -1,6 +1,7 @@
 use eframe::egui::{self, RichText};
 
 use zapret_lite::config::UpdateChannel;
+use zapret_lite::i18n::{is_en, tr};
 use zapret_lite::updater::{UpdateInfo, CURRENT_VERSION};
 
 use super::markdown::{render_release_notes_cached, MdCache};
@@ -34,29 +35,37 @@ fn render_available_actions(
     let mut install = None;
     ui.horizontal_wrapped(|ui| {
         if let Some(url) = &info.download_url {
+            let btn_text = if is_en() {
+                format!("Download & install {}", info.latest_tag)
+            } else {
+                format!("Скачать и установить {}", info.latest_tag)
+            };
             if ui
-                .add_enabled(
-                    !busy,
-                    egui::Button::new(format!("Скачать и установить {}", info.latest_tag)),
-                )
-                .on_hover_text("Скачает установщик, остановит службу и применит обновление")
+                .add_enabled(!busy, egui::Button::new(btn_text))
+                .on_hover_text(tr(
+                    "Скачает установщик, остановит службу и применит обновление",
+                    "Downloads installer, stops daemon, and applies the update",
+                ))
                 .clicked()
             {
                 install = Some((info.latest_tag.clone(), url.clone()));
             }
         } else {
             ui.label(
-                RichText::new("Установщик zapret-lite-setup.exe не найден в релизе —")
-                    .small()
-                    .color(pal.warn),
+                RichText::new(tr(
+                    "Установщик zapret-lite-setup.exe не найден в релизе —",
+                    "zapret-lite-setup.exe not found in release —",
+                ))
+                .small()
+                .color(pal.warn),
             );
         }
-        ui.hyperlink_to("Страница релиза", &info.release_url);
+        ui.hyperlink_to(tr("Страница релиза", "Release page"), &info.release_url);
     });
     let notes = info.release_notes.trim();
     if !notes.is_empty() {
         ui.add_space(4.0);
-        egui::CollapsingHeader::new("Что нового")
+        egui::CollapsingHeader::new(tr("Что нового", "What's new"))
             .id_salt(format!("{combo_id}_notes"))
             .default_open(false)
             .show(ui, |ui| {
@@ -88,7 +97,7 @@ pub fn render_updates_section(
 
     if input.compact {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Обновления").strong());
+            ui.label(RichText::new(tr("Обновления", "Updates")).strong());
             ui.label(
                 RichText::new(format!("v{CURRENT_VERSION}"))
                     .size(12.0)
@@ -96,24 +105,34 @@ pub fn render_updates_section(
             );
             if input.checking {
                 ui.spinner();
-                ui.colored_label(pal.warn, "Проверка...");
+                ui.colored_label(pal.warn, tr("Проверка...", "Checking..."));
             } else if let Some(info) = active_info {
                 if info.is_update_available {
                     let tag_label = if info.is_prerelease {
-                        format!("Доступно: {} (beta)", info.latest_tag)
+                        if is_en() {
+                            format!("Available: {} (beta)", info.latest_tag)
+                        } else {
+                            format!("Доступно: {} (beta)", info.latest_tag)
+                        }
+                    } else if is_en() {
+                        format!("Available: {}", info.latest_tag)
                     } else {
                         format!("Доступно: {}", info.latest_tag)
                     };
                     ui.colored_label(pal.ok, tag_label);
                 } else {
-                    ui.label(RichText::new("Актуально").size(12.0).color(pal.text_muted));
+                    ui.label(
+                        RichText::new(tr("Актуально", "Up to date"))
+                            .size(12.0)
+                            .color(pal.text_muted),
+                    );
                 }
             } else if let Some(err) = input.error {
-                ui.colored_label(pal.err, "Ошибка проверки")
+                ui.colored_label(pal.err, tr("Ошибка проверки", "Check failed"))
                     .on_hover_text(err);
             } else {
                 ui.label(
-                    RichText::new("Не проверялось")
+                    RichText::new(tr("Не проверялось", "Not checked"))
                         .size(12.0)
                         .color(pal.text_muted),
                 );
@@ -123,9 +142,12 @@ pub fn render_updates_section(
                 if ui
                     .add_enabled(
                         !input.busy && !input.checking,
-                        egui::Button::new("Проверить"),
+                        egui::Button::new(tr("Проверить", "Check")),
                     )
-                    .on_hover_text("Запросить последние релизы на GitHub")
+                    .on_hover_text(tr(
+                        "Запросить последние релизы на GitHub",
+                        "Fetch latest releases from GitHub",
+                    ))
                     .clicked()
                 {
                     check_clicked = true;
@@ -147,15 +169,22 @@ pub fn render_updates_section(
         });
     } else {
         ui.label(
-            RichText::new("Обновления приложения (GitHub Releases)")
-                .size(15.0)
-                .strong(),
+            RichText::new(tr(
+                "Обновления приложения (GitHub Releases)",
+                "App updates (GitHub Releases)",
+            ))
+            .size(15.0)
+            .strong(),
         );
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("Текущая версия: v{CURRENT_VERSION}"));
+            ui.label(if is_en() {
+                format!("Current version: v{CURRENT_VERSION}")
+            } else {
+                format!("Текущая версия: v{CURRENT_VERSION}")
+            });
             ui.add_space(8.0);
-            ui.label("Канал:");
+            ui.label(tr("Канал:", "Channel:"));
             egui::ComboBox::from_id_salt(input.combo_id)
                 .selected_text(selected_channel.label())
                 .width(165.0)
@@ -172,7 +201,7 @@ pub fn render_updates_section(
             if ui
                 .add_enabled(
                     !input.busy && !input.checking,
-                    egui::Button::new("Проверить обновления"),
+                    egui::Button::new(tr("Проверить обновления", "Check for updates")),
                 )
                 .clicked()
             {
@@ -185,21 +214,36 @@ pub fn render_updates_section(
                 ui.spinner();
                 ui.colored_label(
                     pal.warn,
-                    format!(
-                        "Проверка обновлений на GitHub (канал: {})...",
-                        selected_channel.label()
-                    ),
+                    if is_en() {
+                        format!(
+                            "Checking GitHub releases (channel: {})...",
+                            selected_channel.label()
+                        )
+                    } else {
+                        format!(
+                            "Проверка обновлений на GitHub (канал: {})...",
+                            selected_channel.label()
+                        )
+                    },
                 );
             });
         } else if let Some(info) = active_info {
             if !info.is_update_available {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!(
-                            "Установлена актуальная версия (последний релиз: {}, канал: {}).",
-                            info.latest_tag,
-                            info.channel.label()
-                        ))
+                        RichText::new(if is_en() {
+                            format!(
+                                "You are up to date (latest release: {}, channel: {}).",
+                                info.latest_tag,
+                                info.channel.label()
+                            )
+                        } else {
+                            format!(
+                                "Установлена актуальная версия (последний релиз: {}, канал: {}).",
+                                info.latest_tag,
+                                info.channel.label()
+                            )
+                        })
                         .small()
                         .color(pal.text_muted),
                     )
@@ -213,14 +257,21 @@ pub fn render_updates_section(
                 };
                 ui.colored_label(
                     pal.ok,
-                    format!("Доступна новая версия: {}{badge}", info.latest_tag),
+                    if is_en() {
+                        format!("New version available: {}{badge}", info.latest_tag)
+                    } else {
+                        format!("Доступна новая версия: {}{badge}", info.latest_tag)
+                    },
                 );
             }
         } else if input.error.is_none() {
             ui.label(
-                RichText::new("Нажмите «Проверить обновления», чтобы запросить релизы GitHub.")
-                    .small()
-                    .color(pal.text_muted),
+                RichText::new(tr(
+                    "Нажмите «Проверить обновления», чтобы запросить релизы GitHub.",
+                    "Click \"Check for updates\" to query GitHub releases.",
+                ))
+                .small()
+                .color(pal.text_muted),
             );
         }
     }

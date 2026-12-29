@@ -30,6 +30,8 @@ Copy-Item "$root\app.ico" "$stageDir\" -Force
 Copy-Item "$root\app_light.ico" "$stageDir\" -Force
 Copy-Item "$root\app_icon.png" "$stageDir\" -Force
 Copy-Item "$root\app_icon_light.png" "$stageDir\" -Force
+Copy-Item "$root\LICENSE" "$stageDir\" -Force
+Copy-Item "$root\THIRD_PARTY_NOTICES.md" "$stageDir\" -Force
 
 $skipBinFiles = @(
     'winws2-split.exe',

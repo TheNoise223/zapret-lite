@@ -1,5 +1,7 @@
 use eframe::egui::{self, CornerRadius, FontId, RichText, Stroke};
 
+use zapret_lite::i18n::tr;
+
 use super::theme::Palette;
 
 pub enum LogsAction {
@@ -52,10 +54,10 @@ pub fn render_logs(
             };
 
             ui.horizontal_wrapped(|ui| {
-                ui.label("Фильтр:");
+                ui.label(tr("Фильтр:", "Filter:"));
                 let resp = ui.add(
                     egui::TextEdit::singleline(log_filter)
-                        .hint_text("Поиск по логам...")
+                        .hint_text(tr("Поиск по логам...", "Search logs..."))
                         .desired_width(180.0),
                 );
                 if focus_search {
@@ -64,7 +66,7 @@ pub fn render_logs(
                 if !log_filter.is_empty()
                     && ui
                         .small_button("×")
-                        .on_hover_text("Очистить фильтр")
+                        .on_hover_text(tr("Очистить фильтр", "Clear filter"))
                         .clicked()
                 {
                     log_filter.clear();
@@ -75,15 +77,21 @@ pub fn render_logs(
                         .color(pal.text_muted),
                 );
                 if ui
-                    .button("Обновить")
-                    .on_hover_text("Запросить свежие записи из службы (F5)")
+                    .button(tr("Обновить", "Refresh"))
+                    .on_hover_text(tr(
+                        "Запросить свежие записи из службы (F5)",
+                        "Fetch latest entries from daemon (F5)",
+                    ))
                     .clicked()
                 {
                     action = LogsAction::Refresh;
                 }
                 if ui
-                    .add_enabled(!filtered.is_empty(), egui::Button::new("Копировать"))
-                    .on_hover_text("Скопировать отображаемые (отфильтрованные) строки")
+                    .add_enabled(!filtered.is_empty(), egui::Button::new(tr("Копировать", "Copy")))
+                    .on_hover_text(tr(
+                        "Скопировать отображаемые (отфильтрованные) строки",
+                        "Copy visible (filtered) log lines",
+                    ))
                     .clicked()
                 {
                     let text: String = filtered
@@ -94,8 +102,11 @@ pub fn render_logs(
                     action = LogsAction::Copy(text);
                 }
                 if ui
-                    .add_enabled(!logs.is_empty(), egui::Button::new("Очистить"))
-                    .on_hover_text("Очистить кольцевой буфер логов в памяти службы")
+                    .add_enabled(!logs.is_empty(), egui::Button::new(tr("Очистить", "Clear")))
+                    .on_hover_text(tr(
+                        "Очистить кольцевой буфер логов в памяти службы",
+                        "Clear in-memory ring buffer in daemon",
+                    ))
                     .clicked()
                 {
                     action = LogsAction::Clear;
@@ -105,17 +116,24 @@ pub fn render_logs(
             ui.add_space(6.0);
             if logs.is_empty() {
                 ui.label(
-                    RichText::new(
+                    RichText::new(tr(
                         "Логи пусты. Нажмите «Обновить» или подождите новых событий службы.",
-                    )
+                        "Logs are empty. Click Refresh or wait for new daemon events.",
+                    ))
                     .color(pal.text_muted),
                 );
                 return;
             }
             if filtered.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("По фильтру ничего не найдено.").color(pal.text_muted));
-                    if ui.button("Сбросить фильтр").clicked() {
+                    ui.label(
+                        RichText::new(tr(
+                            "По фильтру ничего не найдено.",
+                            "No log entries match the filter.",
+                        ))
+                        .color(pal.text_muted),
+                    );
+                    if ui.button(tr("Сбросить фильтр", "Reset filter")).clicked() {
                         log_filter.clear();
                     }
                 });

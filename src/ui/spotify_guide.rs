@@ -1,5 +1,7 @@
 use eframe::egui::{self, Color32, RichText};
 
+use zapret_lite::i18n::tr;
+
 use super::theme::Palette;
 
 pub fn render_spotify_rpc_guide(ui: &mut egui::Ui, pal: Palette) {
@@ -9,27 +11,31 @@ pub fn render_spotify_rpc_guide(ui: &mut egui::Ui, pal: Palette) {
     let diagram_w = ui.available_width().clamp(280.0, 460.0);
 
     ui.add_space(4.0);
-    ui.label(RichText::new("Шаг 1. Откройте Discord Developer Portal").strong());
+    ui.label(RichText::new(tr("Шаг 1. Откройте Discord Developer Portal", "Step 1. Open Discord Developer Portal")).strong());
     ui.horizontal_wrapped(|ui| {
-        ui.label("Перейдите на ");
+        ui.label(tr("Перейдите на ", "Go to "));
         ui.hyperlink_to(
             "discord.com/developers/applications",
             "https://discord.com/developers/applications",
         );
-        ui.label(" и войдите в свой аккаунт Discord.");
+        ui.label(tr(" и войдите в свой аккаунт Discord.", " and sign in to your Discord account."));
     });
     ui.label(
-        RichText::new("Если сайт не открывается — убедитесь, что обход в zapret-lite запущен.")
-            .size(11.5)
-            .color(muted),
+        RichText::new(tr(
+            "Если сайт не открывается — убедитесь, что обход в zapret-lite запущен.",
+            "If the page does not open, make sure zapret-lite bypass is running.",
+        ))
+        .size(11.5)
+        .color(muted),
     );
 
     ui.add_space(8.0);
-    ui.label(RichText::new("Шаг 2. Создайте приложение с именем «Spotify»").strong());
+    ui.label(RichText::new(tr("Шаг 2. Создайте приложение с именем «Spotify»", "Step 2. Create an application named \"Spotify\"")).strong());
     ui.add(
-        egui::Label::new(
+        egui::Label::new(tr(
             "Нажмите синюю кнопку «New Application» справа вверху, в поле Name введите «Spotify» (именно оно отобразится как «Слушает Spotify»), примите условия и нажмите «Create».",
-        )
+            "Click the blue \"New Application\" button at the top right, enter \"Spotify\" in the Name field (this is shown as \"Listening to Spotify\"), accept the terms, and click \"Create\".",
+        ))
         .wrap(),
     );
     ui.add_space(4.0);
@@ -119,11 +125,12 @@ pub fn render_spotify_rpc_guide(ui: &mut egui::Ui, pal: Palette) {
     );
 
     ui.add_space(8.0);
-    ui.label(RichText::new("Шаг 3. Скопируйте Application ID").strong());
+    ui.label(RichText::new(tr("Шаг 3. Скопируйте Application ID", "Step 3. Copy Application ID")).strong());
     ui.add(
-        egui::Label::new(
+        egui::Label::new(tr(
             "На открывшейся странице «General Information» найдите поле «APPLICATION ID» и нажмите кнопку «Copy» (18–19 цифр).",
-        )
+            "On the \"General Information\" page, find \"APPLICATION ID\" and click \"Copy\" (18–19 digits).",
+        ))
         .wrap(),
     );
     ui.add_space(4.0);
@@ -198,18 +205,25 @@ pub fn render_spotify_rpc_guide(ui: &mut egui::Ui, pal: Palette) {
     );
 
     ui.add_space(8.0);
-    ui.label(RichText::new("Шаг 4. Вставьте ID и проверьте статус в Discord").strong());
+    ui.label(RichText::new(tr("Шаг 4. Вставьте ID и проверьте статус в Discord", "Step 4. Paste ID and verify in Discord")).strong());
     ui.add(
-        egui::Label::new(
+        egui::Label::new(tr(
             "Вставьте скопированные цифры в поле «Discord Application ID» выше, отметьте галочку моста и нажмите «Сохранить» на нижней панели.",
-        )
+            "Paste the copied digits into \"Discord Application ID\" above, check the bridge checkbox, and click Save on the bottom bar.",
+        ))
         .wrap(),
     );
     ui.horizontal_wrapped(|ui| {
-        ui.label("В самом Discord должна быть включена опция «Делиться информацией о своей активности» (");
+        ui.label(tr(
+            "В самом Discord должна быть включена опция «Делиться информацией о своей активности» (",
+            "In Discord itself, make sure \"Share your detected activity\" is enabled (",
+        ));
         ui.hyperlink_to(
-            "справка Discord",
-            "https://support.discord.com/hc/ru/articles/7931156448919",
+            tr("справка Discord", "Discord help"),
+            tr(
+                "https://support.discord.com/hc/ru/articles/7931156448919",
+                "https://support.discord.com/hc/en-us/articles/7931156448919",
+            ),
         );
         ui.label(").");
     });

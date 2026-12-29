@@ -27,6 +27,7 @@ use ui::{ConfirmAction, Tab, ToastItem};
 
 use zapret_lite::app_split::RunningAppInfo;
 use zapret_lite::config::{resolve_app_root, HomeBlockId, Settings, UiMode, UpdateChannel};
+use zapret_lite::i18n::{is_en, set_lang_mode, tr, LangMode};
 use zapret_lite::ipc::StatusPayload;
 use zapret_lite::lists::ListMeta;
 use zapret_lite::probes::{DiagnosticsReport, StrategyProbeResult};
@@ -172,6 +173,12 @@ impl ZapretApp {
         let _ = save_ui_state(&self.app_root, &self.ui_state);
     }
 
+    fn set_lang_mode(&mut self, mode: LangMode) {
+        self.ui_state.lang_mode = mode;
+        set_lang_mode(mode);
+        let _ = save_ui_state(&self.app_root, &self.ui_state);
+    }
+
     fn request_update_check(&mut self, channel: UpdateChannel, silent: bool) {
         self.update_checking = true;
         self.update_error = None;
@@ -247,7 +254,10 @@ impl ZapretApp {
             self.draft_settings = st.settings.clone();
         }
         self.settings_dirty = false;
-        self.push_toast("Несохранённые изменения сброшены", false);
+        self.push_toast(
+            tr("Несохранённые изменения сброшены", "Unsaved changes discarded"),
+            false,
+        );
     }
 
     fn mini_logs_visible(&self) -> bool {
@@ -407,7 +417,14 @@ impl ZapretApp {
                 }
                 WorkerEvent::ListSaved { name, entries } => {
                     self.list_dirty = false;
-                    self.push_toast(format!("Сохранено: {name} ({entries} записей)"), false);
+                    self.push_toast(
+                        if is_en() {
+                            format!("Saved: {name} ({entries} entries)")
+                        } else {
+                            format!("Сохранено: {name} ({entries} записей)")
+                        },
+                        false,
+                    );
                 }
                 WorkerEvent::RunningApps(items) => {
                     self.running_apps_loading = false;
@@ -424,14 +441,29 @@ impl ZapretApp {
                     self.update_checking = false;
                     self.update_error = None;
                     if info.is_update_available {
-                        self.push_toast(format!("Доступно обновление: {}", info.latest_tag), false);
+                        self.push_toast(
+                            if is_en() {
+                                format!("Update available: {}", info.latest_tag)
+                            } else {
+                                format!("Доступно обновление: {}", info.latest_tag)
+                            },
+                            false,
+                        );
                     } else if !silent {
                         self.push_toast(
-                            format!(
-                                "Установлена актуальная версия ({}, канал: {})",
-                                info.current_version,
-                                info.channel.short_label()
-                            ),
+                            if is_en() {
+                                format!(
+                                    "You are up to date ({}, channel: {})",
+                                    info.current_version,
+                                    info.channel.short_label()
+                                )
+                            } else {
+                                format!(
+                                    "Установлена актуальная версия ({}, канал: {})",
+                                    info.current_version,
+                                    info.channel.short_label()
+                                )
+                            },
                             false,
                         );
                     }
@@ -448,7 +480,14 @@ impl ZapretApp {
                     self.update_checking = false;
                     self.update_error = Some(error.clone());
                     if !silent {
-                        self.push_toast(format!("Ошибка проверки обновлений: {error}"), true);
+                        self.push_toast(
+                            if is_en() {
+                                format!("Update check failed: {error}")
+                            } else {
+                                format!("Ошибка проверки обновлений: {error}")
+                            },
+                            true,
+                        );
                     }
                 }
                 WorkerEvent::DaemonShutdown => {
@@ -475,38 +514,59 @@ impl ZapretApp {
         let pal = self.palette;
         let (title, body, ok_label, is_danger, has_save) = match &action {
             ConfirmAction::ShutdownDaemon => (
-                "Завершить службу zapret-lite-svc?",
-                "Обход DPI будет остановлен, и служба полностью выгрузится из системного трея. При закрытии только этого окна служба продолжает работать.",
-                "Завершить",
+                tr("Завершить службу zapret-lite-svc?", "Shut down zapret-lite-svc?"),
+                tr(
+                    "Обход DPI будет остановлен, и служба полностью выгрузится из системного трея. При закрытии только этого окна служба продолжает работать.",
+                    "DPI bypass will stop and the daemon will exit the system tray. Closing only this window leaves the daemon running.",
+                ),
+                tr("Завершить", "Shut down"),
                 true,
                 false,
             ),
             ConfirmAction::ClearAutoList => (
-                "Очистить авто-список?",
-                "Все автоматически обнаруженные домены в list-auto.txt будут удалены (комментарии сохранятся).",
-                "Очистить",
+                tr("Очистить авто-список?", "Clear auto-list?"),
+                tr(
+                    "Все автоматически обнаруженные домены в list-auto.txt будут удалены (комментарии сохранятся).",
+                    "All automatically learned domains in list-auto.txt will be removed (header comments are preserved).",
+                ),
+                tr("Очистить", "Clear"),
                 true,
                 false,
             ),
             ConfirmAction::InstallUpdate { tag, .. } => (
-                "Установить обновление?",
+                tr("Установить обновление?", "Install update?"),
                 if tag.is_empty() {
-                    "Текущая служба будет остановлена, после чего запустится установщик новой версии."
+                    tr(
+                        "Текущая служба будет остановлена, после чего запустится установщик новой версии.",
+                        "The current daemon will stop and the new installer will launch.",
+                    )
                 } else {
-                    "Текущая служба будет остановлена, после чего скачается и запустится установщик выбранного релиза."
+                    tr(
+                        "Текущая служба будет остановлена, после чего скачается и запустится установщик выбранного релиза.",
+                        "The current daemon will stop, then the selected release installer will download and run.",
+                    )
                 },
-                "Скачать и установить",
+                tr("Скачать и установить", "Download & install"),
                 false,
                 false,
             ),
             ConfirmAction::SwitchListWhileDirty { target } => (
-                "Есть несохранённые изменения в списке",
+                tr(
+                    "Есть несохранённые изменения в списке",
+                    "Unsaved list changes",
+                ),
                 if target.is_empty() {
-                    "Сохранить текущий файл списка перед переключением?"
+                    tr(
+                        "Сохранить текущий файл списка перед переключением?",
+                        "Save the current list file before switching?",
+                    )
                 } else {
-                    "Сохранить текущий файл списка перед открытием другого?"
+                    tr(
+                        "Сохранить текущий файл списка перед открытием другого?",
+                        "Save the current list file before opening another one?",
+                    )
                 },
-                "Не сохранять",
+                tr("Не сохранять", "Discard"),
                 false,
                 true,
             ),
@@ -521,19 +581,31 @@ impl ZapretApp {
                 ui.add(egui::Label::new(RichText::new(body).color(pal.text_primary)).wrap());
                 if let ConfirmAction::InstallUpdate { tag, .. } = &action {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(format!("Релиз: {tag}")).strong().color(pal.ok));
+                    ui.label(
+                        RichText::new(if is_en() {
+                            format!("Release: {tag}")
+                        } else {
+                            format!("Релиз: {tag}")
+                        })
+                        .strong()
+                        .color(pal.ok),
+                    );
                 }
                 if let ConfirmAction::SwitchListWhileDirty { target } = &action {
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new(format!("Открыть: {target}"))
-                            .small()
-                            .color(pal.text_muted),
+                        RichText::new(if is_en() {
+                            format!("Open: {target}")
+                        } else {
+                            format!("Открыть: {target}")
+                        })
+                        .small()
+                        .color(pal.text_muted),
                     );
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Отмена").clicked() {
+                    if ui.button(tr("Отмена", "Cancel")).clicked() {
                         self.confirm = None;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -560,7 +632,8 @@ impl ZapretApp {
                                 }
                             }
                         }
-                        if has_save && ui.button("Сохранить и перейти").clicked() {
+                        if has_save && ui.button(tr("Сохранить и перейти", "Save & open")).clicked()
+                        {
                             if let ConfirmAction::SwitchListWhileDirty { target } = action.clone() {
                                 let _ = self.tx.send(WorkerCmd::SaveList(
                                     self.selected_list.clone(),
@@ -611,15 +684,15 @@ impl ZapretApp {
                             );
                             if toast.is_error
                                 && ui
-                                    .small_button("Копировать")
-                                    .on_hover_text("Скопировать текст ошибки")
+                                    .small_button(tr("Копировать", "Copy"))
+                                    .on_hover_text(tr("Скопировать текст ошибки", "Copy error text"))
                                     .clicked()
                             {
                                 copy_err = true;
                             }
                             if ui
                                 .small_button("×")
-                                .on_hover_text("Закрыть уведомление")
+                                .on_hover_text(tr("Закрыть уведомление", "Dismiss notification"))
                                 .clicked()
                             {
                                 dismiss = true;
@@ -722,40 +795,41 @@ impl eframe::App for ZapretApp {
         let pal = self.palette;
         let is_simple = self.is_simple_ui();
         let mut switch_ui_mode: Option<UiMode> = None;
+        let mut switch_lang_mode: Option<LangMode> = None;
         egui::TopBottomPanel::top("nav_bar").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("zapret-lite").strong().size(16.0));
                 ui.separator();
-                let mut tabs = vec![(Tab::Overview, "Главное".to_string())];
+                let mut tabs = vec![(Tab::Overview, tr("Главное", "Home").to_string())];
                 if !is_simple {
                     tabs.push((
                         Tab::Strategies,
                         if self.settings_dirty {
-                            "Стратегии •".to_string()
+                            format!("{} •", tr("Стратегии", "Strategies"))
                         } else {
-                            "Стратегии".to_string()
+                            tr("Стратегии", "Strategies").to_string()
                         },
                     ));
                     tabs.push((
                         Tab::Lists,
                         if self.list_dirty {
-                            "Списки •".to_string()
+                            format!("{} •", tr("Списки", "Lists"))
                         } else {
-                            "Списки".to_string()
+                            tr("Списки", "Lists").to_string()
                         },
                     ));
                 }
                 tabs.push((
                     Tab::Settings,
                     if self.settings_dirty {
-                        "Настройки •".to_string()
+                        format!("{} •", tr("Настройки", "Settings"))
                     } else {
-                        "Настройки".to_string()
+                        tr("Настройки", "Settings").to_string()
                     },
                 ));
                 if !is_simple {
-                    tabs.push((Tab::Logs, "Логи".to_string()));
+                    tabs.push((Tab::Logs, tr("Логи", "Logs").to_string()));
                 }
                 for (tab, label) in tabs {
                     if ui.selectable_label(self.tab == tab, label).clicked() {
@@ -763,10 +837,25 @@ impl eframe::App for ZapretApp {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let next_lang = if is_en() { LangMode::Ru } else { LangMode::En };
+                    if ui
+                        .small_button(if is_en() { "RU" } else { "EN" })
+                        .on_hover_text(tr("Переключить интерфейс на английский", "Switch interface to Russian"))
+                        .clicked()
+                    {
+                        switch_lang_mode = Some(next_lang);
+                    }
+                    ui.separator();
                     for mode in [UiMode::Advanced, UiMode::Simple] {
                         let tooltip = match mode {
-                            UiMode::Simple => "Упрощённый интерфейс без лишних терминов",
-                            UiMode::Advanced => "Стратегии, списки, логи и тонкие параметры",
+                            UiMode::Simple => tr(
+                                "Упрощённый интерфейс без лишних терминов",
+                                "Simplified UI without technical jargon",
+                            ),
+                            UiMode::Advanced => tr(
+                                "Стратегии, списки, логи и тонкие параметры",
+                                "Strategies, lists, logs, and advanced settings",
+                            ),
                         };
                         if ui
                             .selectable_label(self.draft_settings.ui_mode == mode, mode.label())
@@ -779,13 +868,16 @@ impl eframe::App for ZapretApp {
                     }
                     if self.busy {
                         ui.separator();
-                        ui.label(RichText::new("Выполняется...").color(pal.warn));
+                        ui.label(RichText::new(tr("Выполняется...", "Working...")).color(pal.warn));
                         ui.spinner();
                     }
                 });
             });
             ui.add_space(4.0);
         });
+        if let Some(mode) = switch_lang_mode {
+            self.set_lang_mode(mode);
+        }
         if let Some(mode) = switch_ui_mode {
             self.set_ui_mode(mode);
         }
@@ -797,16 +889,19 @@ impl eframe::App for ZapretApp {
                 ui.horizontal_wrapped(|ui| {
                     status_dot(ui, pal.warn, 4.0);
                     ui.label(
-                        RichText::new("Есть несохранённые изменения")
-                            .strong()
-                            .color(pal.warn),
+                        RichText::new(tr(
+                            "Есть несохранённые изменения",
+                            "You have unsaved changes",
+                        ))
+                        .strong()
+                        .color(pal.warn),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled(
                                 !self.busy,
                                 egui::Button::new(
-                                    RichText::new("Сохранить (Ctrl+S)")
+                                    RichText::new(tr("Сохранить (Ctrl+S)", "Save (Ctrl+S)"))
                                         .strong()
                                         .color(egui::Color32::WHITE),
                                 )
@@ -816,7 +911,10 @@ impl eframe::App for ZapretApp {
                         {
                             self.save_draft_settings();
                         }
-                        if ui.add_enabled(!self.busy, egui::Button::new("Сбросить")).clicked() {
+                        if ui
+                            .add_enabled(!self.busy, egui::Button::new(tr("Сбросить", "Discard")))
+                            .clicked()
+                        {
                             self.revert_draft_settings();
                         }
                     });
@@ -847,7 +945,7 @@ impl eframe::App for ZapretApp {
                     }
                     LogsAction::Copy(text) => {
                         ctx.copy_text(text);
-                        self.push_toast("Логи скопированы", false);
+                        self.push_toast(tr("Логи скопированы", "Logs copied"), false);
                     }
                 }
             } else {
@@ -1023,7 +1121,10 @@ impl eframe::App for ZapretApp {
                                         }
                                         StrategiesAction::CopyStrategyId(id) => {
                                             ctx.copy_text(id);
-                                            self.push_toast("ID стратегии скопирован", false);
+                                            self.push_toast(
+                                                tr("ID стратегии скопирован", "Strategy ID copied"),
+                                                false,
+                                            );
                                         }
                                     }
                                 }
@@ -1079,6 +1180,7 @@ impl eframe::App for ZapretApp {
                                             draft_settings: &mut self.draft_settings,
                                             settings_dirty: &mut self.settings_dirty,
                                             theme_mode: &mut self.ui_state.theme_mode,
+                                            lang_mode: &mut self.ui_state.lang_mode,
                                             busy: self.busy,
                                             update_channel,
                                             update_info: self.update_info.as_ref(),
@@ -1092,6 +1194,9 @@ impl eframe::App for ZapretApp {
                                         SimpleSettingsAction::None => {}
                                         SimpleSettingsAction::ThemeChanged(mode) => {
                                             self.set_theme_mode(ctx, mode);
+                                        }
+                                        SimpleSettingsAction::LangChanged(mode) => {
+                                            self.set_lang_mode(mode);
                                         }
                                         SimpleSettingsAction::SetAutostart(en) => {
                                             let _ = self.tx.send(WorkerCmd::SetAutostart(en));
@@ -1116,6 +1221,7 @@ impl eframe::App for ZapretApp {
                                             draft_settings: &mut self.draft_settings,
                                             settings_dirty: &mut self.settings_dirty,
                                             theme_mode: &mut self.ui_state.theme_mode,
+                                            lang_mode: &mut self.ui_state.lang_mode,
                                             busy: self.busy,
                                             app_split_manual_input: &mut self
                                                 .app_split_manual_input,
@@ -1136,6 +1242,9 @@ impl eframe::App for ZapretApp {
                                         SettingsAction::None => {}
                                         SettingsAction::ThemeChanged(mode) => {
                                             self.set_theme_mode(ctx, mode);
+                                        }
+                                        SettingsAction::LangChanged(mode) => {
+                                            self.set_lang_mode(mode);
                                         }
                                         SettingsAction::LoadRunningApps => {
                                             self.running_apps_loading = true;
@@ -1191,6 +1300,7 @@ fn main() -> eframe::Result<()> {
 
     let app_root = resolve_app_root();
     let ui_state = load_ui_state(&app_root);
+    set_lang_mode(ui_state.lang_mode);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("zapret-lite")

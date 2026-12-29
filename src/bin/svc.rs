@@ -215,27 +215,40 @@ fn request_tray_refresh() {
 }
 
 fn show_context_menu(hwnd: HWND, ts: &TrayState) {
+    // Sync tray menu language lazily from configs/ui_state.json when user right-clicks.
+    if let Ok(raw) = std::fs::read_to_string(ts.sup.root().join("configs").join("ui_state.json")) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{FEFF}')) {
+            if let Some(m) = v.get("lang_mode").and_then(|x| x.as_str()) {
+                let mode = match m {
+                    "ru" => zapret_lite::i18n::LangMode::Ru,
+                    "en" => zapret_lite::i18n::LangMode::En,
+                    _ => zapret_lite::i18n::LangMode::System,
+                };
+                zapret_lite::i18n::set_lang_mode(mode);
+            }
+        }
+    }
     let (running, _, _, strategy_id, _) = ts.sup.tray_snapshot();
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
-        let open_w = to_wide_null("Открыть zapret-lite");
+        let open_w = to_wide_null(zapret_lite::i18n::tr("Открыть zapret-lite", "Open zapret-lite"));
         let _ = AppendMenuW(menu, MF_STRING, ID_OPEN, PCWSTR(open_w.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
         let toggle_text = if running {
-            "Выключить обход"
+            zapret_lite::i18n::tr("Выключить обход", "Stop bypass")
         } else {
-            "Включить обход"
+            zapret_lite::i18n::tr("Включить обход", "Start bypass")
         };
         let toggle_w = to_wide_null(toggle_text);
         let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE, PCWSTR(toggle_w.as_ptr()));
 
-        let restart_w = to_wide_null("Перезапустить");
+        let restart_w = to_wide_null(zapret_lite::i18n::tr("Перезапустить", "Restart"));
         let _ = AppendMenuW(menu, MF_STRING, ID_RESTART, PCWSTR(restart_w.as_ptr()));
 
-        let probe_w = to_wide_null("Проверить доступность");
+        let probe_w = to_wide_null(zapret_lite::i18n::tr("Проверить доступность", "Run connectivity check"));
         let _ = AppendMenuW(menu, MF_STRING, ID_PROBE, PCWSTR(probe_w.as_ptr()));
 
         if let Ok(root_sub) = CreatePopupMenu() {
@@ -273,12 +286,12 @@ fn show_context_menu(hwnd: HWND, ts: &TrayState) {
                 }
             }
             *ts.menu_strategy_ids.lock().unwrap() = ids;
-            let strat_w = to_wide_null("Стратегия");
+            let strat_w = to_wide_null(zapret_lite::i18n::tr("Стратегия", "Strategy"));
             let _ = AppendMenuW(menu, MF_POPUP, root_sub.0 as usize, PCWSTR(strat_w.as_ptr()));
         }
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let exit_w = to_wide_null("Выход (остановить обход)");
+        let exit_w = to_wide_null(zapret_lite::i18n::tr("Выход (остановить обход)", "Exit (stop bypass)"));
         let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, PCWSTR(exit_w.as_ptr()));
 
         let mut pt = POINT::default();

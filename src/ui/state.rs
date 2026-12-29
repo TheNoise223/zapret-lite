@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use zapret_lite::i18n::{tr, LangMode};
+
 pub const DEFAULT_WIDTH: f32 = 920.0;
 pub const DEFAULT_HEIGHT: f32 = 620.0;
 pub const MIN_WIDTH: f32 = 680.0;
@@ -21,9 +23,9 @@ impl ThemeMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            ThemeMode::System => "Системная",
-            ThemeMode::Light => "Светлая",
-            ThemeMode::Dark => "Тёмная",
+            ThemeMode::System => tr("Системная", "System"),
+            ThemeMode::Light => tr("Светлая", "Light"),
+            ThemeMode::Dark => tr("Тёмная", "Dark"),
         }
     }
 }
@@ -32,6 +34,7 @@ impl ThemeMode {
 #[serde(default)]
 pub struct UiState {
     pub theme_mode: ThemeMode,
+    pub lang_mode: LangMode,
     pub width: f32,
     pub height: f32,
     pub x: Option<f32>,
@@ -43,6 +46,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             theme_mode: ThemeMode::System,
+            lang_mode: LangMode::System,
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
             x: None,
@@ -123,6 +127,7 @@ mod tests {
 
         let mut st = UiState {
             theme_mode: ThemeMode::Light,
+            lang_mode: LangMode::En,
             width: 300.0, // below min
             height: 700.0,
             x: Some(-500.0), // off-screen
@@ -136,6 +141,7 @@ mod tests {
         save_ui_state(&dir, &st).unwrap();
         let loaded = load_ui_state(&dir);
         assert_eq!(loaded.theme_mode, ThemeMode::Light);
+        assert_eq!(loaded.lang_mode, LangMode::En);
         assert_eq!(loaded.height, 700.0);
         assert!(loaded.maximized);
         let _ = fs::remove_dir_all(&dir);

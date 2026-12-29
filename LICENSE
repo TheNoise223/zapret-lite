@@ -1,0 +1,40 @@
+MIT License
+
+Copyright (c) 2026 TheNoise223 (zapret-lite)
+Copyright (c) 2026 zapret2-gui Contributors (mqclass/zapret2-gui)
+Copyright (c) 2016-2026 bol-van (zapret / zapret2)
+Copyright (c) 2024-2026 Flowseal (zapret-discord-youtube)
+Copyright (c) 2026 kinlay0 (zapret2-discord-youtube-strats)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-------------------------------------------------------------------------------
+
+THIRD-PARTY BINARY NOTICE
+
+This project and its release distributions bundle third-party binary components
+that remain under their respective licenses, including:
+
+- bol-van/zapret and bol-van/zapret2 (winws.exe, winws2.exe, *.lua): MIT License
+- basil00/WinDivert (WinDivert.dll, WinDivert64.sys): Dual-licensed under your
+  choice of LGPLv3 (or later) or GPLv2 (or later)
+- Cygwin runtime (cygwin1.dll): LGPLv3 (or later) with the Cygwin Linking Exception
+
+See THIRD_PARTY_NOTICES.md for complete attribution, source links, and license
+summaries for all bundled binaries, data sources, and Rust dependencies.
