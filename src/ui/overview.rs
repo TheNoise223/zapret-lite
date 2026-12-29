@@ -8,6 +8,7 @@ use zapret_lite::strategies::StrategyMeta;
 use zapret_lite::updater::UpdateInfo;
 
 use super::markdown::MdCache;
+use super::state::{hosts_warnings_key, proxy_warning_key};
 use super::theme::{card, status_dot, status_pill_sized, warn_triangle, Palette};
 use super::updates::{render_updates_section, UpdatesAction, UpdatesViewInput};
 use super::Tab;
@@ -26,12 +27,16 @@ pub struct OverviewCtx<'a> {
     pub update_checking: bool,
     pub update_error: Option<&'a str>,
     pub md_cache: &'a mut MdCache,
+    pub dismissed_hosts_warnings_key: Option<&'a str>,
+    pub dismissed_proxy_server: Option<&'a str>,
 }
 
 pub enum OverviewAction {
     None,
     RetryDaemon,
     CopyText(String, &'static str),
+    DismissHostsWarnings(String),
+    DismissProxyWarning(String),
     Start,
     Stop,
     Restart,
@@ -339,7 +344,17 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
         ui.add_space(8.0);
     }
 
-    if !st.external_hosts_warnings.is_empty() {
+    let hosts_key = if st.external_hosts_warnings.is_empty() {
+        None
+    } else {
+        Some(hosts_warnings_key(&st.external_hosts_warnings))
+    };
+    let show_hosts_warn = hosts_key
+        .as_deref()
+        .map_or(false, |k| cx.dismissed_hosts_warnings_key != Some(k));
+
+    if show_hosts_warn {
+        let key_to_dismiss = hosts_key.unwrap_or_default();
         let inner_w = (ui.available_width() - 22.0).max(120.0);
         egui::Frame::new()
             .fill(pal.warn_bg)
@@ -349,26 +364,40 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
             .show(ui, |ui| {
                 ui.set_min_width(inner_w);
                 ui.set_max_width(inner_w);
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     warn_triangle(ui, pal.warn);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(if is_en() {
-                                format!(
-                                    "External hosts entries ({}) outside zapret-lite sections overlap with exclusion presets:",
-                                    st.external_hosts_warnings.len()
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        if ui
+                            .small_button(tr("Игнорировать", "Ignore"))
+                            .on_hover_text(tr(
+                                "Скрыть предупреждение до изменения этих записей в hosts",
+                                "Hide this warning until these hosts entries change",
+                            ))
+                            .clicked()
+                        {
+                            action = OverviewAction::DismissHostsWarnings(key_to_dismiss.clone());
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(if is_en() {
+                                        format!(
+                                            "External hosts entries ({}) outside zapret-lite sections overlap with exclusion presets:",
+                                            st.external_hosts_warnings.len()
+                                        )
+                                    } else {
+                                        format!(
+                                            "Внешние записи в файле hosts ({} шт.) вне секций zapret-lite — пересекаются с пресетами исключений:",
+                                            st.external_hosts_warnings.len()
+                                        )
+                                    })
+                                    .color(pal.warn)
+                                    .strong(),
                                 )
-                            } else {
-                                format!(
-                                    "Внешние записи в файле hosts ({} шт.) вне секций zapret-lite — пересекаются с пресетами исключений:",
-                                    st.external_hosts_warnings.len()
-                                )
-                            })
-                            .color(pal.warn)
-                            .strong(),
-                        )
-                        .wrap(),
-                    );
+                                .wrap(),
+                            );
+                        });
+                    });
                 });
                 let preview: Vec<&str> = st
                     .external_hosts_warnings
@@ -408,24 +437,43 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
     }
 
     if let Some(proxy_warn) = &st.system_proxy_warning {
-        let inner_w = (ui.available_width() - 22.0).max(120.0);
-        egui::Frame::new()
-            .fill(pal.warn_bg)
-            .stroke(Stroke::new(1.0_f32, pal.warn))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.set_min_width(inner_w);
-                ui.set_max_width(inner_w);
-                ui.horizontal_wrapped(|ui| {
-                    warn_triangle(ui, pal.warn);
-                    ui.add(
-                        egui::Label::new(RichText::new(proxy_warn).color(pal.warn).size(12.0))
-                            .wrap(),
-                    );
+        let pkey = proxy_warning_key(proxy_warn);
+        if cx.dismissed_proxy_server != Some(pkey.as_str()) {
+            let inner_w = (ui.available_width() - 22.0).max(120.0);
+            egui::Frame::new()
+                .fill(pal.warn_bg)
+                .stroke(Stroke::new(1.0_f32, pal.warn))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.horizontal(|ui| {
+                        warn_triangle(ui, pal.warn);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button(tr("Игнорировать", "Ignore"))
+                                .on_hover_text(tr(
+                                    "Скрыть предупреждение для этого прокси-сервера",
+                                    "Hide this warning for this proxy server",
+                                ))
+                                .clicked()
+                            {
+                                action = OverviewAction::DismissProxyWarning(pkey.clone());
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(proxy_warn).color(pal.warn).size(12.0),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
+                    });
                 });
-            });
-        ui.add_space(8.0);
+            ui.add_space(8.0);
+        }
     }
 
     // Iterate by index without cloning `home_layout` each frame.

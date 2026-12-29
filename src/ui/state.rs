@@ -40,6 +40,8 @@ pub struct UiState {
     pub x: Option<f32>,
     pub y: Option<f32>,
     pub maximized: bool,
+    pub dismissed_hosts_warnings_key: Option<String>,
+    pub dismissed_proxy_server: Option<String>,
 }
 
 impl Default for UiState {
@@ -52,8 +54,26 @@ impl Default for UiState {
             x: None,
             y: None,
             maximized: false,
+            dismissed_hosts_warnings_key: None,
+            dismissed_proxy_server: None,
         }
     }
+}
+
+/// Stable language-independent key for `external_hosts_warnings`.
+pub fn hosts_warnings_key(warnings: &[String]) -> String {
+    warnings.join("\n")
+}
+
+/// Extracts the proxy endpoint (`host:port`) from a localized system proxy warning string
+/// so dismissing it stays valid across RU/EN switches and clears if the proxy changes.
+pub fn proxy_warning_key(warning: &str) -> String {
+    if let (Some(l), Some(r)) = (warning.find('('), warning.find(')')) {
+        if l < r {
+            return warning[l + 1..r].trim().to_string();
+        }
+    }
+    warning.trim().to_string()
 }
 
 impl UiState {
@@ -133,6 +153,8 @@ mod tests {
             x: Some(-500.0), // off-screen
             y: Some(50.0),
             maximized: true,
+            dismissed_hosts_warnings_key: None,
+            dismissed_proxy_server: Some("127.0.0.1:10809".into()),
         };
         st = st.normalized();
         assert_eq!(st.width, DEFAULT_WIDTH);

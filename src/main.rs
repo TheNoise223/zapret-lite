@@ -1030,6 +1030,14 @@ impl eframe::App for ZapretApp {
                                             update_checking: self.update_checking,
                                             update_error: self.update_error.as_deref(),
                                             md_cache: &mut self.md_cache,
+                                            dismissed_hosts_warnings_key: self
+                                                .ui_state
+                                                .dismissed_hosts_warnings_key
+                                                .as_deref(),
+                                            dismissed_proxy_server: self
+                                                .ui_state
+                                                .dismissed_proxy_server
+                                                .as_deref(),
                                         },
                                         pal,
                                     );
@@ -1042,6 +1050,14 @@ impl eframe::App for ZapretApp {
                                         OverviewAction::CopyText(txt, toast) => {
                                             ctx.copy_text(txt);
                                             self.push_toast(toast, false);
+                                        }
+                                        OverviewAction::DismissHostsWarnings(key) => {
+                                            self.ui_state.dismissed_hosts_warnings_key = Some(key);
+                                            let _ = save_ui_state(&self.app_root, &self.ui_state);
+                                        }
+                                        OverviewAction::DismissProxyWarning(server) => {
+                                            self.ui_state.dismissed_proxy_server = Some(server);
+                                            let _ = save_ui_state(&self.app_root, &self.ui_state);
                                         }
                                         OverviewAction::Start => {
                                             let _ = self.tx.send(WorkerCmd::Start);

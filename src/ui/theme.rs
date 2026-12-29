@@ -61,31 +61,31 @@ impl Palette {
         code_fg: Color32::from_rgb(218, 224, 235),
     };
 
-    /// Clean, neutral pure-white theme without decorative noise.
+    /// Clean pure-white background with tinted cards, crisp borders, and emerald green accent.
     pub const LIGHT: Palette = Palette {
         is_dark: false,
-        bg_canvas: Color32::from_rgb(245, 246, 248),
-        bg_card: Color32::from_rgb(255, 255, 255),
-        bg_card_subtle: Color32::from_rgb(250, 251, 252),
-        bg_control: Color32::from_rgb(238, 240, 243),
-        bg_control_hover: Color32::from_rgb(227, 230, 236),
-        bg_control_active: Color32::from_rgb(214, 219, 227),
+        bg_canvas: Color32::from_rgb(255, 255, 255),
+        bg_card: Color32::from_rgb(238, 241, 245),
+        bg_card_subtle: Color32::from_rgb(227, 232, 239),
+        bg_control: Color32::from_rgb(255, 255, 255),
+        bg_control_hover: Color32::from_rgb(225, 231, 239),
+        bg_control_active: Color32::from_rgb(207, 216, 228),
         bg_extreme: Color32::from_rgb(255, 255, 255),
-        border: Color32::from_rgb(220, 224, 231),
-        border_strong: Color32::from_rgb(190, 197, 209),
-        text_primary: Color32::from_rgb(24, 27, 32),
-        text_muted: Color32::from_rgb(91, 100, 114),
-        accent: Color32::from_rgb(26, 127, 75),
-        ok: Color32::from_rgb(21, 128, 61),
-        ok_bg: Color32::from_rgb(232, 247, 238),
-        warn: Color32::from_rgb(180, 83, 9),
-        warn_bg: Color32::from_rgb(254, 243, 222),
-        err: Color32::from_rgb(185, 28, 28),
-        err_bg: Color32::from_rgb(254, 236, 236),
+        border: Color32::from_rgb(189, 198, 211),
+        border_strong: Color32::from_rgb(142, 155, 176),
+        text_primary: Color32::from_rgb(17, 24, 39),
+        text_muted: Color32::from_rgb(75, 85, 99),
+        accent: Color32::from_rgb(11, 122, 71),
+        ok: Color32::from_rgb(11, 122, 71),
+        ok_bg: Color32::from_rgb(209, 240, 222),
+        warn: Color32::from_rgb(161, 72, 6),
+        warn_bg: Color32::from_rgb(254, 240, 199),
+        err: Color32::from_rgb(175, 24, 24),
+        err_bg: Color32::from_rgb(254, 226, 226),
         info: Color32::from_rgb(29, 78, 216),
         hyperlink: Color32::from_rgb(29, 78, 216),
-        code_bg: Color32::from_rgb(236, 239, 244),
-        code_fg: Color32::from_rgb(31, 41, 55),
+        code_bg: Color32::from_rgb(226, 231, 238),
+        code_fg: Color32::from_rgb(30, 41, 59),
     };
 
     pub fn for_mode(mode: ThemeMode) -> Self {
@@ -231,6 +231,11 @@ pub fn apply_palette(ctx: &egui::Context, p: Palette) {
     visuals.widgets.active.weak_bg_fill = p.bg_control_active;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.open.bg_fill = p.bg_control_active;
+    visuals.widgets.open.weak_bg_fill = p.bg_control_active;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.window_stroke = Stroke::new(1.0_f32, p.border_strong);
     visuals.selection.bg_fill = p.accent;
     visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
     visuals.window_corner_radius = CornerRadius::same(8);
