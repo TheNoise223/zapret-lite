@@ -14,6 +14,10 @@ use ui::logs::{render_logs, LogsAction};
 use ui::markdown::MdCache;
 use ui::overview::{render_overview, OverviewAction, OverviewCtx};
 use ui::settings::{render_settings, SettingsAction, SettingsCtx};
+use ui::simple::{
+    render_simple_overview, render_simple_settings, SimpleOverviewAction, SimpleOverviewCtx,
+    SimpleSettingsAction, SimpleSettingsCtx,
+};
 use ui::state::{load_ui_state, save_ui_state, ThemeMode, UiState, MIN_HEIGHT, MIN_WIDTH};
 use ui::strategies::{render_strategies, StrategiesAction, StrategiesCtx, StrategyFilterCache};
 use ui::theme::{apply_palette, load_windows_fonts, status_dot, window_icon_for_palette, Palette};
@@ -22,7 +26,7 @@ use ui::worker::{spawn_worker, WorkerCmd, WorkerEvent};
 use ui::{ConfirmAction, Tab, ToastItem};
 
 use zapret_lite::app_split::RunningAppInfo;
-use zapret_lite::config::{resolve_app_root, HomeBlockId, Settings, UpdateChannel};
+use zapret_lite::config::{resolve_app_root, HomeBlockId, Settings, UiMode, UpdateChannel};
 use zapret_lite::ipc::StatusPayload;
 use zapret_lite::lists::ListMeta;
 use zapret_lite::probes::{DiagnosticsReport, StrategyProbeResult};
@@ -174,6 +178,31 @@ impl ZapretApp {
         let _ = self.tx.send(WorkerCmd::CheckAppUpdate { silent, channel });
     }
 
+    fn set_ui_mode(&mut self, mode: UiMode) {
+        if self.draft_settings.ui_mode == mode {
+            return;
+        }
+        self.draft_settings.ui_mode = mode;
+        if mode == UiMode::Simple && !matches!(self.tab, Tab::Overview | Tab::Settings) {
+            self.tab = Tab::Overview;
+        }
+        self.sync_logs_polling();
+        let mut updated = self
+            .status
+            .as_ref()
+            .map(|s| s.settings.clone())
+            .unwrap_or_else(|| self.draft_settings.clone());
+        updated.ui_mode = mode;
+        let _ = self.tx.send(WorkerCmd::SaveSettings {
+            settings: updated,
+            quiet_toast: true,
+        });
+    }
+
+    fn is_simple_ui(&self) -> bool {
+        self.draft_settings.ui_mode == UiMode::Simple
+    }
+
     fn set_update_channel(&mut self, channel: UpdateChannel) {
         if self.draft_settings.update_channel == channel {
             return;
@@ -242,6 +271,9 @@ impl ZapretApp {
     }
 
     fn switch_tab(&mut self, tab: Tab) {
+        if self.is_simple_ui() && !matches!(tab, Tab::Overview | Tab::Settings) {
+            return;
+        }
         if self.tab == tab {
             return;
         }
@@ -688,53 +720,75 @@ impl eframe::App for ZapretApp {
         self.handle_shortcuts(ctx);
 
         let pal = self.palette;
+        let is_simple = self.is_simple_ui();
+        let mut switch_ui_mode: Option<UiMode> = None;
         egui::TopBottomPanel::top("nav_bar").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("zapret-lite").strong().size(16.0));
                 ui.separator();
-                let tabs = [
-                    (Tab::Overview, "Главное".to_string()),
-                    (
+                let mut tabs = vec![(Tab::Overview, "Главное".to_string())];
+                if !is_simple {
+                    tabs.push((
                         Tab::Strategies,
                         if self.settings_dirty {
                             "Стратегии •".to_string()
                         } else {
                             "Стратегии".to_string()
                         },
-                    ),
-                    (
+                    ));
+                    tabs.push((
                         Tab::Lists,
                         if self.list_dirty {
                             "Списки •".to_string()
                         } else {
                             "Списки".to_string()
                         },
-                    ),
-                    (
-                        Tab::Settings,
-                        if self.settings_dirty {
-                            "Настройки •".to_string()
-                        } else {
-                            "Настройки".to_string()
-                        },
-                    ),
-                    (Tab::Logs, "Логи".to_string()),
-                ];
+                    ));
+                }
+                tabs.push((
+                    Tab::Settings,
+                    if self.settings_dirty {
+                        "Настройки •".to_string()
+                    } else {
+                        "Настройки".to_string()
+                    },
+                ));
+                if !is_simple {
+                    tabs.push((Tab::Logs, "Логи".to_string()));
+                }
                 for (tab, label) in tabs {
                     if ui.selectable_label(self.tab == tab, label).clicked() {
                         self.switch_tab(tab);
                     }
                 }
-                if self.busy {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    for mode in [UiMode::Advanced, UiMode::Simple] {
+                        let tooltip = match mode {
+                            UiMode::Simple => "Упрощённый интерфейс без лишних терминов",
+                            UiMode::Advanced => "Стратегии, списки, логи и тонкие параметры",
+                        };
+                        if ui
+                            .selectable_label(self.draft_settings.ui_mode == mode, mode.label())
+                            .on_hover_text(tooltip)
+                            .clicked()
+                            && self.draft_settings.ui_mode != mode
+                        {
+                            switch_ui_mode = Some(mode);
+                        }
+                    }
+                    if self.busy {
+                        ui.separator();
                         ui.label(RichText::new("Выполняется...").color(pal.warn));
                         ui.spinner();
-                    });
-                }
+                    }
+                });
             });
             ui.add_space(4.0);
         });
+        if let Some(mode) = switch_ui_mode {
+            self.set_ui_mode(mode);
+        }
 
         // Unified sticky save bar across Strategies & Settings (replaces 4 duplicate Save buttons)
         if self.settings_dirty {
@@ -811,6 +865,55 @@ impl eframe::App for ZapretApp {
                                 ui.set_min_width(locked_w);
                                 ui.set_max_width(locked_w);
                                 match self.tab {
+                                Tab::Overview if is_simple => {
+                                    let act = render_simple_overview(
+                                        ui,
+                                        SimpleOverviewCtx {
+                                            status: self.status.as_ref(),
+                                            daemon_error: self.daemon_error.as_deref(),
+                                            busy: self.busy,
+                                            probe: self.probe.as_ref(),
+                                            update_channel: self.draft_settings.update_channel,
+                                            update_info: self.update_info.as_ref(),
+                                            update_checking: self.update_checking,
+                                            update_error: self.update_error.as_deref(),
+                                            md_cache: &mut self.md_cache,
+                                        },
+                                        pal,
+                                    );
+                                    match act {
+                                        SimpleOverviewAction::None => {}
+                                        SimpleOverviewAction::RetryDaemon => {
+                                            self.daemon_error = None;
+                                            let _ = self.tx.send(WorkerCmd::EnsureDaemonStarted);
+                                        }
+                                        SimpleOverviewAction::CopyText(txt, toast) => {
+                                            ctx.copy_text(txt);
+                                            self.push_toast(toast, false);
+                                        }
+                                        SimpleOverviewAction::Start => {
+                                            let _ = self.tx.send(WorkerCmd::Start);
+                                        }
+                                        SimpleOverviewAction::Stop => {
+                                            let _ = self.tx.send(WorkerCmd::Stop);
+                                        }
+                                        SimpleOverviewAction::AutoTuneFast => {
+                                            let _ = self.tx.send(WorkerCmd::AutoTune(None));
+                                        }
+                                        SimpleOverviewAction::CancelAutoTune => {
+                                            let _ = self.tx.send(WorkerCmd::CancelAutoTune);
+                                        }
+                                        SimpleOverviewAction::RunProbe => {
+                                            let _ = self.tx.send(WorkerCmd::RunProbe);
+                                        }
+                                        SimpleOverviewAction::RepairDriver => {
+                                            let _ = self.tx.send(WorkerCmd::RepairDriver);
+                                        }
+                                        SimpleOverviewAction::UpdateAction(u) => {
+                                            self.handle_update_action(u);
+                                        }
+                                    }
+                                }
                                 Tab::Overview => {
                                     let act = render_overview(
                                         ui,
@@ -964,6 +1067,43 @@ impl eframe::App for ZapretApp {
                                         }
                                         ListsAction::RequestClearAuto => {
                                             self.confirm = Some(ConfirmAction::ClearAutoList);
+                                        }
+                                    }
+                                }
+                                Tab::Settings if is_simple => {
+                                    let update_channel = self.draft_settings.update_channel;
+                                    let act = render_simple_settings(
+                                        ui,
+                                        SimpleSettingsCtx {
+                                            status: self.status.as_ref(),
+                                            draft_settings: &mut self.draft_settings,
+                                            settings_dirty: &mut self.settings_dirty,
+                                            theme_mode: &mut self.ui_state.theme_mode,
+                                            busy: self.busy,
+                                            update_channel,
+                                            update_info: self.update_info.as_ref(),
+                                            update_checking: self.update_checking,
+                                            update_error: self.update_error.as_deref(),
+                                            md_cache: &mut self.md_cache,
+                                        },
+                                        pal,
+                                    );
+                                    match act {
+                                        SimpleSettingsAction::None => {}
+                                        SimpleSettingsAction::ThemeChanged(mode) => {
+                                            self.set_theme_mode(ctx, mode);
+                                        }
+                                        SimpleSettingsAction::SetAutostart(en) => {
+                                            let _ = self.tx.send(WorkerCmd::SetAutostart(en));
+                                        }
+                                        SimpleSettingsAction::RepairDriver => {
+                                            let _ = self.tx.send(WorkerCmd::RepairDriver);
+                                        }
+                                        SimpleSettingsAction::SwitchToAdvanced => {
+                                            self.set_ui_mode(UiMode::Advanced);
+                                        }
+                                        SimpleSettingsAction::UpdateAction(u) => {
+                                            self.handle_update_action(u);
                                         }
                                     }
                                 }

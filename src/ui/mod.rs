@@ -3,6 +3,7 @@ pub mod logs;
 pub mod markdown;
 pub mod overview;
 pub mod settings;
+pub mod simple;
 #[cfg(feature = "spotify-rpc")]
 pub mod spotify_guide;
 pub mod state;

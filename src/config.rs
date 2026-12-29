@@ -177,6 +177,29 @@ pub fn default_home_layout() -> Vec<HomeBlockConfig> {
     ]
 }
 
+fn default_legacy_ui_mode() -> UiMode {
+    UiMode::Advanced
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiMode {
+    #[default]
+    Simple,
+    Advanced,
+}
+
+impl UiMode {
+    pub const ALL: [Self; 2] = [Self::Simple, Self::Advanced];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Simple => "Простой",
+            Self::Advanced => "Расширенный",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -201,6 +224,8 @@ pub struct Settings {
     pub spotify_rpc_enabled: bool,
     pub spotify_rpc_client_id: String,
     pub update_channel: UpdateChannel,
+    #[serde(default = "default_legacy_ui_mode")]
+    pub ui_mode: UiMode,
     #[serde(default = "default_home_layout")]
     pub home_layout: Vec<HomeBlockConfig>,
 }
@@ -225,6 +250,7 @@ impl Default for Settings {
             spotify_rpc_enabled: false,
             spotify_rpc_client_id: String::new(),
             update_channel: UpdateChannel::Stable,
+            ui_mode: UiMode::Simple,
             home_layout: default_home_layout(),
         }
     }
@@ -509,5 +535,17 @@ mod tests {
         let back = serde_json::to_string(&parsed).unwrap();
         assert!(back.contains("\"spotify_rpc_enabled\":true"));
         assert!(back.contains("\"spotify_rpc_client_id\":\"123456789012345678\""));
+    }
+
+    #[test]
+    fn ui_mode_defaults_simple_for_fresh_and_advanced_for_legacy() {
+        assert_eq!(Settings::default().ui_mode, UiMode::Simple);
+        let legacy = serde_json::from_str::<Settings>(r#"{"strategy_id":"flowseal-alt"}"#).unwrap();
+        assert_eq!(legacy.ui_mode, UiMode::Advanced);
+        let mut switched = legacy.clone();
+        switched.ui_mode = UiMode::Simple;
+        assert!(!legacy.engine_affecting_diff(&switched));
+        let back = serde_json::from_str::<Settings>(&serde_json::to_string(&switched).unwrap()).unwrap();
+        assert_eq!(back.ui_mode, UiMode::Simple);
     }
 }
