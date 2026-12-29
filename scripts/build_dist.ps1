@@ -74,7 +74,8 @@ $defaultSettings = @"
   "watchdog_enabled": true,
   "watchdog_interval_minutes": 15,
   "auto_hostlist_enabled": true,
-  "smart_hosts_enabled": true
+  "smart_hosts_enabled": true,
+  "ui_mode": "simple"
 }
 "@
 [IO.File]::WriteAllText("$stageDir\configs\settings.json", $defaultSettings.Replace("`r`n", "`n") + "`n", $utf8NoBom)

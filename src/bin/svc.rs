@@ -87,6 +87,7 @@ fn copy_wide_buf<const N: usize>(dst: &mut [u16; N], text: &str) {
 
 fn current_tray_icon_and_tip(ts: &TrayState) -> (HICON, String) {
     let (running, degraded, auto_tune_running, strategy_id, engine) = ts.sup.tray_snapshot();
+    let is_simple = ts.sup.is_simple_ui();
     let icon = to_hicon(if !running {
         ts.icon_stopped
     } else if degraded || auto_tune_running {
@@ -95,7 +96,17 @@ fn current_tray_icon_and_tip(ts: &TrayState) -> (HICON, String) {
         ts.icon_running
     });
 
-    let tip = if running {
+    let tip = if is_simple {
+        if !running {
+            "zapret-lite — выключено".to_string()
+        } else if auto_tune_running {
+            "zapret-lite — подбор варианта".to_string()
+        } else if degraded {
+            "zapret-lite — нужна проверка".to_string()
+        } else {
+            "zapret-lite — работает".to_string()
+        }
+    } else if running {
         format!("zapret-lite: {strategy_id} ({engine})")
     } else {
         "zapret-lite".to_string()
@@ -170,9 +181,9 @@ fn show_context_menu(hwnd: HWND, ts: &TrayState) {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
         let toggle_text = if running {
-            "Выключить обход"
+            "Выключить"
         } else {
-            "Включить обход"
+            "Включить"
         };
         let toggle_w = to_wide_null(toggle_text);
         let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE, PCWSTR(toggle_w.as_ptr()));
@@ -180,7 +191,7 @@ fn show_context_menu(hwnd: HWND, ts: &TrayState) {
         let restart_w = to_wide_null("Перезапустить");
         let _ = AppendMenuW(menu, MF_STRING, ID_RESTART, PCWSTR(restart_w.as_ptr()));
 
-        let probe_w = to_wide_null("Проверить доступность");
+        let probe_w = to_wide_null("Проверить сайты");
         let _ = AppendMenuW(menu, MF_STRING, ID_PROBE, PCWSTR(probe_w.as_ptr()));
 
         if let Ok(root_sub) = CreatePopupMenu() {
@@ -223,7 +234,7 @@ fn show_context_menu(hwnd: HWND, ts: &TrayState) {
         }
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let exit_w = to_wide_null("Выход (остановить обход)");
+        let exit_w = to_wide_null("Выход (остановить программу)");
         let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, PCWSTR(exit_w.as_ptr()));
 
         let mut pt = POINT::default();
@@ -306,13 +317,14 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                             let rep = sup.run_probe();
                             request_tray_refresh();
                             let msg = format!(
-                                "YT: {}, DC: {}, TG: {}",
-                                rep.youtube.status.label(),
-                                rep.discord.status.label(),
-                                rep.telegram.status.label()
+                                "YouTube: {}, Discord: {}, Telegram: {}",
+                                rep.youtube.status.simple_label(),
+                                rep.discord.status.simple_label(),
+                                rep.telegram.status.simple_label()
                             );
                             if let Some(ts) = STATE.get() {
-                                let payload = Box::new(("zapret-lite — проверка".to_string(), msg));
+                                let payload =
+                                    Box::new(("zapret-lite — проверка сайтов".to_string(), msg));
                                 unsafe {
                                     let _ = PostMessageW(
                                         HWND(ts.hwnd as *mut _),

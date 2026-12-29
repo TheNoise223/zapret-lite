@@ -42,6 +42,14 @@ impl ProbeStatus {
             Self::Blocked => "Недоступно",
         }
     }
+
+    pub fn simple_label(self) -> &'static str {
+        match self {
+            Self::Operational => "Работает",
+            Self::Degraded => "Медленно",
+            Self::Blocked => "Не открывается",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
