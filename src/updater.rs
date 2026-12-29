@@ -3,11 +3,107 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT_RELEASE_NOTES: &str = "\
+## Что нового в zapret-lite v1.9.0
+
+- **Простой режим для новичков:** новые установки открываются в упрощённом режиме с двумя вкладками (`Главное` и `Настройки`), крупной кнопкой включения и проверкой YouTube, Discord и Telegram.
+- **Мгновенный переключатель `Простой` / `Расширенный`:** меняет интерфейс без перезапуска обхода; существующие настройки сохраняют `Расширенный` режим.
+- **Особые настройки:** в обоих режимах появился отдельный свёрнутый раздел для редких функций с пояснением, когда они нужны (`Spotify → Discord` и автозапоминание проблемных сайтов).
+- **Адаптивный интерфейс и логи:** вкладки подстраиваются под размер окна, улучшена таблица результатов автоподбора, журнал открывается на всё окно, добавлена кнопка копирования отчёта для поддержки.
+- **Исправления YouTube и списков:** строгая проверка `youtube-bad-nodes.txt`, чтение `hosts` в `cp1251`, атомарная запись со сбросом DNS, автосоздание недостающих пользовательских списков и удаление `X` из проверок.
+- **Удобный установщик:** предупреждает о запущенном `zapret`, сначала закрывает его мягко, а при необходимости спрашивает про принудительное завершение и продолжение обновления.
+
+---
+
+> **AI-Assisted / Vibe-Coded Project**
+> Основано на [mqclass/zapret2-gui](https://github.com/mqclass/zapret2-gui) и [bol-van/zapret2](https://github.com/bol-van/zapret2).
+";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct WhatsNewState {
+    pub last_seen_version: String,
+    pub pending_tag: String,
+    pub pending_notes: String,
+    pub pending_url: String,
+}
+
+pub fn whats_new_state_path(root: &Path) -> PathBuf {
+    root.join("configs").join("whats_new_state.json")
+}
+
+pub fn load_whats_new_state(root: &Path) -> WhatsNewState {
+    fs::read_to_string(whats_new_state_path(root))
+        .ok()
+        .and_then(|s| serde_json::from_str::<WhatsNewState>(s.trim_start_matches('\u{FEFF}')).ok())
+        .unwrap_or_default()
+}
+
+fn write_whats_new_state(root: &Path, state: &WhatsNewState) {
+    let path = whats_new_state_path(root);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(state) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, format!("{json}\n")).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+}
+
+pub fn save_pending_whats_new(root: &Path, tag: &str, notes: &str, url: &str) {
+    let mut state = load_whats_new_state(root);
+    state.pending_tag = tag.trim().to_string();
+    state.pending_notes = notes.trim().to_string();
+    state.pending_url = url.trim().to_string();
+    write_whats_new_state(root, &state);
+}
+
+pub fn mark_whats_new_seen(root: &Path, current_version: &str) {
+    let state = WhatsNewState {
+        last_seen_version: current_version.trim().to_string(),
+        pending_tag: String::new(),
+        pending_notes: String::new(),
+        pending_url: String::new(),
+    };
+    write_whats_new_state(root, &state);
+}
+
+/// Returns `Some((tag, notes, release_url))` when the post-update changelog popup should open.
+pub fn resolve_whats_new(
+    state: &WhatsNewState,
+    launched_with_updated_flag: bool,
+    current_version: &str,
+) -> Option<(String, String, String)> {
+    let has_pending = !state.pending_notes.trim().is_empty();
+    let version_changed = !state.last_seen_version.trim().is_empty()
+        && state.last_seen_version.trim() != current_version;
+    if !launched_with_updated_flag && !has_pending && !version_changed {
+        return None;
+    }
+    let tag = if !state.pending_tag.trim().is_empty() {
+        state.pending_tag.trim().to_string()
+    } else {
+        format!("v{current_version}-lite")
+    };
+    let notes = if has_pending {
+        state.pending_notes.trim().to_string()
+    } else {
+        CURRENT_RELEASE_NOTES.to_string()
+    };
+    let url = if !state.pending_url.trim().is_empty() {
+        state.pending_url.trim().to_string()
+    } else {
+        format!("https://github.com/TheNoise223/zapret-lite/releases/tag/{tag}")
+    };
+    Some((tag, notes, url))
+}
 pub const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/TheNoise223/zapret-lite/releases/latest";
 pub const GITHUB_RELEASES_API: &str =
@@ -313,5 +409,45 @@ mod tests {
             "Expected zapret-lite-setup.exe asset in latest release, got {:?}",
             info.download_url
         );
+    }
+
+    #[test]
+    fn whats_new_resolves_only_on_update_and_prefers_pending_notes() {
+        let fresh = WhatsNewState::default();
+        assert!(resolve_whats_new(&fresh, false, "1.9.0").is_none());
+
+        let (tag, notes, url) =
+            resolve_whats_new(&fresh, true, "1.9.0").expect("should show on --updated");
+        assert_eq!(tag, "v1.9.0-lite");
+        assert!(notes.contains("Простой режим"));
+        assert!(url.ends_with("/v1.9.0-lite"));
+
+        let upgraded = WhatsNewState {
+            last_seen_version: "1.8.1".into(),
+            ..WhatsNewState::default()
+        };
+        assert!(resolve_whats_new(&upgraded, false, "1.9.0").is_some());
+
+        let pending = WhatsNewState {
+            last_seen_version: "1.8.1".into(),
+            pending_tag: "v1.9.1-lite".into(),
+            pending_notes: "- Новая функция".into(),
+            pending_url: "https://example.com/r".into(),
+        };
+        let (ptag, pnotes, purl) = resolve_whats_new(&pending, true, "1.9.1").unwrap();
+        assert_eq!(ptag, "v1.9.1-lite");
+        assert_eq!(pnotes, "- Новая функция");
+        assert_eq!(purl, "https://example.com/r");
+
+        let root = std::env::temp_dir().join(format!("zapret_lite_wn_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        save_pending_whats_new(&root, "v1.9.1-lite", "notes", "https://example.com/r");
+        assert!(resolve_whats_new(&load_whats_new_state(&root), false, "1.9.1").is_some());
+        mark_whats_new_seen(&root, "1.9.1");
+        let after = load_whats_new_state(&root);
+        assert_eq!(after.last_seen_version, "1.9.1");
+        assert!(after.pending_notes.is_empty());
+        assert!(resolve_whats_new(&after, false, "1.9.1").is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 }

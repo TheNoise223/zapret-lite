@@ -47,6 +47,7 @@ static PAYLOAD: &[u8] = &[];
 
 const PRESERVED_REL_PATHS: &[&str] = &[
     r"configs\settings.json",
+    r"configs\whats_new_state.json",
     r"bin\lists\list-general-user.txt",
     r"bin\lists\list-exclude-user.txt",
     r"bin\lists\ipset-exclude-user.txt",
@@ -432,6 +433,7 @@ fn run() -> Result<(), String> {
         }
 
         stop_windivert_drivers();
+        let is_update = opts.target_dir.join("zapret-lite.exe").exists();
         fs::create_dir_all(&opts.target_dir)
             .map_err(|e| format!("Не удалось создать {}: {e}", opts.target_dir.display()))?;
         copy_tree(&stage, &stage, &opts.target_dir)?;
@@ -443,9 +445,12 @@ fn run() -> Result<(), String> {
 
         if opts.launch {
             let exe = opts.target_dir.join("zapret-lite.exe");
-            Command::new(&exe)
-                .current_dir(&opts.target_dir)
-                .spawn()
+            let mut cmd = Command::new(&exe);
+            cmd.current_dir(&opts.target_dir);
+            if is_update {
+                cmd.arg("--updated");
+            }
+            cmd.spawn()
                 .map_err(|e| format!("Не удалось запустить {}: {e}", exe.display()))?;
         }
         Ok(())

@@ -9,8 +9,8 @@ use eframe::egui::{
 
 use zapret_lite::app_split::RunningAppInfo;
 use zapret_lite::config::{
-    default_home_layout, AppSplitMode, HomeBlockId, PresetOverride, Settings, SplitTunnelMode,
-    UiMode, UpdateChannel,
+    default_home_layout, resolve_app_root, AppSplitMode, HomeBlockId, PresetOverride, Settings,
+    SplitTunnelMode, UiMode, UpdateChannel,
 };
 use zapret_lite::exclusions;
 use zapret_lite::ipc::{is_daemon_alive, send_request, Request, Response, StatusPayload};
@@ -22,7 +22,8 @@ use zapret_lite::ui_text::{
     human_youtube_status, SimpleStateTone,
 };
 use zapret_lite::updater::{
-    check_for_update, download_and_launch_installer, UpdateInfo, CURRENT_VERSION,
+    check_for_update, download_and_launch_installer, load_whats_new_state, mark_whats_new_seen,
+    resolve_whats_new, save_pending_whats_new, UpdateInfo, CURRENT_VERSION,
 };
 use zapret_lite::win32::{spawn_sibling_exe, SingleInstanceMutex};
 
@@ -592,6 +593,7 @@ struct ZapretApp {
     update_checking: bool,
     update_error: Option<String>,
     initial_update_checked: bool,
+    whats_new_popup: Option<(String, String, String)>,
     home_edit_mode: bool,
     daemon_gone: bool,
     app_split_manual_input: String,
@@ -613,6 +615,14 @@ impl ZapretApp {
         let _ = tx.send(WorkerCmd::LoadStrategies);
         let _ = tx.send(WorkerCmd::LoadListMeta);
         let _ = tx.send(WorkerCmd::ReadList("list-exclude-user.txt".into()));
+
+        let root = resolve_app_root();
+        let wn_state = load_whats_new_state(&root);
+        let launched_updated = std::env::args().any(|a| a == "--updated");
+        let whats_new_popup = resolve_whats_new(&wn_state, launched_updated, CURRENT_VERSION);
+        if whats_new_popup.is_none() && wn_state.last_seen_version.trim().is_empty() {
+            mark_whats_new_seen(&root, CURRENT_VERSION);
+        }
 
         Self {
             tx,
@@ -640,6 +650,7 @@ impl ZapretApp {
             update_checking: false,
             update_error: None,
             initial_update_checked: false,
+            whats_new_popup,
             home_edit_mode: false,
             daemon_gone: false,
             app_split_manual_input: String::new(),
@@ -3503,6 +3514,14 @@ impl ZapretApp {
         if check_clicked {
             self.request_update_check(selected_channel, false);
         } else if let Some(url) = install_url {
+            if let Some(info) = &active_info {
+                save_pending_whats_new(
+                    &resolve_app_root(),
+                    &info.latest_tag,
+                    &info.release_notes,
+                    &info.release_url,
+                );
+            }
             let _ = self.tx.send(WorkerCmd::InstallAppUpdate(url));
         }
     }
@@ -4197,6 +4216,14 @@ impl ZapretApp {
         } else if check_clicked {
             self.request_update_check(selected_channel, false);
         } else if let Some(url) = install_url {
+            if let Some(info) = &active_info {
+                save_pending_whats_new(
+                    &resolve_app_root(),
+                    &info.latest_tag,
+                    &info.release_notes,
+                    &info.release_url,
+                );
+            }
             let _ = self.tx.send(WorkerCmd::InstallAppUpdate(url));
         }
     }
@@ -4391,6 +4418,56 @@ impl eframe::App for ZapretApp {
                 }
             }
         });
+
+        if let Some((tag, notes, release_url)) = self.whats_new_popup.clone() {
+            let mut dismiss = false;
+            let mut open = true;
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("whats_new_backdrop"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                    ui.painter()
+                        .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(8, 10, 14, 175));
+                });
+
+            let max_w = (screen.width() - 48.0).clamp(320.0, 560.0);
+            let max_h = (screen.height() - 64.0).clamp(240.0, 460.0);
+            egui::Window::new(format!("Что нового в {tag}"))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(max_w, max_h))
+                .show(ctx, |ui| {
+                    render_release_notes(ui, &notes, &tag, "whats_new_popup_scroll");
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.hyperlink_to("Страница релиза на GitHub", &release_url);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Понятно").strong().color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(22, 101, 52))
+                                    .min_size(Vec2::new(110.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                });
+
+            if dismiss || !open {
+                self.whats_new_popup = None;
+                mark_whats_new_seen(&resolve_app_root(), CURRENT_VERSION);
+            }
+        }
     }
 }
 
