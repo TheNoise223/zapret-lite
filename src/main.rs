@@ -1070,6 +1070,28 @@ impl ZapretApp {
             ui.add_space(8.0);
         }
 
+        if let Some(proxy_warn) = &st.system_proxy_warning {
+            let inner_w = (ui.available_width() - 22.0).max(120.0);
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(54, 42, 18))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(245, 158, 11)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("⚠ {proxy_warn}"))
+                                .color(Color32::from_rgb(253, 224, 71))
+                                .size(12.0),
+                        )
+                        .wrap(),
+                    );
+                });
+            ui.add_space(8.0);
+        }
+
         // Render visible blocks in user-configured order
         let layout = self.draft_settings.home_layout.clone();
         let mut rendered_any = false;
@@ -1294,11 +1316,19 @@ impl ZapretApp {
                                 ui.end_row();
                                 if let Some(rep) = &self.probe {
                                     Self::draw_probe_row(ui, &rep.youtube);
+                                    if let Some(gv) = &rep.googlevideo {
+                                        Self::draw_probe_row(ui, gv);
+                                    } else {
+                                        Self::draw_probe_skeleton_row(
+                                            ui,
+                                            "YouTube GGC (googlevideo)",
+                                            self.busy,
+                                        );
+                                    }
                                     Self::draw_probe_row(ui, &rep.discord);
                                     if !block.compact {
                                         Self::draw_probe_row(ui, &rep.discord_voice);
                                         Self::draw_probe_row(ui, &rep.telegram);
-                                        Self::draw_probe_row(ui, &rep.twitter);
                                         Self::draw_probe_row(ui, &rep.cloudflare);
                                     }
                                     if let Some(m) = &rep.malw_link {
@@ -1330,6 +1360,7 @@ impl ZapretApp {
                                     let targets: &[&str] = if block.compact {
                                         &[
                                             "YouTube (deep 48 KB)",
+                                            "YouTube GGC (googlevideo)",
                                             "Discord Gateway",
                                             "MALW.link (SmartHosts)",
                                             "GeoHide (SmartHosts)",
@@ -1337,10 +1368,10 @@ impl ZapretApp {
                                     } else {
                                         &[
                                             "YouTube (deep 48 KB)",
+                                            "YouTube GGC (googlevideo)",
                                             "Discord Gateway",
                                             "Discord Voice",
                                             "Telegram Web",
-                                            "X (Twitter)",
                                             "Cloudflare",
                                             "MALW.link (SmartHosts)",
                                             "GeoHide (SmartHosts)",
@@ -1812,7 +1843,7 @@ impl ZapretApp {
             ui.add(
                 egui::Label::new(
                     RichText::new(
-                        "Ранжирование: 0 регрессий канареек → доступность YT + Discord → TG + X → число OK → минимальный отклик.",
+                        "Ранжирование: 0 регрессий канареек → доступность YT + Discord → TG → число OK → минимальный отклик.",
                     )
                     .small()
                     .weak(),
@@ -1824,13 +1855,13 @@ impl ZapretApp {
             let scroll_reserve = ui.spacing().scroll.allocated_width() + 4.0;
             let avail_w = (ui.available_width() - scroll_reserve).max(200.0);
             let gap = 6.0_f32;
-            let total_gaps = gap * 7.0;
+            let total_gaps = gap * 6.0;
             let wide_status = avail_w >= 860.0;
             let status_w = if wide_status { 104.0 } else { 76.0 };
             let score_w = 38.0;
             let canary_w = 84.0;
             let latency_w = 62.0;
-            let fixed = score_w + canary_w + status_w * 4.0 + latency_w + total_gaps;
+            let fixed = score_w + canary_w + status_w * 3.0 + latency_w + total_gaps;
             let strat_w = (avail_w - fixed).max(140.0);
             let table_w = fixed + strat_w;
             let row_h = 21.0_f32;
@@ -1881,9 +1912,6 @@ impl ZapretApp {
                     });
                     Self::draw_table_cell(ui, status_w, row_h, |ui| {
                         ui.label(RichText::new("TG").weak());
-                    });
-                    Self::draw_table_cell(ui, status_w, row_h, |ui| {
-                        ui.label(RichText::new("X").weak());
                     });
                     Self::draw_table_cell(ui, latency_w, row_h, |ui| {
                         ui.label(RichText::new("Отклик").weak());
@@ -1985,25 +2013,6 @@ impl ZapretApp {
                                     .on_hover_text(format!("{}: {}", m.status.label(), m.message));
                                 });
                                 Self::draw_table_cell(ui, status_w, row_h, |ui| match &r.telegram {
-                                    Some(m) => {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(status_label(m.status))
-                                                    .color(Self::status_badge_color(m.status)),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(format!(
-                                            "{}: {}",
-                                            m.status.label(),
-                                            m.message
-                                        ));
-                                    }
-                                    None => {
-                                        ui.label("—");
-                                    }
-                                });
-                                Self::draw_table_cell(ui, status_w, row_h, |ui| match &r.twitter {
                                     Some(m) => {
                                         ui.add(
                                             egui::Label::new(
@@ -3111,9 +3120,24 @@ impl ZapretApp {
                                     .small()
                                     .color(Color32::from_rgb(245, 158, 11)),
                             );
-                            ui.hyperlink_to("открыть релиз", &info.release_url);
                         }
+                        ui.hyperlink_to("Страница релиза", &info.release_url);
                     });
+                    let notes = info.release_notes.trim();
+                    if !notes.is_empty() {
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new("Что нового")
+                            .id_salt(format!("{combo_id}_notes"))
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                render_release_notes(
+                                    ui,
+                                    notes,
+                                    &info.latest_tag,
+                                    &format!("{combo_id}_notes_scroll"),
+                                );
+                            });
+                    }
                 }
             } else if let Some(err) = &self.update_error {
                 ui.add_space(4.0);
@@ -3211,7 +3235,12 @@ impl ZapretApp {
                             .id_salt(format!("{combo_id}_notes"))
                             .default_open(false)
                             .show(ui, |ui| {
-                                ui.add(egui::Label::new(RichText::new(notes).small()).wrap());
+                                render_release_notes(
+                                    ui,
+                                    notes,
+                                    &info.latest_tag,
+                                    &format!("{combo_id}_notes_scroll"),
+                                );
                             });
                     }
                 } else {
@@ -3422,6 +3451,338 @@ fn ensure_daemon_started() {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MdSpan {
+    Plain(String),
+    Bold(String),
+    Code(String),
+    Link { label: String, url: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MdBlock {
+    Heading { level: u8, text: String },
+    Paragraph(Vec<MdSpan>),
+    Bullet(Vec<MdSpan>),
+    Quote(Vec<Vec<MdSpan>>),
+    Separator,
+}
+
+fn is_safe_http_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+fn parse_inline_md(input: &str) -> Vec<MdSpan> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+
+    let flush_plain = |buf: &mut String, out: &mut Vec<MdSpan>| {
+        if !buf.is_empty() {
+            out.push(MdSpan::Plain(std::mem::take(buf)));
+        }
+    };
+
+    while i < chars.len() {
+        // Inline code: `...`
+        if chars[i] == '`' {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '`') {
+                let end = i + 1 + rel_end;
+                flush_plain(&mut buf, &mut out);
+                let code: String = chars[i + 1..end].iter().collect();
+                out.push(MdSpan::Code(code));
+                i = end + 1;
+                continue;
+            }
+        }
+        // Bold: **...**
+        if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            let start = i + 2;
+            let mut j = start;
+            let mut found = None;
+            while j + 1 < chars.len() {
+                if chars[j] == '*' && chars[j + 1] == '*' {
+                    found = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = found {
+                if end > start {
+                    flush_plain(&mut buf, &mut out);
+                    let text: String = chars[start..end].iter().collect();
+                    out.push(MdSpan::Bold(text));
+                    i = end + 2;
+                    continue;
+                }
+            }
+        }
+        // Link: [label](url)
+        if chars[i] == '[' {
+            if let Some(rel_mid) = chars[i + 1..].iter().position(|&c| c == ']') {
+                let mid = i + 1 + rel_mid;
+                if mid + 1 < chars.len() && chars[mid + 1] == '(' {
+                    if let Some(rel_end) = chars[mid + 2..].iter().position(|&c| c == ')') {
+                        let end = mid + 2 + rel_end;
+                        let label: String = chars[i + 1..mid].iter().collect();
+                        let url: String = chars[mid + 2..end].iter().collect();
+                        let url_trim = url.trim();
+                        if !label.is_empty() && is_safe_http_url(url_trim) {
+                            flush_plain(&mut buf, &mut out);
+                            out.push(MdSpan::Link {
+                                label,
+                                url: url_trim.to_string(),
+                            });
+                            i = end + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        buf.push(chars[i]);
+        i += 1;
+    }
+    flush_plain(&mut buf, &mut out);
+    out
+}
+
+fn parse_release_notes(notes: &str, latest_tag: &str) -> Vec<MdBlock> {
+    let mut blocks: Vec<MdBlock> = Vec::new();
+    let mut quote_lines: Vec<Vec<MdSpan>> = Vec::new();
+    let mut skipped_title = false;
+    let tag_lower = latest_tag.trim().to_ascii_lowercase();
+
+    let flush_quote = |quote_lines: &mut Vec<Vec<MdSpan>>, blocks: &mut Vec<MdBlock>| {
+        if !quote_lines.is_empty() {
+            blocks.push(MdBlock::Quote(std::mem::take(quote_lines)));
+        }
+    };
+
+    for raw in notes.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            flush_quote(&mut quote_lines, &mut blocks);
+            continue;
+        }
+        // Horizontal rule: --- / *** / ___
+        if line.len() >= 3
+            && (line.chars().all(|c| c == '-')
+                || line.chars().all(|c| c == '*')
+                || line.chars().all(|c| c == '_'))
+        {
+            flush_quote(&mut quote_lines, &mut blocks);
+            blocks.push(MdBlock::Separator);
+            continue;
+        }
+        // Blockquote: > ...
+        if let Some(rest) = line.strip_prefix('>') {
+            let content = rest.trim_start();
+            if !content.is_empty() {
+                quote_lines.push(parse_inline_md(content));
+            }
+            continue;
+        }
+        flush_quote(&mut quote_lines, &mut blocks);
+
+        // Headings: # / ## / ###
+        let hashes = line.chars().take_while(|&c| c == '#').count();
+        if (1..=6).contains(&hashes) {
+            let after = &line[hashes..];
+            if after.starts_with(' ') || after.starts_with('\t') {
+                let text = after.trim().to_string();
+                if hashes == 1
+                    && !skipped_title
+                    && blocks.is_empty()
+                    && !tag_lower.is_empty()
+                    && text.to_ascii_lowercase().contains(&tag_lower)
+                {
+                    skipped_title = true;
+                    continue;
+                }
+                blocks.push(MdBlock::Heading {
+                    level: hashes as u8,
+                    text,
+                });
+                continue;
+            }
+        }
+        // Bullet list: - / *
+        if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            blocks.push(MdBlock::Bullet(parse_inline_md(rest.trim())));
+            continue;
+        }
+        blocks.push(MdBlock::Paragraph(parse_inline_md(line)));
+    }
+    flush_quote(&mut quote_lines, &mut blocks);
+    blocks
+}
+
+fn spans_to_layout_job(spans: &[MdSpan], base_size: f32, base_color: Color32) -> egui::text::LayoutJob {
+    use egui::text::{LayoutJob, TextFormat};
+    let mut job = LayoutJob::default();
+    let plain_fmt = TextFormat {
+        font_id: egui::FontId::new(base_size, FontFamily::Proportional),
+        color: base_color,
+        ..Default::default()
+    };
+    let bold_fmt = TextFormat {
+        font_id: egui::FontId::new(base_size, FontFamily::Proportional),
+        color: Color32::from_rgb(241, 245, 249),
+        ..Default::default()
+    };
+    let code_fmt = TextFormat {
+        font_id: egui::FontId::new((base_size - 0.5).max(10.5), FontFamily::Monospace),
+        color: Color32::from_rgb(186, 230, 253),
+        background: Color32::from_rgb(36, 45, 61),
+        ..Default::default()
+    };
+    let link_fmt = TextFormat {
+        font_id: egui::FontId::new(base_size, FontFamily::Proportional),
+        color: Color32::from_rgb(96, 165, 250),
+        ..Default::default()
+    };
+
+    for span in spans {
+        match span {
+            MdSpan::Plain(t) => job.append(t, 0.0, plain_fmt.clone()),
+            MdSpan::Bold(t) => job.append(t, 0.0, bold_fmt.clone()),
+            MdSpan::Code(t) => {
+                job.append(" ", 0.0, code_fmt.clone());
+                job.append(t, 0.0, code_fmt.clone());
+                job.append(" ", 0.0, code_fmt.clone());
+            }
+            MdSpan::Link { label, .. } => job.append(label, 0.0, link_fmt.clone()),
+        }
+    }
+    job
+}
+
+fn render_md_spans(ui: &mut egui::Ui, spans: &[MdSpan], base_size: f32, base_color: Color32) {
+    let has_links = spans.iter().any(|s| matches!(s, MdSpan::Link { .. }));
+    if !has_links {
+        let job = spans_to_layout_job(spans, base_size, base_color);
+        ui.add(egui::Label::new(job).wrap());
+        return;
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let mut chunk: Vec<MdSpan> = Vec::new();
+        for span in spans {
+            if let MdSpan::Link { label, url } = span {
+                if !chunk.is_empty() {
+                    let job = spans_to_layout_job(&chunk, base_size, base_color);
+                    ui.add(egui::Label::new(job).wrap());
+                    chunk.clear();
+                }
+                ui.hyperlink_to(
+                    RichText::new(label)
+                        .size(base_size)
+                        .color(Color32::from_rgb(96, 165, 250)),
+                    url,
+                );
+            } else {
+                chunk.push(span.clone());
+            }
+        }
+        if !chunk.is_empty() {
+            let job = spans_to_layout_job(&chunk, base_size, base_color);
+            ui.add(egui::Label::new(job).wrap());
+        }
+    });
+}
+
+fn render_release_notes(ui: &mut egui::Ui, notes: &str, latest_tag: &str, scroll_salt: &str) {
+    let blocks = parse_release_notes(notes, latest_tag);
+    if blocks.is_empty() {
+        return;
+    }
+    let inner_w = (ui.available_width() - 22.0).max(160.0);
+    egui::Frame::NONE
+        .fill(Color32::from_rgb(18, 22, 30))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(44, 52, 68)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            egui::ScrollArea::vertical()
+                .id_salt(scroll_salt)
+                .max_height(280.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let body_color = Color32::from_rgb(203, 213, 225);
+                    let muted_color = Color32::from_rgb(148, 163, 184);
+                    let mut first = true;
+                    for block in &blocks {
+                        match block {
+                            MdBlock::Heading { level, text } => {
+                                if !first {
+                                    ui.add_space(6.0);
+                                }
+                                let size = match level {
+                                    1 => 14.0,
+                                    2 => 13.0,
+                                    _ => 12.2,
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(text)
+                                            .size(size)
+                                            .strong()
+                                            .color(Color32::from_rgb(241, 245, 249)),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(2.0);
+                            }
+                            MdBlock::Paragraph(spans) => {
+                                render_md_spans(ui, spans, 12.2, body_color);
+                                ui.add_space(3.0);
+                            }
+                            MdBlock::Bullet(spans) => {
+                                ui.horizontal_top(|ui| {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("•")
+                                            .size(12.5)
+                                            .color(Color32::from_rgb(96, 165, 250)),
+                                    );
+                                    ui.vertical(|ui| {
+                                        render_md_spans(ui, spans, 12.2, body_color);
+                                    });
+                                });
+                                ui.add_space(2.0);
+                            }
+                            MdBlock::Quote(lines) => {
+                                ui.add_space(2.0);
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgb(24, 30, 42))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 70, 94)))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(egui::Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width((ui.available_width() - 4.0).max(120.0));
+                                        for qline in lines {
+                                            render_md_spans(ui, qline, 11.6, muted_color);
+                                        }
+                                    });
+                                ui.add_space(2.0);
+                            }
+                            MdBlock::Separator => {
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                            }
+                        }
+                        first = false;
+                    }
+                });
+        });
+}
+
 fn main() -> eframe::Result<()> {
     let Some(_guard) = SingleInstanceMutex::try_acquire(r"Local\ZapretLiteGuiMutex") else {
         return Ok(());
@@ -3449,4 +3810,53 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(ZapretApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_release_notes_strips_markdown_and_extracts_links() {
+        let md = "\
+# zapret-lite v1.9.0-beta.2-lite
+
+Вторая бета-версия: добавлена проверка `YouTubeThrottle`.
+
+## Что нового
+
+- В таблице появилась строка `YouTube GGC (googlevideo)`.
+- Запустите **от имени администратора**.
+
+---
+
+> **AI-Assisted / Vibe-Coded Project**
+> Ссылки: [zapret2-gui](https://github.com/mqclass/zapret2-gui) · [zapret2](https://github.com/bol-van/zapret2)
+";
+        let blocks = parse_release_notes(md, "v1.9.0-beta.2-lite");
+        // Duplicate H1 matching latest_tag is skipped
+        assert!(matches!(blocks[0], MdBlock::Paragraph(_)));
+        assert!(blocks
+            .iter()
+            .any(|b| matches!(b, MdBlock::Heading { level: 2, text } if text == "Что нового")));
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Separator)));
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|b| matches!(b, MdBlock::Bullet(_)))
+                .count(),
+            2
+        );
+        let quote = blocks.iter().find_map(|b| match b {
+            MdBlock::Quote(lines) => Some(lines),
+            _ => None,
+        });
+        let quote = quote.expect("quote block expected");
+        assert_eq!(quote.len(), 2);
+        assert!(quote[1].iter().any(|s| matches!(
+            s,
+            MdSpan::Link { label, url }
+                if label == "zapret2-gui" && url == "https://github.com/mqclass/zapret2-gui"
+        )));
+    }
 }
