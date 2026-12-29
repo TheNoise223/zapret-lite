@@ -11,9 +11,38 @@ use std::time::{Duration, Instant};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PIPE_NAME: &str = r"\\.\pipe\zapret-lite-svc";
 const MB_OK: u32 = 0x0000_0000;
+const MB_YESNO: u32 = 0x0000_0004;
 const MB_ICONERROR: u32 = 0x0000_0010;
+const MB_ICONQUESTION: u32 = 0x0000_0020;
+const MB_TOPMOST: u32 = 0x0004_0000;
+const IDYES: i32 = 6;
+const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+const ZAPRET_PROCESSES: &[&str] = &[
+    "zapret-lite.exe",
+    "zapret-lite-svc.exe",
+    "winws.exe",
+    "winws2.exe",
+];
 
+#[repr(C)]
+struct PROCESSENTRY32W {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_process_id: u32,
+    th32_default_heap_id: usize,
+    th32_module_id: u32,
+    cnt_threads: u32,
+    th32_parent_process_id: u32,
+    pc_pri_class_base: i32,
+    dw_flags: u32,
+    sz_exe_file: [u16; 260],
+}
+
+#[cfg(not(test))]
 static PAYLOAD: &[u8] = include_bytes!("../payload.tar.gz");
+#[cfg(test)]
+static PAYLOAD: &[u8] = &[];
 
 const PRESERVED_REL_PATHS: &[&str] = &[
     r"configs\settings.json",
@@ -30,6 +59,14 @@ extern "system" {
     fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, utype: u32) -> i32;
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+    fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut PROCESSENTRY32W) -> i32;
+    fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut PROCESSENTRY32W) -> i32;
+    fn CloseHandle(h_object: *mut c_void) -> i32;
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -40,6 +77,60 @@ fn show_error(msg: &str) {
     unsafe {
         let _ = MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONERROR);
     }
+}
+
+fn confirm_close_zapret() -> bool {
+    let text = wide("Для установки обновления нужно закрыть zapret, закрывать zapret с завершением всех служб?");
+    let caption = wide("zapret-lite — установка обновления");
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_TOPMOST,
+        ) == IDYES
+    }
+}
+
+fn matches_zapret_process(name: &str) -> bool {
+    ZAPRET_PROCESSES.iter().any(|p| p.eq_ignore_ascii_case(name))
+}
+
+fn running_zapret_processes() -> Vec<String> {
+    let mut found = Vec::new();
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return found;
+    }
+    let mut entry = PROCESSENTRY32W {
+        dw_size: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        cnt_usage: 0,
+        th32_process_id: 0,
+        th32_default_heap_id: 0,
+        th32_module_id: 0,
+        cnt_threads: 0,
+        th32_parent_process_id: 0,
+        pc_pri_class_base: 0,
+        dw_flags: 0,
+        sz_exe_file: [0; 260],
+    };
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+    while ok != 0 {
+        let len = entry
+            .sz_exe_file
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.sz_exe_file.len());
+        let exe = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
+        if matches_zapret_process(&exe) && !found.iter().any(|x: &String| x.eq_ignore_ascii_case(&exe)) {
+            found.push(exe);
+        }
+        ok = unsafe { Process32NextW(snap, &mut entry) };
+    }
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    found
 }
 
 fn system32(name: &str) -> PathBuf {
@@ -99,28 +190,53 @@ fn pipe_exchange(req: &str) -> Option<String> {
     Some(line)
 }
 
-/// Shuts down an existing daemon ONLY if it is running from `target_dir`.
-fn stop_existing_if_matching(target_dir: &Path) {
-    let Some(status) = pipe_exchange(r#"{"cmd":"status"}"#) else {
-        return;
-    };
-    let escaped = target_dir
-        .to_string_lossy()
-        .replace('\\', "\\\\")
-        .to_lowercase();
-    let needle = format!("\"app_root\":\"{escaped}\"");
-    if !status.to_lowercase().contains(&needle) {
-        return;
+/// Prompts user if any zapret process is running, then stops daemon, GUI, engines, and drivers.
+/// Returns `Ok(false)` when user declines closing zapret.
+fn prompt_and_stop_running_zapret() -> Result<bool, String> {
+    let pipe_alive = OpenOptions::new().read(true).write(true).open(PIPE_NAME).is_ok();
+    let procs = running_zapret_processes();
+    if !pipe_alive && procs.is_empty() {
+        return Ok(true);
     }
-    let _ = pipe_exchange(r#"{"cmd":"shutdown"}"#);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if OpenOptions::new().read(true).write(true).open(PIPE_NAME).is_err() {
-            break;
+    if !confirm_close_zapret() {
+        return Ok(false);
+    }
+
+    if pipe_alive {
+        let _ = pipe_exchange(r#"{"cmd":"shutdown"}"#);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if OpenOptions::new().read(true).write(true).open(PIPE_NAME).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
         }
-        std::thread::sleep(Duration::from_millis(120));
     }
-    std::thread::sleep(Duration::from_millis(350));
+
+    let taskkill = system32("taskkill.exe");
+    for exe in ZAPRET_PROCESSES {
+        let _ = Command::new(&taskkill)
+            .args(["/F", "/T", "/IM", exe])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    stop_windivert_drivers();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let left = running_zapret_processes();
+        if left.is_empty() {
+            std::thread::sleep(Duration::from_millis(250));
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "Не удалось завершить процессы: {}. Закройте их вручную и повторите установку.",
+                left.join(", ")
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
 }
 
 fn is_preserved_user_file(rel: &Path) -> bool {
@@ -245,6 +361,9 @@ fn create_start_menu_shortcut(target_dir: &Path) -> Result<(), String> {
 
 fn run() -> Result<(), String> {
     let opts = parse_args()?;
+    if !prompt_and_stop_running_zapret()? {
+        return Ok(());
+    }
     let tmp_base = std::env::temp_dir().join(format!("zapret_lite_setup_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_base);
     fs::create_dir_all(&tmp_base).map_err(|e| format!("mkdir temp: {e}"))?;
@@ -273,7 +392,6 @@ fn run() -> Result<(), String> {
             ));
         }
 
-        stop_existing_if_matching(&opts.target_dir);
         stop_windivert_drivers();
         fs::create_dir_all(&opts.target_dir)
             .map_err(|e| format!("Не удалось создать {}: {e}", opts.target_dir.display()))?;
@@ -302,5 +420,28 @@ fn main() {
     if let Err(err) = run() {
         show_error(&err);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_entry_layout_matches_windows_abi() {
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(std::mem::size_of::<PROCESSENTRY32W>(), 568);
+        #[cfg(target_arch = "x86")]
+        assert_eq!(std::mem::size_of::<PROCESSENTRY32W>(), 556);
+    }
+
+    #[test]
+    fn matches_only_zapret_runtime_processes() {
+        assert!(matches_zapret_process("zapret-lite.exe"));
+        assert!(matches_zapret_process("ZAPRET-LITE-SVC.EXE"));
+        assert!(matches_zapret_process("winws.exe"));
+        assert!(matches_zapret_process("Winws2.exe"));
+        assert!(!matches_zapret_process("zapret-lite-setup.exe"));
+        assert!(!matches_zapret_process("explorer.exe"));
     }
 }

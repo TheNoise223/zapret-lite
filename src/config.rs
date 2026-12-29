@@ -7,6 +7,29 @@ fn default_true() -> bool {
     true
 }
 
+fn default_legacy_ui_mode() -> UiMode {
+    UiMode::Advanced
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiMode {
+    #[default]
+    Simple,
+    Advanced,
+}
+
+impl UiMode {
+    pub const ALL: [Self; 2] = [Self::Simple, Self::Advanced];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Simple => "Простой",
+            Self::Advanced => "Расширенный",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SplitTunnelMode {
@@ -201,6 +224,8 @@ pub struct Settings {
     pub spotify_rpc_enabled: bool,
     pub spotify_rpc_client_id: String,
     pub update_channel: UpdateChannel,
+    #[serde(default = "default_legacy_ui_mode")]
+    pub ui_mode: UiMode,
     #[serde(default = "default_home_layout")]
     pub home_layout: Vec<HomeBlockConfig>,
 }
@@ -225,6 +250,7 @@ impl Default for Settings {
             spotify_rpc_enabled: false,
             spotify_rpc_client_id: String::new(),
             update_channel: UpdateChannel::Stable,
+            ui_mode: UiMode::Simple,
             home_layout: default_home_layout(),
         }
     }
@@ -493,5 +519,28 @@ mod tests {
             vec!["spotify.exe", r"c:\games\steam.exe"]
         );
         assert!(def.engine_affecting_diff(&app_split));
+    }
+
+    #[test]
+    fn ui_mode_defaults_simple_for_fresh_and_advanced_for_legacy() {
+        let fresh = Settings::default();
+        assert_eq!(fresh.ui_mode, UiMode::Simple);
+
+        let missing_file_dir =
+            std::env::temp_dir().join(format!("zapret_lite_fresh_ui_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&missing_file_dir);
+        assert_eq!(load_settings(&missing_file_dir).ui_mode, UiMode::Simple);
+
+        let legacy_json = r#"{"strategy_id": "flowseal-alt"}"#;
+        let legacy: Settings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.ui_mode, UiMode::Advanced);
+
+        let mut switched = legacy.clone();
+        switched.ui_mode = UiMode::Simple;
+        assert!(!legacy.engine_affecting_diff(&switched));
+
+        let roundtrip_json = serde_json::to_string(&switched).unwrap();
+        let roundtrip: Settings = serde_json::from_str(&roundtrip_json).unwrap();
+        assert_eq!(roundtrip.ui_mode, UiMode::Simple);
     }
 }

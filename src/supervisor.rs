@@ -193,6 +193,10 @@ impl Supervisor {
     }
 
     /// Lightweight snapshot for the tray icon and context menu (no subprocess spawns).
+    pub fn is_simple_ui(&self) -> bool {
+        self.inner.lock().unwrap().settings.ui_mode == crate::config::UiMode::Simple
+    }
+
     pub fn tray_snapshot(&self) -> (bool, bool, bool, String, String) {
         let mut g = self.inner.lock().unwrap();
         Self::refresh_exit_locked(&mut g);
@@ -296,6 +300,7 @@ impl Supervisor {
             auto_tune_current: g.auto_tune_current.clone(),
             app_root: self.root.to_string_lossy().to_string(),
             strategies_count,
+            daemon_version: crate::updater::CURRENT_VERSION.to_string(),
         }
     }
 
@@ -315,6 +320,18 @@ impl Supervisor {
             std::thread::sleep(Duration::from_millis(350));
         }
 
+        match lists::ensure_user_lists(&self.root) {
+            Ok(created) if !created.is_empty() => {
+                self.log(format!(
+                    "Созданы отсутствующие списки: {}",
+                    created.join(", ")
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                self.log(format!("Предупреждение: не удалось создать списки: {e}"));
+            }
+        }
         if let Err(e) = exclusions::sync_preset_files(&self.root, &settings) {
             self.log(format!("Предупреждение: не удалось записать пресеты исключений: {e}"));
         }
@@ -765,10 +782,14 @@ impl Supervisor {
                     "Автоподбор применил стратегию:"
                 };
                 self.log(format!("{prefix} {id} ({score}/{max_score}, ср. {avg} мс)"));
-                self.emit_notification(
-                    "zapret-lite",
-                    &format!("Выбрана стратегия {id} ({score}/{max_score}, ср. {avg} мс)"),
-                );
+                let is_simple = self.inner.lock().unwrap().settings.ui_mode
+                    == crate::config::UiMode::Simple;
+                let note = if is_simple {
+                    "Подобран лучший рабочий вариант.".to_string()
+                } else {
+                    format!("Выбрана стратегия {id} ({score}/{max_score}, ср. {avg} мс)")
+                };
+                self.emit_notification("zapret-lite", &note);
                 Some(id)
             }
         } else {
@@ -959,7 +980,22 @@ impl Supervisor {
                 );
                 sup.inner.lock().unwrap().watchdog_status = warn.clone();
                 sup.log(format!("Watchdog: {warn}"));
-                sup.emit_notification("zapret-lite", &format!("Watchdog обнаружил сбой: YT={}, DC={}. Запущен автоподбор.", yt.status.label(), dc.status.label()));
+                let is_simple = sup.inner.lock().unwrap().settings.ui_mode
+                    == crate::config::UiMode::Simple;
+                let note = if is_simple {
+                    format!(
+                        "Обнаружен сбой: YouTube — {}, Discord — {}. Подбираем рабочий вариант.",
+                        yt.status.simple_label(),
+                        dc.status.simple_label()
+                    )
+                } else {
+                    format!(
+                        "Watchdog обнаружил сбой: YT={}, DC={}. Запущен автоподбор.",
+                        yt.status.label(),
+                        dc.status.label()
+                    )
+                };
+                sup.emit_notification("zapret-lite", &note);
                 if let Ok((_, applied)) = sup.run_auto_tune(None) {
                     let after = match applied {
                         Some(id) => format!("Переключено на {id} ({})", local_hms()),
