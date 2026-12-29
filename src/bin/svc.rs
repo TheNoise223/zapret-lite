@@ -51,6 +51,7 @@ fn load_res_icon(hinstance: HINSTANCE, id: usize) -> Option<isize> {
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_BALLOON: u32 = WM_APP + 2;
 const WM_REFRESH_TRAY: u32 = WM_APP + 3;
+const WM_SETTINGCHANGE: u32 = 0x001A;
 
 const ID_OPEN: usize = 1001;
 const ID_TOGGLE: usize = 1002;
@@ -65,7 +66,50 @@ struct TrayState {
     icon_running: Option<isize>,
     icon_stopped: Option<isize>,
     icon_degraded: Option<isize>,
+    icon_running_light: Option<isize>,
+    icon_stopped_light: Option<isize>,
+    icon_degraded_light: Option<isize>,
     menu_strategy_ids: Mutex<Vec<String>>,
+}
+
+/// Reads Windows taskbar/shell theme (`SystemUsesLightTheme`: 1 = light, 0 = dark).
+fn read_system_uses_light_theme() -> bool {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    const HKEY_CURRENT_USER: isize = -2147483647;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    const ERROR_SUCCESS: i32 = 0;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    let subkey = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let val_name = to_wide_null("SystemUsesLightTheme");
+    let mut val: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let st = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            val_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut val as *mut u32).cast::<c_void>(),
+            &mut size,
+        )
+    };
+    st == ERROR_SUCCESS && val != 0
 }
 
 fn to_hicon(raw: Option<isize>) -> HICON {
@@ -87,10 +131,21 @@ fn copy_wide_buf<const N: usize>(dst: &mut [u16; N], text: &str) {
 
 fn current_tray_icon_and_tip(ts: &TrayState) -> (HICON, String) {
     let (running, degraded, auto_tune_running, strategy_id, engine) = ts.sup.tray_snapshot();
+    let light = read_system_uses_light_theme();
     let icon = to_hicon(if !running {
-        ts.icon_stopped
+        if light {
+            ts.icon_stopped_light.or(ts.icon_stopped)
+        } else {
+            ts.icon_stopped
+        }
     } else if degraded || auto_tune_running {
-        ts.icon_degraded
+        if light {
+            ts.icon_degraded_light.or(ts.icon_degraded)
+        } else {
+            ts.icon_degraded
+        }
+    } else if light {
+        ts.icon_running_light.or(ts.icon_running)
     } else {
         ts.icon_running
     });
@@ -358,17 +413,27 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             }
             LRESULT(0)
         }
+        WM_SETTINGCHANGE => {
+            if let Some(ts) = STATE.get() {
+                add_or_modify_tray(ts, false);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_DESTROY => {
             if let Some(ts) = STATE.get() {
                 unsafe {
-                    if let Some(ic) = ts.icon_running {
-                        let _ = DestroyIcon(HICON(ic as *mut _));
-                    }
-                    if let Some(ic) = ts.icon_stopped {
-                        let _ = DestroyIcon(HICON(ic as *mut _));
-                    }
-                    if let Some(ic) = ts.icon_degraded {
-                        let _ = DestroyIcon(HICON(ic as *mut _));
+                    for raw in [
+                        ts.icon_running,
+                        ts.icon_stopped,
+                        ts.icon_degraded,
+                        ts.icon_running_light,
+                        ts.icon_stopped_light,
+                        ts.icon_degraded_light,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        let _ = DestroyIcon(HICON(raw as *mut _));
                     }
                 }
             }
@@ -703,6 +768,9 @@ fn main() {
         icon_running: load_res_icon(hinstance, 2),
         icon_stopped: load_res_icon(hinstance, 3),
         icon_degraded: load_res_icon(hinstance, 4),
+        icon_running_light: load_res_icon(hinstance, 5),
+        icon_stopped_light: load_res_icon(hinstance, 6),
+        icon_degraded_light: load_res_icon(hinstance, 7),
         menu_strategy_ids: Mutex::new(Vec::new()),
     };
     let _ = STATE.set(tray_state);

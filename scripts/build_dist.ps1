@@ -27,7 +27,9 @@ New-Item -ItemType Directory -Force -Path "$stageDir\bin\lists", "$stageDir\conf
 Copy-Item "$staticTarget\release\zapret-lite.exe" "$stageDir\" -Force
 Copy-Item "$staticTarget\release\zapret-lite-svc.exe" "$stageDir\" -Force
 Copy-Item "$root\app.ico" "$stageDir\" -Force
+Copy-Item "$root\app_light.ico" "$stageDir\" -Force
 Copy-Item "$root\app_icon.png" "$stageDir\" -Force
+Copy-Item "$root\app_icon_light.png" "$stageDir\" -Force
 
 $skipBinFiles = @(
     'winws2-split.exe',

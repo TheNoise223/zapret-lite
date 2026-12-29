@@ -16,7 +16,7 @@ use ui::overview::{render_overview, OverviewAction, OverviewCtx};
 use ui::settings::{render_settings, SettingsAction, SettingsCtx};
 use ui::state::{load_ui_state, save_ui_state, ThemeMode, UiState, MIN_HEIGHT, MIN_WIDTH};
 use ui::strategies::{render_strategies, StrategiesAction, StrategiesCtx, StrategyFilterCache};
-use ui::theme::{apply_palette, load_windows_fonts, status_dot, Palette};
+use ui::theme::{apply_palette, load_windows_fonts, status_dot, window_icon_for_palette, Palette};
 use ui::updates::UpdatesAction;
 use ui::worker::{spawn_worker, WorkerCmd, WorkerEvent};
 use ui::{ConfirmAction, Tab, ToastItem};
@@ -157,8 +157,14 @@ impl ZapretApp {
 
     fn set_theme_mode(&mut self, ctx: &egui::Context, mode: ThemeMode) {
         self.ui_state.theme_mode = mode;
+        let prev_dark = self.palette.is_dark;
         self.palette = Palette::for_mode(mode);
         apply_palette(ctx, self.palette);
+        if self.palette.is_dark != prev_dark {
+            if let Some(icon) = window_icon_for_palette(self.palette.is_dark) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(icon))));
+            }
+        }
         let _ = save_ui_state(&self.app_root, &self.ui_state);
     }
 
@@ -665,8 +671,16 @@ impl eframe::App for ZapretApp {
             if regained_focus && self.ui_state.theme_mode == ThemeMode::System {
                 let fresh = Palette::for_mode(ThemeMode::System);
                 if fresh != self.palette {
+                    let dark_changed = fresh.is_dark != self.palette.is_dark;
                     self.palette = fresh;
                     apply_palette(ctx, self.palette);
+                    if dark_changed {
+                        if let Some(icon) = window_icon_for_palette(self.palette.is_dark) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(
+                                std::sync::Arc::new(icon),
+                            )));
+                        }
+                    }
                 }
             }
         }
@@ -1046,7 +1060,8 @@ fn main() -> eframe::Result<()> {
     if let (Some(x), Some(y)) = (ui_state.x, ui_state.y) {
         viewport = viewport.with_position([x, y]);
     }
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../app_icon.png")) {
+    let initial_palette = Palette::for_mode(ui_state.theme_mode);
+    if let Some(icon) = window_icon_for_palette(initial_palette.is_dark) {
         viewport = viewport.with_icon(icon);
     }
 

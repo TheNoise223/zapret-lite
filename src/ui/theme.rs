@@ -166,6 +166,15 @@ fn fonts_dir() -> PathBuf {
         .join("Fonts")
 }
 
+pub fn window_icon_for_palette(is_dark: bool) -> Option<egui::IconData> {
+    let bytes: &[u8] = if is_dark {
+        include_bytes!("../../app_icon.png")
+    } else {
+        include_bytes!("../../app_icon_light.png")
+    };
+    eframe::icon_data::from_png_bytes(bytes).ok()
+}
+
 pub fn load_windows_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let dir = fonts_dir();
