@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32, CornerRadius, RichText};
 
 use zapret_lite::config::{default_home_layout, HomeBlockConfig, HomeBlockId, UpdateChannel};
 use zapret_lite::i18n::{is_en, tr};
@@ -105,42 +105,112 @@ pub fn status_badge_color(st: ProbeStatus, pal: Palette) -> Color32 {
     }
 }
 
-fn draw_probe_row(ui: &mut egui::Ui, m: &ProbeMetric, pal: Palette) {
-    ui.label(&m.target);
-    ui.colored_label(status_badge_color(m.status, pal), m.status.label());
-    ui.label(
-        m.latency_ms
-            .map(|ms| {
-                if is_en() {
-                    format!("{ms} ms")
-                } else {
-                    format!("{ms} мс")
-                }
-            })
-            .unwrap_or_else(|| "—".into()),
-    );
-    ui.add(egui::Label::new(RichText::new(&m.message).size(12.0)).wrap());
-    ui.end_row();
+fn draw_probe_row_band(
+    ui: &mut egui::Ui,
+    idx: usize,
+    inner_w: f32,
+    cols: [f32; 4],
+    target: &str,
+    status_text: &str,
+    status_color: Color32,
+    latency: &str,
+    details: &str,
+    details_color: Color32,
+    pal: Palette,
+) {
+    let row_bg = if idx % 2 == 0 {
+        pal.bg_card_subtle
+    } else {
+        Color32::TRANSPARENT
+    };
+    let row_h = 26.0;
+    egui::Frame::new()
+        .fill(row_bg)
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(10, 2))
+        .show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.allocate_ui_with_layout(
+                egui::vec2(inner_w, row_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(cols[0], row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(egui::Label::new(target).truncate())
+                                .on_hover_text(target);
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(cols[1], row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(status_text).color(status_color))
+                                    .truncate(),
+                            );
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(cols[2], row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(latency);
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(cols[3], row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(details).size(12.0).color(details_color),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(details);
+                        },
+                    );
+                },
+            );
+        });
 }
 
-fn draw_probe_skeleton_row(ui: &mut egui::Ui, target: &str, busy: bool, pal: Palette) {
-    ui.label(target);
-    if busy {
-        ui.colored_label(pal.warn, tr("Проверка...", "Checking..."));
-    } else {
-        ui.label(RichText::new(tr("Ожидание", "Pending")).color(pal.text_muted));
-    }
-    ui.label("—");
-    ui.label(
-        RichText::new(if busy {
-            tr("Запрос выполняется...", "Probing...")
-        } else {
-            tr("Нажмите «Проверить сейчас»", "Click \"Check now\"")
+fn format_probe_metric(m: &ProbeMetric, pal: Palette) -> (String, String, Color32, String, String) {
+    let latency = m
+        .latency_ms
+        .map(|ms| {
+            if is_en() {
+                format!("{ms} ms")
+            } else {
+                format!("{ms} мс")
+            }
         })
-        .size(12.0)
-        .color(pal.text_muted),
-    );
-    ui.end_row();
+        .unwrap_or_else(|| "—".into());
+    (
+        m.target.clone(),
+        m.status.label().to_string(),
+        status_badge_color(m.status, pal),
+        latency,
+        m.message.clone(),
+    )
+}
+
+fn format_probe_skeleton(target: &str, busy: bool, pal: Palette) -> (String, String, Color32, String, String) {
+    let (st_txt, st_col) = if busy {
+        (tr("Проверка...", "Checking...").to_string(), pal.warn)
+    } else {
+        (tr("Ожидание", "Pending").to_string(), pal.text_muted)
+    };
+    let details = if busy {
+        tr("Запрос выполняется...", "Probing...")
+    } else {
+        tr("Нажмите «Проверить сейчас»", "Click \"Check now\"")
+    };
+    (target.to_string(), st_txt, st_col, "—".into(), details.to_string())
 }
 
 pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> OverviewAction {
@@ -817,91 +887,102 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                         });
                     });
                     ui.add_space(6.0);
-                    egui::Grid::new("probe_grid")
-                        .num_columns(4)
-                        .striped(true)
-                        .spacing([14.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(tr("Сервис", "Service")).color(pal.text_muted));
-                            ui.label(RichText::new(tr("Статус", "Status")).color(pal.text_muted));
-                            ui.label(RichText::new(tr("Отклик", "Latency")).color(pal.text_muted));
-                            ui.label(RichText::new(tr("Подробности", "Details")).color(pal.text_muted));
-                            ui.end_row();
-                            if let Some(rep) = cx.probe {
-                                draw_probe_row(ui, &rep.youtube, pal);
-                                if let Some(gv) = &rep.googlevideo {
-                                    draw_probe_row(ui, gv, pal);
+                    let mut rows: Vec<(String, String, Color32, String, String, Color32)> = Vec::new();
+                    if let Some(rep) = cx.probe {
+                        let push_m = |rows: &mut Vec<_>, m: &ProbeMetric| {
+                            let (t, s, c, l, d) = format_probe_metric(m, pal);
+                            rows.push((t, s, c, l, d, pal.text_primary));
+                        };
+                        let push_sk = |rows: &mut Vec<_>, target: &str| {
+                            let (t, s, c, l, d) = format_probe_skeleton(target, cx.busy, pal);
+                            rows.push((t, s, c, l, d, pal.text_muted));
+                        };
+                        push_m(&mut rows, &rep.youtube);
+                        if let Some(gv) = &rep.googlevideo {
+                            push_m(&mut rows, gv);
+                        } else {
+                            push_sk(&mut rows, "YouTube GGC (googlevideo)");
+                        }
+                        push_m(&mut rows, &rep.discord);
+                        if !block.compact {
+                            push_m(&mut rows, &rep.discord_voice);
+                            push_m(&mut rows, &rep.telegram);
+                            push_m(&mut rows, &rep.cloudflare);
+                        }
+                        if let Some(m) = &rep.malw_link {
+                            push_m(&mut rows, m);
+                        } else {
+                            push_sk(&mut rows, "MALW.link (SmartHosts)");
+                        }
+                        if let Some(g) = &rep.geohide {
+                            push_m(&mut rows, g);
+                        } else {
+                            push_sk(&mut rows, "GeoHide (SmartHosts)");
+                        }
+                        if !block.compact {
+                            for c in &rep.canaries {
+                                let mut tagged = c.clone();
+                                tagged.target = if is_en() {
+                                    format!("Canary: {}", c.target)
                                 } else {
-                                    draw_probe_skeleton_row(
-                                        ui,
-                                        "YouTube GGC (googlevideo)",
-                                        cx.busy,
-                                        pal,
-                                    );
-                                }
-                                draw_probe_row(ui, &rep.discord, pal);
-                                if !block.compact {
-                                    draw_probe_row(ui, &rep.discord_voice, pal);
-                                    draw_probe_row(ui, &rep.telegram, pal);
-                                    draw_probe_row(ui, &rep.cloudflare, pal);
-                                }
-                                if let Some(m) = &rep.malw_link {
-                                    draw_probe_row(ui, m, pal);
-                                } else {
-                                    draw_probe_skeleton_row(
-                                        ui,
-                                        "MALW.link (SmartHosts)",
-                                        cx.busy,
-                                        pal,
-                                    );
-                                }
-                                if let Some(g) = &rep.geohide {
-                                    draw_probe_row(ui, g, pal);
-                                } else {
-                                    draw_probe_skeleton_row(
-                                        ui,
-                                        "GeoHide (SmartHosts)",
-                                        cx.busy,
-                                        pal,
-                                    );
-                                }
-                                if !block.compact {
-                                    for c in &rep.canaries {
-                                        let mut tagged = c.clone();
-                                        tagged.target = if is_en() {
-                                            format!("Canary: {}", c.target)
-                                        } else {
-                                            format!("Канарейка: {}", c.target)
-                                        };
-                                        draw_probe_row(ui, &tagged, pal);
-                                    }
-                                }
-                            } else {
-                                let targets: &[&str] = if block.compact {
-                                    &[
-                                        "YouTube (deep 48 KB)",
-                                        "YouTube GGC (googlevideo)",
-                                        "Discord Gateway",
-                                        "MALW.link (SmartHosts)",
-                                        "GeoHide (SmartHosts)",
-                                    ]
-                                } else {
-                                    &[
-                                        "YouTube (deep 48 KB)",
-                                        "YouTube GGC (googlevideo)",
-                                        "Discord Gateway",
-                                        "Discord Voice",
-                                        "Telegram Web",
-                                        "Cloudflare",
-                                        "MALW.link (SmartHosts)",
-                                        "GeoHide (SmartHosts)",
-                                    ]
+                                    format!("Канарейка: {}", c.target)
                                 };
-                                for target in targets {
-                                    draw_probe_skeleton_row(ui, target, cx.busy, pal);
-                                }
+                                push_m(&mut rows, &tagged);
                             }
-                        });
+                        }
+                    } else {
+                        let targets: &[&str] = if block.compact {
+                            &[
+                                "YouTube (deep 48 KB)",
+                                "YouTube GGC (googlevideo)",
+                                "Discord Gateway",
+                                "MALW.link (SmartHosts)",
+                                "GeoHide (SmartHosts)",
+                            ]
+                        } else {
+                            &[
+                                "YouTube (deep 48 KB)",
+                                "YouTube GGC (googlevideo)",
+                                "Discord Gateway",
+                                "Discord Voice",
+                                "Telegram Web",
+                                "Cloudflare",
+                                "MALW.link (SmartHosts)",
+                                "GeoHide (SmartHosts)",
+                            ]
+                        };
+                        for target in targets {
+                            let (t, s, c, l, d) = format_probe_skeleton(target, cx.busy, pal);
+                            rows.push((t, s, c, l, d, pal.text_muted));
+                        }
+                    }
+
+                    let table_w = ui.available_width().max(320.0);
+                    let inner_w = (table_w - 20.0).max(300.0);
+                    let c0 = 200.0_f32.min((inner_w * 0.34).max(120.0));
+                    let c1 = 104.0_f32.min((inner_w * 0.20).max(78.0));
+                    let c2 = 74.0_f32.min((inner_w * 0.14).max(52.0));
+                    let c3 = (inner_w - c0 - c1 - c2).max(90.0);
+                    let cols = [c0, c1, c2, c3];
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        draw_probe_row_band(
+                            ui,
+                            1,
+                            inner_w,
+                            cols,
+                            tr("Сервис", "Service"),
+                            tr("Статус", "Status"),
+                            pal.text_muted,
+                            tr("Отклик", "Latency"),
+                            tr("Подробности", "Details"),
+                            pal.text_muted,
+                            pal,
+                        );
+                        for (idx, (t, s, sc, l, d, dc)) in rows.iter().enumerate() {
+                            draw_probe_row_band(ui, idx, inner_w, cols, t, s, *sc, l, d, *dc, pal);
+                        }
+                    });
                 });
             }
             HomeBlockId::Updates => {

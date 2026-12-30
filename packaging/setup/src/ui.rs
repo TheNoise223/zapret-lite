@@ -8,7 +8,6 @@ use crate::{is_en, set_en, tr, wide, APP_VERSION, CATALOG_ADDONS};
 
 #[derive(Clone, Copy)]
 struct SetupPalette {
-    is_dark: bool,
     bg_canvas: u32,
     bg_card: u32,
     bg_card_hover: u32,
@@ -31,7 +30,6 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 }
 
 const DARK_PAL: SetupPalette = SetupPalette {
-    is_dark: true,
     bg_canvas: rgb(18, 20, 24),
     bg_card: rgb(26, 29, 35),
     bg_card_hover: rgb(32, 37, 45),
@@ -50,7 +48,6 @@ const DARK_PAL: SetupPalette = SetupPalette {
 };
 
 const LIGHT_PAL: SetupPalette = SetupPalette {
-    is_dark: false,
     bg_canvas: rgb(255, 255, 255),
     bg_card: rgb(238, 241, 245),
     bg_card_hover: rgb(228, 233, 240),
@@ -236,7 +233,6 @@ struct State {
     pal: SetupPalette,
     dpi: i32,
     layout: Layout,
-    hwnd: isize,
     edit_hwnd: isize,
     h_icon: isize,
     font_title: isize,
@@ -1279,7 +1275,6 @@ pub fn show_installer_dialog(
             pal,
             dpi,
             layout,
-            hwnd: hwnd as isize,
             edit_hwnd: edit_hwnd as isize,
             h_icon: wc.h_icon as isize,
             font_title,

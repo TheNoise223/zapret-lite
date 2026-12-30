@@ -469,46 +469,132 @@ pub fn render_settings(
             .wrap(),
         );
         ui.add_space(6.0);
-        egui::Grid::new("exclusion_presets_grid")
-            .num_columns(3)
-            .striped(true)
-            .spacing([16.0, 6.0])
-            .show(ui, |ui| {
-                ui.label(RichText::new(tr("Сервис", "Service")).color(pal.text_muted));
-                ui.label(RichText::new(tr("Мимо winws", "Bypass winws")).color(pal.text_muted));
-                ui.label(RichText::new(tr("Мимо SmartHosts", "Bypass SmartHosts")).color(pal.text_muted));
-                ui.end_row();
-                for preset in exclusions::all_presets() {
-                    let mut ov = exclusions::effective_override(cx.draft_settings, preset);
-                    ui.label(RichText::new(preset.display_name()).strong())
-                        .on_hover_text(if is_en() {
-                            format!(
-                                "{}\nDomains: {}",
-                                preset.display_description(),
-                                preset.domains.join(", ")
-                            )
-                        } else {
-                            format!(
-                                "{}\nДомены: {}",
-                                preset.display_description(),
-                                preset.domains.join(", ")
-                            )
-                        });
-                    let c1 = ui.checkbox(&mut ov.exclude_winws, "").changed();
-                    let c2 = ui.checkbox(&mut ov.exclude_smart_hosts, "").changed();
-                    if c1 || c2 {
-                        cx.draft_settings.exclusion_presets.insert(
-                            preset.id.to_string(),
-                            PresetOverride {
-                                exclude_winws: ov.exclude_winws,
-                                exclude_smart_hosts: ov.exclude_smart_hosts,
+        let table_w = ui.available_width().max(300.0);
+        let inner_w = (table_w - 20.0).max(280.0);
+        let c1 = 120.0_f32.min((inner_w * 0.25).max(88.0));
+        let c2 = 148.0_f32.min((inner_w * 0.30).max(105.0));
+        let c0 = (inner_w - c1 - c2).max(120.0);
+        let row_h = 26.0;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(10, 2))
+                .show(ui, |ui| {
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(inner_w, row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(c0, row_h),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(tr("Сервис", "Service")).color(pal.text_muted),
+                                    );
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(c1, row_h),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(tr("Мимо winws", "Bypass winws"))
+                                            .color(pal.text_muted),
+                                    );
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(c2, row_h),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(tr("Мимо SmartHosts", "Bypass SmartHosts"))
+                                            .color(pal.text_muted),
+                                    );
+                                },
+                            );
+                        },
+                    );
+                });
+            for (idx, preset) in exclusions::all_presets().iter().enumerate() {
+                let mut ov = exclusions::effective_override(cx.draft_settings, preset);
+                let row_bg = if idx % 2 == 0 {
+                    pal.bg_card_subtle
+                } else {
+                    egui::Color32::TRANSPARENT
+                };
+                egui::Frame::new()
+                    .fill(row_bg)
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(10, 2))
+                    .show(ui, |ui| {
+                        ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(inner_w, row_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(c0, row_h),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(preset.display_name()).strong(),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(if is_en() {
+                                            format!(
+                                                "{}\nDomains: {}",
+                                                preset.display_description(),
+                                                preset.domains.join(", ")
+                                            )
+                                        } else {
+                                            format!(
+                                                "{}\nДомены: {}",
+                                                preset.display_description(),
+                                                preset.domains.join(", ")
+                                            )
+                                        });
+                                    },
+                                );
+                                let mut c1_chg = false;
+                                let mut c2_chg = false;
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(c1, row_h),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        c1_chg = ui.checkbox(&mut ov.exclude_winws, "").changed();
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(c2, row_h),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        c2_chg =
+                                            ui.checkbox(&mut ov.exclude_smart_hosts, "").changed();
+                                    },
+                                );
+                                if c1_chg || c2_chg {
+                                    cx.draft_settings.exclusion_presets.insert(
+                                        preset.id.to_string(),
+                                        PresetOverride {
+                                            exclude_winws: ov.exclude_winws,
+                                            exclude_smart_hosts: ov.exclude_smart_hosts,
+                                        },
+                                    );
+                                    *cx.settings_dirty = true;
+                                }
                             },
                         );
-                        *cx.settings_dirty = true;
-                    }
-                    ui.end_row();
-                }
-            });
+                    });
+            }
+        });
     });
 
     ui.add_space(10.0);

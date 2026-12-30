@@ -152,6 +152,8 @@ pub fn render_logs(
                 .show(ui, |ui| {
                     let vp_h = (list_h - 14.0).max(60.0);
                     let vp_w = ui.available_width().max(120.0);
+                    // Must set item_spacing.y before show_rows so virtual height matches rendered rows.
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     egui::ScrollArea::both()
                         .id_salt("logs_virtual_scroll")
                         .max_width(vp_w)
@@ -159,7 +161,6 @@ pub fn render_logs(
                         .stick_to_bottom(true)
                         .auto_shrink([false, false])
                         .show_rows(ui, line_h, filtered.len(), |ui, range| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
                             for idx in range {
                                 let line = filtered[idx];
                                 ui.add(
