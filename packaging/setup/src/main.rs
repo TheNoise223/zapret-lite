@@ -382,7 +382,35 @@ fn create_start_menu_shortcut(target_dir: &Path) -> Result<(), String> {
         .join("Programs")
         .join("zapret-lite.lnk");
     let ps = system32(r"WindowsPowerShell\v1.0\powershell.exe");
-    let script = "$ws=New-Object -ComObject WScript.Shell; $sc=$ws.CreateShortcut($env:ZL_LNK); $sc.TargetPath=Join-Path $env:ZL_DIR 'zapret-lite.exe'; $sc.WorkingDirectory=$env:ZL_DIR; $sc.IconLocation=(Join-Path $env:ZL_DIR 'app.ico')+',0'; $sc.Description='zapret-lite'; $sc.Save()";
+    let script = concat!(
+        "$ws=New-Object -ComObject WScript.Shell; ",
+        "$dirFull=[IO.Path]::GetFullPath($env:ZL_DIR).TrimEnd('\\'); ",
+        "$targetExe=Join-Path $dirFull 'zapret-lite.exe'; ",
+        "$sc=$ws.CreateShortcut($env:ZL_LNK); ",
+        "$sc.TargetPath=$targetExe; ",
+        "$sc.WorkingDirectory=$dirFull; ",
+        "$sc.IconLocation=(Join-Path $dirFull 'app.ico')+',0'; ",
+        "$sc.Description='zapret-lite'; ",
+        "$sc.Save(); ",
+        // Remove duplicate per-user Start Menu shortcut that shadows ProgramData.
+        "$userMenuLnk=if($env:APPDATA){Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\zapret-lite.lnk'}else{$null}; ",
+        "if($userMenuLnk -and (Test-Path -LiteralPath $userMenuLnk) -and ($userMenuLnk -ine $env:ZL_LNK)){",
+        "$old=$ws.CreateShortcut($userMenuLnk).TargetPath; ",
+        "$fn=if($old){[IO.Path]::GetFileName($old)}else{''}; ",
+        "if($fn -ieq 'zapret-lite.exe' -or $fn -ieq 'zapret-lite-svc.exe'){Remove-Item -LiteralPath $userMenuLnk -Force -ErrorAction SilentlyContinue}",
+        "}; ",
+        // Remove stale Startup folder shortcuts pointing at a different install directory.
+        "foreach($r in @($env:APPDATA,$env:ProgramData)){",
+        "if(-not $r){continue}; ",
+        "$stLnk=Join-Path $r 'Microsoft\\Windows\\Start Menu\\Programs\\Startup\\zapret-lite.lnk'; ",
+        "if(Test-Path -LiteralPath $stLnk){",
+        "$old=$ws.CreateShortcut($stLnk).TargetPath; ",
+        "$fn=if($old){[IO.Path]::GetFileName($old)}else{''}; ",
+        "if($fn -ieq 'zapret-lite.exe' -or $fn -ieq 'zapret-lite-svc.exe'){",
+        "$oldDir=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($old)).TrimEnd('\\'); ",
+        "if($oldDir -ine $dirFull){Remove-Item -LiteralPath $stLnk -Force -ErrorAction SilentlyContinue}",
+        "}}}"
+    );
     let out = Command::new(ps)
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
         .env("ZL_DIR", target_dir)
