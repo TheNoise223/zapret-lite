@@ -46,7 +46,6 @@ pub enum OverviewAction {
     DismissWarning(String),
     DismissHostsWarnings(String),
     DismissProxyWarning(String),
-    RestoreWarnings,
     Start,
     Stop,
     Restart,
@@ -298,17 +297,6 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
     let proxy_dismissed = proxy_key
         .as_deref()
         .map_or(false, |k| cx.dismissed_proxy_server == Some(k));
-    let hidden_count = [
-        ("daemon_outdated", cx.daemon_outdated),
-        ("not_elevated", !st.elevated),
-        ("windivert_stopped", show_windivert_warn),
-        ("daemon_error", st.last_error.is_some()),
-    ]
-    .iter()
-    .filter(|(k, active)| *active && cx.hidden_warnings.contains(*k))
-    .count()
-        + usize::from(hosts_dismissed)
-        + usize::from(proxy_dismissed);
 
     if cx.daemon_outdated && !cx.hidden_warnings.contains("daemon_outdated") {
         let mut hide = false;
@@ -535,22 +523,6 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
             }
         });
         ui.add_space(8.0);
-    }
-
-    if hidden_count > 0 {
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let lbl = if is_en() {
-                    format!("Show hidden warnings ({hidden_count})")
-                } else {
-                    format!("Показать скрытые предупреждения ({hidden_count})")
-                };
-                if ui.small_button(lbl).clicked() {
-                    action = OverviewAction::RestoreWarnings;
-                }
-            });
-        });
-        ui.add_space(4.0);
     }
 
     // Iterate by index without cloning `home_layout` each frame.

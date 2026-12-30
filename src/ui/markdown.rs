@@ -326,6 +326,20 @@ pub fn render_release_notes_cached(
     scroll_salt: &str,
     p: Palette,
 ) {
+    render_release_notes_sized(ui, cache, notes, latest_tag, scroll_salt, p, 12.0, 260.0, true);
+}
+
+pub fn render_release_notes_sized(
+    ui: &mut egui::Ui,
+    cache: &mut MdCache,
+    notes: &str,
+    latest_tag: &str,
+    scroll_salt: &str,
+    p: Palette,
+    base_size: f32,
+    max_height: f32,
+    auto_shrink_h: bool,
+) {
     let trimmed = notes.trim();
     if trimmed.is_empty() {
         return;
@@ -338,24 +352,26 @@ pub fn render_release_notes_cached(
         .fill(p.bg_card_subtle)
         .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(10))
+        .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             let inner_w = ui.available_width();
             ui.set_max_width(inner_w);
             egui::ScrollArea::vertical()
                 .id_salt(scroll_salt)
-                .max_height(260.0)
-                .auto_shrink([false, true])
+                .max_height(max_height)
+                .auto_shrink([false, auto_shrink_h])
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
+                    let scroll_w = (ui.available_width() - 8.0).max(160.0);
+                    ui.set_max_width(scroll_w);
+                    ui.spacing_mut().item_spacing.y = if base_size >= 13.0 { 6.0 } else { 4.0 };
                     for block in blocks {
                         match block {
                             MdBlock::Heading { level, text } => {
                                 ui.add_space(if *level <= 2 { 4.0 } else { 2.0 });
                                 let size = match level {
-                                    1 => 14.0,
-                                    2 => 13.0,
-                                    _ => 12.0,
+                                    1 => base_size + 2.5,
+                                    2 => base_size + 1.5,
+                                    _ => base_size,
                                 };
                                 ui.label(
                                     RichText::new(text)
@@ -365,14 +381,17 @@ pub fn render_release_notes_cached(
                                 );
                             }
                             MdBlock::Paragraph(spans) => {
-                                render_md_spans(ui, spans, 12.0, p.text_primary, p);
+                                render_md_spans(ui, spans, base_size, p.text_primary, p);
                             }
                             MdBlock::Bullet(spans) => {
                                 ui.horizontal_top(|ui| {
                                     ui.add_space(4.0);
-                                    ui.label(RichText::new("•").size(12.0).color(p.text_muted));
+                                    ui.label(
+                                        RichText::new("•").size(base_size).color(p.text_muted),
+                                    );
                                     ui.vertical(|ui| {
-                                        render_md_spans(ui, spans, 12.0, p.text_primary, p);
+                                        ui.set_max_width(ui.available_width());
+                                        render_md_spans(ui, spans, base_size, p.text_primary, p);
                                     });
                                 });
                             }
@@ -381,11 +400,12 @@ pub fn render_release_notes_cached(
                                     ui.add_space(2.0);
                                     ui.label(
                                         RichText::new(format!("{index}."))
-                                            .size(12.0)
+                                            .size(base_size)
                                             .color(p.text_muted),
                                     );
                                     ui.vertical(|ui| {
-                                        render_md_spans(ui, spans, 12.0, p.text_primary, p);
+                                        ui.set_max_width(ui.available_width());
+                                        render_md_spans(ui, spans, base_size, p.text_primary, p);
                                     });
                                 });
                             }
@@ -394,9 +414,15 @@ pub fn render_release_notes_cached(
                                     .fill(p.bg_control)
                                     .stroke(Stroke::new(1.0_f32, p.border))
                                     .corner_radius(CornerRadius::same(4))
-                                    .inner_margin(egui::Margin::symmetric(8, 4))
+                                    .inner_margin(egui::Margin::symmetric(10, 6))
                                     .show(ui, |ui| {
-                                        render_md_spans(ui, spans, 11.5, p.text_muted, p);
+                                        render_md_spans(
+                                            ui,
+                                            spans,
+                                            (base_size - 0.5).max(11.5),
+                                            p.text_muted,
+                                            p,
+                                        );
                                     });
                             }
                             MdBlock::CodeBlock(code) => {
@@ -410,7 +436,7 @@ pub fn render_release_notes_cached(
                                             egui::Label::new(
                                                 RichText::new(code)
                                                     .monospace()
-                                                    .size(11.0)
+                                                    .size((base_size - 1.0).max(11.0))
                                                     .color(p.code_fg),
                                             )
                                             .wrap(),

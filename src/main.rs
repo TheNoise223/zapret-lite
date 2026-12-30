@@ -11,7 +11,7 @@ use eframe::egui::{self, CornerRadius, Key, RichText, Stroke, Vec2};
 
 use ui::lists::{render_lists, ListsAction};
 use ui::logs::{render_logs, LogsAction};
-use ui::markdown::{render_release_notes_cached, MdCache};
+use ui::markdown::{render_release_notes_sized, MdCache};
 use ui::overview::{render_overview, OverviewAction, OverviewCtx};
 use ui::settings::{render_settings, SettingsAction, SettingsCtx};
 use ui::simple::{
@@ -199,6 +199,37 @@ impl ZapretApp {
         self.update_checking = true;
         self.update_error = None;
         let _ = self.tx.send(WorkerCmd::CheckAppUpdate { silent, channel });
+    }
+
+    fn hidden_warnings_count(&self) -> usize {
+        let Some(st) = self.status.as_ref() else {
+            return 0;
+        };
+        let hosts_dismissed = !st.external_hosts_warnings.is_empty()
+            && self.ui_state.dismissed_hosts_warnings_key.as_deref()
+                == Some(ui::state::hosts_warnings_key(&st.external_hosts_warnings).as_str());
+        let proxy_dismissed = st.system_proxy_warning.as_deref().map_or(false, |pw| {
+            self.ui_state.dismissed_proxy_server.as_deref()
+                == Some(ui::state::proxy_warning_key(pw).as_str())
+        });
+        [
+            ("daemon_outdated", self.daemon_is_outdated()),
+            ("not_elevated", !st.elevated),
+            ("windivert_stopped", st.running && !st.windivert_running),
+            ("daemon_error", st.last_error.is_some()),
+        ]
+        .iter()
+        .filter(|(k, active)| *active && self.hidden_warnings.contains(*k))
+        .count()
+            + usize::from(hosts_dismissed)
+            + usize::from(proxy_dismissed)
+    }
+
+    fn restore_all_warnings(&mut self) {
+        self.hidden_warnings.clear();
+        self.ui_state.dismissed_hosts_warnings_key = None;
+        self.ui_state.dismissed_proxy_server = None;
+        let _ = save_ui_state(&self.app_root, &self.ui_state);
     }
 
     fn daemon_is_outdated(&self) -> bool {
@@ -740,7 +771,9 @@ impl ZapretApp {
         } else {
             format!("Что нового в {tag}")
         };
-        let win_w = (screen.width() - 48.0).clamp(320.0, 560.0);
+        let win_w = (screen.width() - 48.0).clamp(440.0, 720.0);
+        let win_h = (screen.height() - 96.0).clamp(360.0, 560.0);
+        let notes_h = (win_h - 118.0).max(200.0);
         egui::Window::new(title)
             .id(egui::Id::new("whats_new_modal"))
             .order(egui::Order::Foreground)
@@ -748,15 +781,19 @@ impl ZapretApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(win_w, 0.0))
+            .fixed_size(Vec2::new(win_w, win_h))
             .show(ctx, |ui| {
-                render_release_notes_cached(
+                ui.add_space(2.0);
+                render_release_notes_sized(
                     ui,
                     &mut self.md_cache,
                     &notes,
                     &tag,
                     "whats_new_modal_scroll",
                     pal,
+                    13.0,
+                    notes_h,
+                    false,
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -1155,9 +1192,6 @@ impl eframe::App for ZapretApp {
                                         SimpleOverviewAction::DismissWarning(key) => {
                                             self.hidden_warnings.insert(key);
                                         }
-                                        SimpleOverviewAction::RestoreWarnings => {
-                                            self.hidden_warnings.clear();
-                                        }
                                         SimpleOverviewAction::Start => {
                                             let _ = self.tx.send(WorkerCmd::Start);
                                         }
@@ -1234,12 +1268,6 @@ impl eframe::App for ZapretApp {
                                         }
                                         OverviewAction::DismissProxyWarning(server) => {
                                             self.ui_state.dismissed_proxy_server = Some(server);
-                                            let _ = save_ui_state(&self.app_root, &self.ui_state);
-                                        }
-                                        OverviewAction::RestoreWarnings => {
-                                            self.hidden_warnings.clear();
-                                            self.ui_state.dismissed_hosts_warnings_key = None;
-                                            self.ui_state.dismissed_proxy_server = None;
                                             let _ = save_ui_state(&self.app_root, &self.ui_state);
                                         }
                                         OverviewAction::Start => {
@@ -1373,6 +1401,7 @@ impl eframe::App for ZapretApp {
                                 }
                                 Tab::Settings if is_simple => {
                                     let update_channel = self.draft_settings.update_channel;
+                                    let hidden_warnings_count = self.hidden_warnings_count();
                                     let act = render_simple_settings(
                                         ui,
                                         SimpleSettingsCtx {
@@ -1388,6 +1417,7 @@ impl eframe::App for ZapretApp {
                                             update_checking: self.update_checking,
                                             update_error: self.update_error.as_deref(),
                                             md_cache: &mut self.md_cache,
+                                            hidden_warnings_count,
                                         },
                                         pal,
                                     );
@@ -1405,6 +1435,9 @@ impl eframe::App for ZapretApp {
                                         SimpleSettingsAction::RepairDriver => {
                                             let _ = self.tx.send(WorkerCmd::RepairDriver);
                                         }
+                                        SimpleSettingsAction::RestoreWarnings => {
+                                            self.restore_all_warnings();
+                                        }
                                         SimpleSettingsAction::CopyText(txt, toast) => {
                                             ctx.copy_text(txt);
                                             self.push_toast(toast, false);
@@ -1419,6 +1452,7 @@ impl eframe::App for ZapretApp {
                                 }
                                 Tab::Settings => {
                                     let update_channel = self.draft_settings.update_channel;
+                                    let hidden_warnings_count = self.hidden_warnings_count();
                                     let act = render_settings(
                                         ui,
                                         SettingsCtx {
@@ -1440,6 +1474,7 @@ impl eframe::App for ZapretApp {
                                             update_checking: self.update_checking,
                                             update_error: self.update_error.as_deref(),
                                             md_cache: &mut self.md_cache,
+                                            hidden_warnings_count,
                                         },
                                         pal,
                                     );
@@ -1472,6 +1507,9 @@ impl eframe::App for ZapretApp {
                                         }
                                         SettingsAction::RepairDriver => {
                                             let _ = self.tx.send(WorkerCmd::RepairDriver);
+                                        }
+                                        SettingsAction::RestoreWarnings => {
+                                            self.restore_all_warnings();
                                         }
                                         SettingsAction::RequestShutdownDaemon => {
                                             self.confirm = Some(ConfirmAction::ShutdownDaemon);

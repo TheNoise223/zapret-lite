@@ -31,6 +31,7 @@ pub struct SettingsCtx<'a> {
     pub update_checking: bool,
     pub update_error: Option<&'a str>,
     pub md_cache: &'a mut MdCache,
+    pub hidden_warnings_count: usize,
 }
 
 pub enum SettingsAction {
@@ -41,6 +42,7 @@ pub enum SettingsAction {
     OpenSmartHostsExclude,
     SetAutostart(bool),
     RepairDriver,
+    RestoreWarnings,
     RequestShutdownDaemon,
     CopyText(String, &'static str),
     UpdateAction(UpdatesAction),
@@ -172,28 +174,81 @@ pub fn render_special_settings_card(
             #[cfg(not(feature = "spotify-rpc"))]
             {
                 let _ = status;
+                let mut disabled_check = false;
+                ui.add_enabled(
+                    false,
+                    egui::Checkbox::new(
+                        &mut disabled_check,
+                        tr(
+                            "Музыка из Spotify в статусе Discord",
+                            "Show Spotify track in Discord status",
+                        ),
+                    ),
+                );
                 ui.add(
                     egui::Label::new(
                         RichText::new(tr(
-                            "Музыка из Spotify в статусе Discord — модуль не установлен (можно отметить при установке через zapret-lite-setup.exe).",
-                            "Spotify track in Discord status — add-on not installed (can be enabled in zapret-lite-setup.exe).",
+                            "Когда нужно: если хотите, чтобы друзья в Discord видели ваш текущий трек из Spotify без VPN (Windows SMTC → Discord IPC).",
+                            "When needed: if you want Discord friends to see your current Spotify track without a VPN (Windows SMTC → Discord IPC).",
                         ))
                         .small()
                         .color(pal.text_muted),
                     )
                     .wrap(),
                 );
+                if !simple {
+                    ui.add_space(4.0);
+                    let mut empty_id = String::new();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Discord Application ID:").color(pal.text_muted),
+                        );
+                        ui.add_enabled(
+                            false,
+                            egui::TextEdit::singleline(&mut empty_id)
+                                .hint_text(tr(
+                                    "недоступно — модуль не установлен",
+                                    "unavailable — add-on not installed",
+                                ))
+                                .desired_width(240.0),
+                        );
+                    });
+                }
                 ui.add(
                     egui::Label::new(
                         RichText::new(tr(
-                            "Когда нужно: если хотите показывать текущий трек из Spotify в Discord без VPN.",
-                            "When needed: if you want to display your current Spotify track in Discord without a VPN.",
+                            "Статус моста: функция не установлена (включите «Spotify RPC» при установке через zapret-lite-setup.exe).",
+                            "Bridge status: feature is not installed (enable \"Spotify RPC\" in zapret-lite-setup.exe).",
                         ))
-                        .small()
-                        .color(pal.text_muted),
+                        .size(12.0)
+                        .color(pal.warn),
                     )
                     .wrap(),
                 );
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new(
+                    RichText::new(tr(
+                        "Пошаговая инструкция по настройке (ссылки и схемы)",
+                        "Step-by-step setup guide (links & diagrams)",
+                    ))
+                    .size(12.5)
+                    .color(pal.text_muted),
+                )
+                .id_salt("spotify_rpc_guide")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(tr(
+                                "Инструкция появится после установки модуля Spotify RPC через zapret-lite-setup.exe.",
+                                "The setup guide becomes available after installing the Spotify RPC module via zapret-lite-setup.exe.",
+                            ))
+                            .small()
+                            .color(pal.text_muted),
+                        )
+                        .wrap(),
+                    );
+                });
             }
 
             ui.add_space(8.0);
@@ -765,6 +820,19 @@ pub fn render_settings(
                 .clicked()
             {
                 action = SettingsAction::RequestShutdownDaemon;
+            }
+            if cx.hidden_warnings_count > 0 {
+                let lbl = if is_en() {
+                    format!("Show hidden warnings ({})", cx.hidden_warnings_count)
+                } else {
+                    format!("Показать скрытые предупреждения ({})", cx.hidden_warnings_count)
+                };
+                if ui
+                    .add(egui::Button::new(lbl).min_size(egui::vec2(0.0, 26.0)))
+                    .clicked()
+                {
+                    action = SettingsAction::RestoreWarnings;
+                }
             }
         });
         if let Some(st) = cx.status {

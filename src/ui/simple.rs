@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32, CornerRadius, RichText};
 
 use zapret_lite::config::{Settings, UiMode, UpdateChannel};
 use zapret_lite::i18n::{is_en, tr, LangMode};
@@ -34,7 +34,6 @@ pub enum SimpleOverviewAction {
     RetryDaemon,
     CopyText(String, &'static str),
     DismissWarning(String),
-    RestoreWarnings,
     Start,
     Stop,
     AutoTuneFast,
@@ -122,18 +121,8 @@ pub fn render_simple_overview(
         return action;
     };
 
-    // Human-readable warnings (no jargon), each dismissable and restorable in one click.
+    // Human-readable warnings (no jargon), each dismissable (restorable from Settings).
     let show_windivert_warn = st.running && !st.windivert_running;
-    let active_warns: [(&str, bool); 4] = [
-        ("daemon_outdated", cx.daemon_outdated),
-        ("not_elevated", !st.elevated),
-        ("windivert_stopped", show_windivert_warn),
-        ("daemon_error", st.last_error.is_some()),
-    ];
-    let hidden_count = active_warns
-        .iter()
-        .filter(|(k, active)| *active && cx.hidden_warnings.contains(*k))
-        .count();
 
     if cx.daemon_outdated && !cx.hidden_warnings.contains("daemon_outdated") {
         let mut hide = false;
@@ -283,21 +272,6 @@ pub fn render_simple_overview(
         });
         ui.add_space(10.0);
     }
-    if hidden_count > 0 {
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let lbl = if is_en() {
-                    format!("Show hidden warnings ({hidden_count})")
-                } else {
-                    format!("Показать скрытые предупреждения ({hidden_count})")
-                };
-                if ui.small_button(lbl).clicked() {
-                    action = SimpleOverviewAction::RestoreWarnings;
-                }
-            });
-        });
-        ui.add_space(4.0);
-    }
 
     // Hero protection card
     card(ui, pal, |ui| {
@@ -412,52 +386,91 @@ pub fn render_simple_overview(
                 .strong(),
         );
         ui.add_space(6.0);
-        egui::Grid::new("simple_probe_grid")
-            .num_columns(2)
-            .striped(true)
-            .spacing([24.0, 6.0])
-            .show(ui, |ui| {
-                let regular_label = tr("Обычные сайты", "Regular sites");
-                if let Some(rep) = cx.probe {
-                    let (yt_st, yt_txt) = human_youtube(rep);
-                    let rows = [
-                        ("YouTube", yt_st, yt_txt),
-                        (
-                            "Discord",
-                            rep.discord.status,
-                            simple_probe_label(rep.discord.status),
-                        ),
-                        (
-                            "Telegram",
-                            rep.telegram.status,
-                            simple_probe_label(rep.telegram.status),
-                        ),
-                        (
-                            regular_label,
-                            rep.cloudflare.status,
-                            simple_probe_label(rep.cloudflare.status),
-                        ),
-                    ];
-                    for (name, st, label) in rows {
-                        ui.label(RichText::new(name).strong());
-                        ui.colored_label(simple_probe_color(st, pal), label);
-                        ui.end_row();
-                    }
+        let regular_label = tr("Обычные сайты", "Regular sites");
+        let display_rows: [(&str, Color32, &str); 4] = if let Some(rep) = cx.probe {
+            let (yt_st, yt_txt) = human_youtube(rep);
+            [
+                ("YouTube", simple_probe_color(yt_st, pal), yt_txt),
+                (
+                    "Discord",
+                    simple_probe_color(rep.discord.status, pal),
+                    simple_probe_label(rep.discord.status),
+                ),
+                (
+                    "Telegram",
+                    simple_probe_color(rep.telegram.status, pal),
+                    simple_probe_label(rep.telegram.status),
+                ),
+                (
+                    regular_label,
+                    simple_probe_color(rep.cloudflare.status, pal),
+                    simple_probe_label(rep.cloudflare.status),
+                ),
+            ]
+        } else {
+            let pending = if cx.busy {
+                tr("Проверка...", "Checking...")
+            } else {
+                tr("Нажмите «Проверить сайты»", "Click \"Check sites\"")
+            };
+            [
+                ("YouTube", pal.text_muted, pending),
+                ("Discord", pal.text_muted, pending),
+                ("Telegram", pal.text_muted, pending),
+                (regular_label, pal.text_muted, pending),
+            ]
+        };
+
+        let table_w = ui.available_width().max(240.0);
+        let inner_w = (table_w - 20.0).max(200.0);
+        let col1_w = 180.0_f32.min((inner_w * 0.45).max(110.0));
+        let col2_w = (inner_w - col1_w).max(100.0);
+        let row_h = 26.0;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (idx, (name, color, label)) in display_rows.iter().enumerate() {
+                let row_bg = if idx % 2 == 1 {
+                    pal.bg_card_subtle
                 } else {
-                    for name in ["YouTube", "Discord", "Telegram", regular_label] {
-                        ui.label(RichText::new(name).strong());
-                        ui.label(
-                            RichText::new(if cx.busy {
-                                tr("Проверка...", "Checking...")
-                            } else {
-                                tr("Нажмите «Проверить сайты»", "Click \"Check sites\"")
-                            })
-                            .color(pal.text_muted),
+                    Color32::TRANSPARENT
+                };
+                egui::Frame::new()
+                    .fill(row_bg)
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(10, 2))
+                    .show(ui, |ui| {
+                        ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(inner_w, row_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(col1_w, row_h),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(RichText::new(*name).strong());
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(col2_w, row_h),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(*label).color(*color),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(*label);
+                                    },
+                                );
+                            },
                         );
-                        ui.end_row();
-                    }
-                }
-            });
+                    });
+            }
+        });
     });
 
     ui.add_space(10.0);
@@ -498,6 +511,7 @@ pub struct SimpleSettingsCtx<'a> {
     pub update_checking: bool,
     pub update_error: Option<&'a str>,
     pub md_cache: &'a mut MdCache,
+    pub hidden_warnings_count: usize,
 }
 
 pub enum SimpleSettingsAction {
@@ -506,6 +520,7 @@ pub enum SimpleSettingsAction {
     LangChanged(LangMode),
     SetAutostart(bool),
     RepairDriver,
+    RestoreWarnings,
     CopyText(String, &'static str),
     SwitchToAdvanced,
     UpdateAction(UpdatesAction),
@@ -712,6 +727,19 @@ pub fn render_simple_settings(
                 .clicked()
             {
                 action = SimpleSettingsAction::SwitchToAdvanced;
+            }
+            if cx.hidden_warnings_count > 0 {
+                let lbl = if is_en() {
+                    format!("Show hidden warnings ({})", cx.hidden_warnings_count)
+                } else {
+                    format!("Показать скрытые предупреждения ({})", cx.hidden_warnings_count)
+                };
+                if ui
+                    .add(egui::Button::new(lbl).min_size(egui::vec2(0.0, 26.0)))
+                    .clicked()
+                {
+                    action = SimpleSettingsAction::RestoreWarnings;
+                }
             }
         });
         ui.add_space(6.0);
