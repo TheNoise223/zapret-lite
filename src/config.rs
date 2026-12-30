@@ -251,6 +251,8 @@ pub struct Settings {
     pub spotify_rpc_enabled: bool,
     pub spotify_rpc_client_id: String,
     pub update_channel: UpdateChannel,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     #[serde(default = "default_legacy_ui_mode")]
     pub ui_mode: UiMode,
     #[serde(default = "default_home_layout")]
@@ -277,6 +279,7 @@ impl Default for Settings {
             spotify_rpc_enabled: false,
             spotify_rpc_client_id: String::new(),
             update_channel: UpdateChannel::Stable,
+            auto_check_updates: true,
             ui_mode: UiMode::Simple,
             home_layout: default_home_layout(),
         }
@@ -574,5 +577,17 @@ mod tests {
         assert!(!legacy.engine_affecting_diff(&switched));
         let back = serde_json::from_str::<Settings>(&serde_json::to_string(&switched).unwrap()).unwrap();
         assert_eq!(back.ui_mode, UiMode::Simple);
+    }
+
+    #[test]
+    fn auto_check_updates_defaults_true_and_does_not_restart_engine() {
+        assert!(Settings::default().auto_check_updates);
+        let legacy = serde_json::from_str::<Settings>(r#"{"strategy_id":"flowseal-alt"}"#).unwrap();
+        assert!(legacy.auto_check_updates);
+        let mut disabled = legacy.clone();
+        disabled.auto_check_updates = false;
+        assert!(!legacy.engine_affecting_diff(&disabled));
+        let back = serde_json::from_str::<Settings>(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert!(!back.auto_check_updates);
     }
 }

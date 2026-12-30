@@ -219,43 +219,56 @@ fn spans_to_layout_job(
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let prop_font = FontId::proportional(base_size);
-    let mono_font = FontId::monospace((base_size - 0.5).max(10.5));
+    // Match proportional font metrics so inline code shares the exact baseline (consola has extra lineGap).
+    let code_fmt = egui::TextFormat {
+        font_id: prop_font.clone(),
+        color: p.code_fg,
+        background: p.code_bg,
+        ..Default::default()
+    };
+    let mut after_code = false;
     for span in spans {
+        let lead = if after_code { 1.5 } else { 0.0 };
         match span {
-            MdSpan::Plain(t) => job.append(
-                t,
-                0.0,
-                egui::TextFormat::simple(prop_font.clone(), base_color),
-            ),
-            MdSpan::Bold(t) => job.append(
-                t,
-                0.0,
-                egui::TextFormat {
-                    font_id: prop_font.clone(),
-                    color: p.text_primary,
-                    ..Default::default()
-                },
-            ),
-            MdSpan::Code(t) => job.append(
-                t,
-                0.0,
-                egui::TextFormat {
-                    font_id: mono_font.clone(),
-                    color: p.code_fg,
-                    background: p.code_bg,
-                    ..Default::default()
-                },
-            ),
-            MdSpan::Link { text, .. } => job.append(
-                text,
-                0.0,
-                egui::TextFormat {
-                    font_id: prop_font.clone(),
-                    color: p.hyperlink,
-                    underline: Stroke::new(1.0_f32, p.hyperlink),
-                    ..Default::default()
-                },
-            ),
+            MdSpan::Plain(t) => {
+                job.append(
+                    t,
+                    lead,
+                    egui::TextFormat::simple(prop_font.clone(), base_color),
+                );
+                after_code = false;
+            }
+            MdSpan::Bold(t) => {
+                job.append(
+                    t,
+                    lead,
+                    egui::TextFormat {
+                        font_id: prop_font.clone(),
+                        color: p.text_primary,
+                        ..Default::default()
+                    },
+                );
+                after_code = false;
+            }
+            MdSpan::Code(t) => {
+                job.append(" ", 1.5, code_fmt.clone());
+                job.append(t, 0.0, code_fmt.clone());
+                job.append(" ", 0.0, code_fmt.clone());
+                after_code = true;
+            }
+            MdSpan::Link { text, .. } => {
+                job.append(
+                    text,
+                    lead,
+                    egui::TextFormat {
+                        font_id: prop_font.clone(),
+                        color: p.hyperlink,
+                        underline: Stroke::new(1.0_f32, p.hyperlink),
+                        ..Default::default()
+                    },
+                );
+                after_code = false;
+            }
         }
     }
     job
@@ -291,9 +304,8 @@ fn render_md_spans(
                 }
                 MdSpan::Code(t) => {
                     ui.label(
-                        RichText::new(t)
-                            .monospace()
-                            .size((base_size - 0.5).max(10.5))
+                        RichText::new(format!(" {t} "))
+                            .size(base_size)
                             .background_color(p.code_bg)
                             .color(p.code_fg),
                     );

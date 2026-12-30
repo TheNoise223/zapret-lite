@@ -249,6 +249,36 @@ pub fn write_list(root: &Path, name: &str, content: &str) -> Result<usize, Strin
     Ok(count_entries(&final_text))
 }
 
+const DEFAULT_USER_LISTS: &[(&str, &str)] = &[
+    ("list-general-user.txt", "domain.example.abc\n"),
+    ("list-exclude-user.txt", "domain.example.abc\n"),
+    ("ipset-exclude-user.txt", "203.0.113.113/32\n"),
+    (
+        "smarthosts-exclude-user.txt",
+        "# Исключения доменов для SmartHosts (по одному на строку)\n",
+    ),
+    (
+        "list-auto.txt",
+        "# zapret-lite: автоматически обнаруженные домены\n# Строки можно добавлять и удалять вручную.\n",
+    ),
+];
+
+/// Creates missing user list files expected by `winws.exe`/`winws2.exe` without overwriting existing ones.
+pub fn ensure_user_lists(root: &Path) -> Result<Vec<&'static str>, String> {
+    let dir = lists_dir(root);
+    fs::create_dir_all(&dir).map_err(|e| format!("create lists dir: {e}"))?;
+    let mut created = Vec::new();
+    for &(name, default_content) in DEFAULT_USER_LISTS {
+        let path = dir.join(name);
+        if !path.exists() {
+            fs::write(&path, default_content.as_bytes())
+                .map_err(|e| format!("create {name}: {e}"))?;
+            created.push(name);
+        }
+    }
+    Ok(created)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,5 +351,37 @@ youtube.com
         assert!(!is_same_or_subdomain("notspotify.com", "spotify.com"));
         assert!(!is_same_or_subdomain("spotify.com.evil", "spotify.com"));
         assert!(domain_matches_excluded(".API.Spotify.COM.", "spotify.com"));
+    }
+
+    #[test]
+    fn ensure_user_lists_creates_missing_without_overwriting_existing() {
+        let root = std::env::temp_dir().join(format!(
+            "zapret_lite_ensure_lists_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        write_list(&root, "ipset-exclude-user.txt", "198.51.100.7/32").unwrap();
+        let created = ensure_user_lists(&root).unwrap();
+        assert_eq!(created.len(), 4);
+        assert!(!created.contains(&"ipset-exclude-user.txt"));
+        assert!(created.contains(&"list-general-user.txt"));
+        assert!(created.contains(&"list-exclude-user.txt"));
+        assert!(created.contains(&"smarthosts-exclude-user.txt"));
+        assert!(created.contains(&"list-auto.txt"));
+
+        assert_eq!(
+            read_list(&root, "ipset-exclude-user.txt").unwrap(),
+            "198.51.100.7/32\n"
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        let fresh = ensure_user_lists(&root).unwrap();
+        assert_eq!(fresh.len(), 5);
+        assert_eq!(
+            read_list(&root, "ipset-exclude-user.txt").unwrap(),
+            "203.0.113.113/32\n"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

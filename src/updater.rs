@@ -2,11 +2,134 @@ use crate::config::UpdateChannel;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub const CURRENT_RELEASE_NOTES_RU: &str = "\
+## Что нового в zapret-lite v1.9.0
+
+- **Простой режим для новичков:** новые установки открываются в упрощённом режиме с двумя вкладками (`Главное` и `Настройки`), крупной кнопкой включения и понятной проверкой YouTube, Discord и Telegram.
+- **Мгновенный переключатель «Простой» / «Расширенный»:** меняет интерфейс без перезапуска обхода; существующие настройки сохраняют `Расширенный` режим.
+- **Светлая, тёмная и системная темы + языки RU / EN:** переключение оформления и языка с адаптированными иконками окна и трея.
+- **Особые настройки:** в обоих режимах появился свёрнутый раздел для редких функций с пояснением, когда они нужны (`Spotify → Discord` и автозапоминание проблемных сайтов). Фильтрация по программам остаётся отдельной карточкой в расширенном режиме.
+- **Выбор дополнений и удобный установщик:** опциональный модуль `Spotify RPC` с проверкой SHA-256, выбор `YouTubeThrottle` и `SmartHosts`, двухэтапное закрытие запущенного `zapret` и автоматическая очистка дублирующих ярлыков.
+- **Управление предупреждениями и автообновлением:** предупреждения можно скрывать и возвращать, а автопроверку обновлений при запуске можно выключить (ручная проверка и установка работают всегда).
+- **Исправления YouTube и списков:** строгая проверка `youtube-bad-nodes.txt`, чтение `hosts` в `cp1251`, атомарная запись со сбросом DNS, автосоздание недостающих пользовательских списков и удаление `X` из проверок.
+
+---
+
+> **AI-Assisted / Vibe-Coded Project**
+> Основано на [mqclass/zapret2-gui](https://github.com/mqclass/zapret2-gui) и [bol-van/zapret2](https://github.com/bol-van/zapret2).
+";
+
+pub const CURRENT_RELEASE_NOTES_EN: &str = "\
+## What's new in zapret-lite v1.9.0
+
+- **Simple mode for beginners:** fresh installs start in a streamlined two-tab UI (`Home` and `Settings`) with a large toggle button and clear YouTube, Discord, and Telegram checks.
+- **Instant Simple / Advanced switcher:** changes the interface without restarting bypass; existing installs keep `Advanced` mode.
+- **Light, Dark, and System themes + RU / EN localization:** live switching with matching light/dark window and tray icons.
+- **Special settings:** both modes include a collapsed section for niche options explaining when they are needed (`Spotify → Discord` and auto-list learning). Per-app filtering remains its own card in Advanced mode.
+- **Optional add-ons and improved installer:** optional `Spotify RPC` add-on with SHA-256 verification, toggles for `YouTubeThrottle` and `SmartHosts`, two-step closing of running `zapret`, and automatic cleanup of duplicate shortcuts.
+- **Dismissable warnings & update check toggle:** hide and restore warnings easily, and disable automatic startup update checks (manual check and install stay available).
+- **YouTube & list fixes:** strict `youtube-bad-nodes.txt` validation, `cp1251` `hosts` decoding, atomic writes with DNS flush, auto-creation of missing user list files, and removal of `X` from probes.
+
+---
+
+> **AI-Assisted / Vibe-Coded Project**
+> Based on [mqclass/zapret2-gui](https://github.com/mqclass/zapret2-gui) and [bol-van/zapret2](https://github.com/bol-van/zapret2).
+";
+
+pub fn current_release_notes() -> &'static str {
+    if crate::i18n::is_en() {
+        CURRENT_RELEASE_NOTES_EN
+    } else {
+        CURRENT_RELEASE_NOTES_RU
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct WhatsNewState {
+    pub last_seen_version: String,
+    pub pending_tag: String,
+    pub pending_notes: String,
+    pub pending_url: String,
+}
+
+pub fn whats_new_state_path(root: &Path) -> PathBuf {
+    root.join("configs").join("whats_new_state.json")
+}
+
+pub fn load_whats_new_state(root: &Path) -> WhatsNewState {
+    fs::read_to_string(whats_new_state_path(root))
+        .ok()
+        .and_then(|s| serde_json::from_str::<WhatsNewState>(s.trim_start_matches('\u{FEFF}')).ok())
+        .unwrap_or_default()
+}
+
+fn write_whats_new_state(root: &Path, state: &WhatsNewState) {
+    let path = whats_new_state_path(root);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(state) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, format!("{json}\n")).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+}
+
+pub fn save_pending_whats_new(root: &Path, tag: &str, notes: &str, url: &str) {
+    let mut state = load_whats_new_state(root);
+    state.pending_tag = tag.trim().to_string();
+    state.pending_notes = notes.trim().to_string();
+    state.pending_url = url.trim().to_string();
+    write_whats_new_state(root, &state);
+}
+
+pub fn mark_whats_new_seen(root: &Path, current_version: &str) {
+    let state = WhatsNewState {
+        last_seen_version: current_version.trim().to_string(),
+        pending_tag: String::new(),
+        pending_notes: String::new(),
+        pending_url: String::new(),
+    };
+    write_whats_new_state(root, &state);
+}
+
+/// Returns `Some((tag, notes, release_url))` when the post-update changelog popup should open.
+pub fn resolve_whats_new(
+    state: &WhatsNewState,
+    launched_with_updated_flag: bool,
+    current_version: &str,
+) -> Option<(String, String, String)> {
+    let has_pending = !state.pending_notes.trim().is_empty();
+    let version_changed = !state.last_seen_version.trim().is_empty()
+        && state.last_seen_version.trim() != current_version;
+    if !launched_with_updated_flag && !has_pending && !version_changed {
+        return None;
+    }
+    let tag = if !state.pending_tag.trim().is_empty() {
+        state.pending_tag.trim().to_string()
+    } else {
+        format!("v{current_version}-lite")
+    };
+    let notes = if has_pending {
+        state.pending_notes.trim().to_string()
+    } else {
+        current_release_notes().to_string()
+    };
+    let url = if !state.pending_url.trim().is_empty() {
+        state.pending_url.trim().to_string()
+    } else {
+        format!("https://github.com/TheNoise223/zapret-lite/releases/tag/{tag}")
+    };
+    Some((tag, notes, url))
+}
 pub const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/TheNoise223/zapret-lite/releases/latest";
 pub const GITHUB_RELEASES_API: &str =
@@ -369,5 +492,31 @@ mod tests {
             "Expected zapret-lite-setup.exe asset in latest release, got {:?}",
             info.download_url
         );
+    }
+
+    #[test]
+    fn whats_new_triggers_on_update_and_skips_fresh_install() {
+        let dir = std::env::temp_dir().join(format!("zl_whats_new_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let fresh = load_whats_new_state(&dir);
+        assert!(resolve_whats_new(&fresh, false, "1.9.0").is_none());
+
+        let (tag, notes, url) = resolve_whats_new(&fresh, true, "1.9.0").unwrap();
+        assert_eq!(tag, "v1.9.0-lite");
+        assert!(notes.contains("zapret-lite v1.9.0"));
+        assert!(url.ends_with("/v1.9.0-lite"));
+
+        save_pending_whats_new(&dir, "v1.9.1-lite", "## Test notes", "https://example.com/r");
+        let pending = load_whats_new_state(&dir);
+        let (pt, pn, pu) = resolve_whats_new(&pending, false, "1.9.1").unwrap();
+        assert_eq!((pt.as_str(), pn.as_str(), pu.as_str()), ("v1.9.1-lite", "## Test notes", "https://example.com/r"));
+
+        mark_whats_new_seen(&dir, "1.9.1");
+        let seen = load_whats_new_state(&dir);
+        assert!(resolve_whats_new(&seen, false, "1.9.1").is_none());
+        assert!(resolve_whats_new(&seen, false, "1.9.2").is_some());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

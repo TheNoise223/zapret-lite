@@ -1,21 +1,27 @@
-use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
+use std::collections::BTreeSet;
+
+use eframe::egui::{self, Color32, RichText};
 
 use zapret_lite::config::{default_home_layout, HomeBlockConfig, HomeBlockId, UpdateChannel};
 use zapret_lite::i18n::{is_en, tr};
 use zapret_lite::ipc::StatusPayload;
 use zapret_lite::probes::{DiagnosticsReport, ProbeMetric, ProbeStatus};
 use zapret_lite::strategies::StrategyMeta;
-use zapret_lite::updater::UpdateInfo;
+use zapret_lite::updater::{UpdateInfo, CURRENT_VERSION};
 
 use super::markdown::MdCache;
 use super::state::{hosts_warnings_key, proxy_warning_key};
-use super::theme::{card, status_dot, status_pill_sized, toggle_button, warn_triangle, Palette};
+use super::theme::{
+    alert_frame, alert_row_with_hide, card, status_dot, status_pill_sized, toggle_button,
+    warn_triangle, Palette,
+};
 use super::updates::{render_updates_section, UpdatesAction, UpdatesViewInput};
 use super::Tab;
 
 pub struct OverviewCtx<'a> {
     pub status: Option<&'a StatusPayload>,
     pub daemon_error: Option<&'a str>,
+    pub daemon_outdated: bool,
     pub busy: bool,
     pub home_edit_mode: &'a mut bool,
     pub home_layout: &'a mut Vec<HomeBlockConfig>,
@@ -23,10 +29,12 @@ pub struct OverviewCtx<'a> {
     pub probe: Option<&'a DiagnosticsReport>,
     pub logs: &'a [String],
     pub update_channel: UpdateChannel,
+    pub auto_check_updates: bool,
     pub update_info: Option<&'a UpdateInfo>,
     pub update_checking: bool,
     pub update_error: Option<&'a str>,
     pub md_cache: &'a mut MdCache,
+    pub hidden_warnings: &'a BTreeSet<String>,
     pub dismissed_hosts_warnings_key: Option<&'a str>,
     pub dismissed_proxy_server: Option<&'a str>,
 }
@@ -35,8 +43,10 @@ pub enum OverviewAction {
     None,
     RetryDaemon,
     CopyText(String, &'static str),
+    DismissWarning(String),
     DismissHostsWarnings(String),
     DismissProxyWarning(String),
+    RestoreWarnings,
     Start,
     Stop,
     Restart,
@@ -274,22 +284,81 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
         ui.add_space(10.0);
     }
 
-    // Critical warnings banner
+    // Critical and advisory warnings (each dismissable, with one-click restore).
     let show_windivert_warn = st.running && !st.windivert_running;
-    let has_critical = !st.elevated || show_windivert_warn || st.last_error.is_some();
-    if has_critical {
-        let inner_w = (ui.available_width() - 22.0).max(120.0);
-        egui::Frame::new()
-            .fill(pal.err_bg)
-            .stroke(Stroke::new(1.0_f32, pal.err))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.set_min_width(inner_w);
-                ui.set_max_width(inner_w);
-                if !st.elevated {
-                    ui.horizontal_wrapped(|ui| {
-                        warn_triangle(ui, pal.err);
+    let hosts_key = if st.external_hosts_warnings.is_empty() {
+        None
+    } else {
+        Some(hosts_warnings_key(&st.external_hosts_warnings))
+    };
+    let hosts_dismissed = hosts_key
+        .as_deref()
+        .map_or(false, |k| cx.dismissed_hosts_warnings_key == Some(k));
+    let proxy_key = st.system_proxy_warning.as_deref().map(proxy_warning_key);
+    let proxy_dismissed = proxy_key
+        .as_deref()
+        .map_or(false, |k| cx.dismissed_proxy_server == Some(k));
+    let hidden_count = [
+        ("daemon_outdated", cx.daemon_outdated),
+        ("not_elevated", !st.elevated),
+        ("windivert_stopped", show_windivert_warn),
+        ("daemon_error", st.last_error.is_some()),
+    ]
+    .iter()
+    .filter(|(k, active)| *active && cx.hidden_warnings.contains(*k))
+    .count()
+        + usize::from(hosts_dismissed)
+        + usize::from(proxy_dismissed);
+
+    if cx.daemon_outdated && !cx.hidden_warnings.contains("daemon_outdated") {
+        let mut hide = false;
+        alert_frame(ui, pal.warn, pal.warn_bg, |ui| {
+            hide = alert_row_with_hide(
+                ui,
+                pal.warn,
+                tr("Скрыть это предупреждение", "Hide this warning"),
+                |ui| {
+                    let msg = if is_en() {
+                        let old_v = if st.daemon_version.is_empty() {
+                            "unknown/old"
+                        } else {
+                            st.daemon_version.as_str()
+                        };
+                        format!(
+                            "Running daemon ({old_v}) differs from GUI (v{CURRENT_VERSION}). Restart the daemon via tray or run the installer."
+                        )
+                    } else {
+                        let old_v = if st.daemon_version.is_empty() {
+                            "старая"
+                        } else {
+                            st.daemon_version.as_str()
+                        };
+                        format!(
+                            "Запущенная служба ({old_v}) отличается от окна (v{CURRENT_VERSION}). Перезапустите службу через трей или установщик."
+                        )
+                    };
+                    ui.add(egui::Label::new(RichText::new(msg).color(pal.warn)).wrap());
+                },
+            );
+        });
+        if hide {
+            action = OverviewAction::DismissWarning("daemon_outdated".into());
+        }
+        ui.add_space(8.0);
+    }
+
+    let visible_elevated = !st.elevated && !cx.hidden_warnings.contains("not_elevated");
+    let visible_windivert =
+        show_windivert_warn && !cx.hidden_warnings.contains("windivert_stopped");
+    let visible_error = st.last_error.is_some() && !cx.hidden_warnings.contains("daemon_error");
+    if visible_elevated || visible_windivert || visible_error {
+        alert_frame(ui, pal.err, pal.err_bg, |ui| {
+            if visible_elevated
+                && alert_row_with_hide(
+                    ui,
+                    pal.err,
+                    tr("Скрыть это предупреждение", "Hide this warning"),
+                    |ui| {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(tr(
@@ -300,188 +369,188 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                             )
                             .wrap(),
                         );
-                    });
-                }
-                if show_windivert_warn {
-                    ui.horizontal_wrapped(|ui| {
-                        warn_triangle(ui, pal.err);
-                        ui.label(
-                            RichText::new(tr(
-                                "Драйвер WinDivert не активен.",
-                                "WinDivert driver is not active.",
-                            ))
-                            .color(pal.err),
-                        );
-                        if ui
-                            .button(RichText::new(tr("Открыть настройки", "Open settings")).size(12.0))
-                            .clicked()
-                        {
-                            action = OverviewAction::OpenTab(Tab::Settings);
-                        }
-                    });
-                }
-                if let Some(err) = &st.last_error {
-                    ui.horizontal_wrapped(|ui| {
-                        warn_triangle(ui, pal.err);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(if is_en() {
-                                    format!("Daemon error: {err}")
-                                } else {
-                                    format!("Ошибка службы: {err}")
-                                })
+                    },
+                )
+            {
+                action = OverviewAction::DismissWarning("not_elevated".into());
+            }
+            if visible_windivert
+                && alert_row_with_hide(
+                    ui,
+                    pal.err,
+                    tr("Скрыть это предупреждение", "Hide this warning"),
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(tr(
+                                    "Драйвер WinDivert не активен.",
+                                    "WinDivert driver is not active.",
+                                ))
                                 .color(pal.err),
-                            )
-                            .wrap(),
-                        );
-                        if ui
-                            .button(RichText::new(tr("Копировать", "Copy")).size(12.0))
-                            .clicked()
-                        {
-                            action = OverviewAction::CopyText(
-                                err.clone(),
-                                tr("Ошибка скопирована", "Error copied"),
                             );
-                        }
-                    });
-                }
-            });
-        ui.add_space(8.0);
-    }
-
-    let hosts_key = if st.external_hosts_warnings.is_empty() {
-        None
-    } else {
-        Some(hosts_warnings_key(&st.external_hosts_warnings))
-    };
-    let show_hosts_warn = hosts_key
-        .as_deref()
-        .map_or(false, |k| cx.dismissed_hosts_warnings_key != Some(k));
-
-    if show_hosts_warn {
-        let key_to_dismiss = hosts_key.unwrap_or_default();
-        let inner_w = (ui.available_width() - 22.0).max(120.0);
-        egui::Frame::new()
-            .fill(pal.warn_bg)
-            .stroke(Stroke::new(1.0_f32, pal.warn))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.set_min_width(inner_w);
-                ui.set_max_width(inner_w);
-                ui.horizontal(|ui| {
-                    warn_triangle(ui, pal.warn);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button(RichText::new(tr("Игнорировать", "Ignore")).size(12.0))
-                            .on_hover_text(tr(
-                                "Скрыть предупреждение до изменения этих записей в hosts",
-                                "Hide this warning until these hosts entries change",
-                            ))
-                            .clicked()
-                        {
-                            action = OverviewAction::DismissHostsWarnings(key_to_dismiss.clone());
-                        }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            if ui
+                                .button(
+                                    RichText::new(tr("Открыть настройки", "Open settings"))
+                                        .size(12.0),
+                                )
+                                .clicked()
+                            {
+                                action = OverviewAction::OpenTab(Tab::Settings);
+                            }
+                        });
+                    },
+                )
+            {
+                action = OverviewAction::DismissWarning("windivert_stopped".into());
+            }
+            if let Some(err) = st.last_error.as_ref().filter(|_| visible_error) {
+                if alert_row_with_hide(
+                    ui,
+                    pal.err,
+                    tr("Скрыть это предупреждение", "Hide this warning"),
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(if is_en() {
-                                        format!(
-                                            "External hosts entries ({}) outside zapret-lite sections overlap with exclusion presets:",
-                                            st.external_hosts_warnings.len()
-                                        )
+                                        format!("Daemon error: {err}")
                                     } else {
-                                        format!(
-                                            "Внешние записи в файле hosts ({} шт.) вне секций zapret-lite — пересекаются с пресетами исключений:",
-                                            st.external_hosts_warnings.len()
-                                        )
+                                        format!("Ошибка службы: {err}")
                                     })
-                                    .color(pal.warn)
-                                    .strong(),
+                                    .color(pal.err),
                                 )
                                 .wrap(),
                             );
+                            if ui
+                                .button(RichText::new(tr("Копировать", "Copy")).size(12.0))
+                                .clicked()
+                            {
+                                action = OverviewAction::CopyText(
+                                    err.clone(),
+                                    tr("Ошибка скопирована", "Error copied"),
+                                );
+                            }
                         });
-                    });
-                });
-                let preview: Vec<&str> = st
-                    .external_hosts_warnings
-                    .iter()
-                    .take(5)
-                    .map(String::as_str)
-                    .collect();
-                let extra = st.external_hosts_warnings.len().saturating_sub(5);
-                let summary = if extra > 0 {
-                    if is_en() {
-                        format!("{} (+ {extra} more)", preview.join(", "))
-                    } else {
-                        format!("{} (+ ещё {extra})", preview.join(", "))
-                    }
-                } else {
-                    preview.join(", ")
-                };
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&summary)
-                                .monospace()
-                                .size(11.5)
-                                .color(pal.text_primary),
-                        )
-                        .wrap(),
-                    );
-                    if ui
-                        .button(RichText::new(tr("Копировать", "Copy")).size(12.0))
-                        .clicked()
-                    {
-                        action = OverviewAction::CopyText(
-                            st.external_hosts_warnings.join("\n"),
-                            tr("Список записей hosts скопирован", "Hosts entries copied"),
-                        );
-                    }
-                });
-            });
+                    },
+                ) {
+                    action = OverviewAction::DismissWarning("daemon_error".into());
+                }
+            }
+        });
         ui.add_space(8.0);
     }
 
-    if let Some(proxy_warn) = &st.system_proxy_warning {
-        let pkey = proxy_warning_key(proxy_warn);
-        if cx.dismissed_proxy_server != Some(pkey.as_str()) {
-            let inner_w = (ui.available_width() - 22.0).max(120.0);
-            egui::Frame::new()
-                .fill(pal.warn_bg)
-                .stroke(Stroke::new(1.0_f32, pal.warn))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    ui.set_min_width(inner_w);
-                    ui.set_max_width(inner_w);
-                    ui.horizontal(|ui| {
-                        warn_triangle(ui, pal.warn);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .button(RichText::new(tr("Игнорировать", "Ignore")).size(12.0))
-                                .on_hover_text(tr(
-                                    "Скрыть предупреждение для этого прокси-сервера",
-                                    "Hide this warning for this proxy server",
-                                ))
-                                .clicked()
-                            {
-                                action = OverviewAction::DismissProxyWarning(pkey.clone());
-                            }
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(proxy_warn).color(pal.warn).size(12.0),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                        });
-                    });
-                });
-            ui.add_space(8.0);
-        }
+    if let Some(key_to_dismiss) = hosts_key.filter(|_| !hosts_dismissed) {
+        alert_frame(ui, pal.warn, pal.warn_bg, |ui| {
+            if alert_row_with_hide(
+                ui,
+                pal.warn,
+                tr(
+                    "Скрыть предупреждение до изменения этих записей в hosts",
+                    "Hide this warning until these hosts entries change",
+                ),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(if is_en() {
+                                format!(
+                                    "External hosts entries ({}) outside zapret-lite sections overlap with exclusion presets:",
+                                    st.external_hosts_warnings.len()
+                                )
+                            } else {
+                                format!(
+                                    "Внешние записи в файле hosts ({} шт.) вне секций zapret-lite — пересекаются с пресетами исключений:",
+                                    st.external_hosts_warnings.len()
+                                )
+                            })
+                            .color(pal.warn)
+                            .strong(),
+                        )
+                        .wrap(),
+                    );
+                },
+            ) {
+                action = OverviewAction::DismissHostsWarnings(key_to_dismiss.clone());
+            }
+            let preview: Vec<&str> = st
+                .external_hosts_warnings
+                .iter()
+                .take(5)
+                .map(String::as_str)
+                .collect();
+            let extra = st.external_hosts_warnings.len().saturating_sub(5);
+            let summary = if extra > 0 {
+                if is_en() {
+                    format!("{} (+ {extra} more)", preview.join(", "))
+                } else {
+                    format!("{} (+ ещё {extra})", preview.join(", "))
+                }
+            } else {
+                preview.join(", ")
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&summary)
+                            .monospace()
+                            .size(11.5)
+                            .color(pal.text_primary),
+                    )
+                    .wrap(),
+                );
+                if ui
+                    .button(RichText::new(tr("Копировать", "Copy")).size(12.0))
+                    .clicked()
+                {
+                    action = OverviewAction::CopyText(
+                        st.external_hosts_warnings.join("\n"),
+                        tr("Список записей hosts скопирован", "Hosts entries copied"),
+                    );
+                }
+            });
+        });
+        ui.add_space(8.0);
+    }
+
+    if let (Some(proxy_warn), Some(pkey)) = (
+        st.system_proxy_warning.as_deref(),
+        proxy_key.filter(|_| !proxy_dismissed),
+    ) {
+        alert_frame(ui, pal.warn, pal.warn_bg, |ui| {
+            if alert_row_with_hide(
+                ui,
+                pal.warn,
+                tr(
+                    "Скрыть предупреждение для этого прокси-сервера",
+                    "Hide this warning for this proxy server",
+                ),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(proxy_warn).color(pal.warn).size(12.0))
+                            .wrap(),
+                    );
+                },
+            ) {
+                action = OverviewAction::DismissProxyWarning(pkey);
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    if hidden_count > 0 {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let lbl = if is_en() {
+                    format!("Show hidden warnings ({hidden_count})")
+                } else {
+                    format!("Показать скрытые предупреждения ({hidden_count})")
+                };
+                if ui.small_button(lbl).clicked() {
+                    action = OverviewAction::RestoreWarnings;
+                }
+            });
+        });
+        ui.add_space(4.0);
     }
 
     // Iterate by index without cloning `home_layout` each frame.
@@ -869,6 +938,7 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
                         ui,
                         UpdatesViewInput {
                             channel: cx.update_channel,
+                            auto_check_updates: cx.auto_check_updates,
                             update_info: cx.update_info,
                             checking: cx.update_checking,
                             error: cx.update_error,

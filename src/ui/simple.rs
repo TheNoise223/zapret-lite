@@ -1,32 +1,40 @@
-use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
+use std::collections::BTreeSet;
+
+use eframe::egui::{self, Color32, RichText};
 
 use zapret_lite::config::{Settings, UiMode, UpdateChannel};
 use zapret_lite::i18n::{is_en, tr, LangMode};
 use zapret_lite::ipc::StatusPayload;
 use zapret_lite::probes::{DiagnosticsReport, ProbeStatus};
-use zapret_lite::updater::UpdateInfo;
+use zapret_lite::updater::{UpdateInfo, CURRENT_VERSION};
 
 use super::markdown::MdCache;
+use super::settings::render_special_settings_card;
 use super::state::ThemeMode;
-use super::theme::{card, status_dot, warn_triangle, Palette};
+use super::theme::{alert_frame, alert_row_with_hide, card, status_dot, warn_triangle, Palette};
 use super::updates::{render_updates_section, UpdatesAction, UpdatesViewInput};
 
 pub struct SimpleOverviewCtx<'a> {
     pub status: Option<&'a StatusPayload>,
     pub daemon_error: Option<&'a str>,
+    pub daemon_outdated: bool,
     pub busy: bool,
     pub probe: Option<&'a DiagnosticsReport>,
     pub update_channel: UpdateChannel,
+    pub auto_check_updates: bool,
     pub update_info: Option<&'a UpdateInfo>,
     pub update_checking: bool,
     pub update_error: Option<&'a str>,
     pub md_cache: &'a mut MdCache,
+    pub hidden_warnings: &'a BTreeSet<String>,
 }
 
 pub enum SimpleOverviewAction {
     None,
     RetryDaemon,
     CopyText(String, &'static str),
+    DismissWarning(String),
+    RestoreWarnings,
     Start,
     Stop,
     AutoTuneFast,
@@ -114,21 +122,68 @@ pub fn render_simple_overview(
         return action;
     };
 
-    // Human-readable warnings (no jargon)
+    // Human-readable warnings (no jargon), each dismissable and restorable in one click.
     let show_windivert_warn = st.running && !st.windivert_running;
-    if !st.elevated || show_windivert_warn || st.last_error.is_some() {
-        let inner_w = (ui.available_width() - 22.0).max(120.0);
-        egui::Frame::new()
-            .fill(pal.err_bg)
-            .stroke(Stroke::new(1.0_f32, pal.err))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.set_min_width(inner_w);
-                ui.set_max_width(inner_w);
-                if !st.elevated {
-                    ui.horizontal_wrapped(|ui| {
-                        warn_triangle(ui, pal.err);
+    let active_warns: [(&str, bool); 4] = [
+        ("daemon_outdated", cx.daemon_outdated),
+        ("not_elevated", !st.elevated),
+        ("windivert_stopped", show_windivert_warn),
+        ("daemon_error", st.last_error.is_some()),
+    ];
+    let hidden_count = active_warns
+        .iter()
+        .filter(|(k, active)| *active && cx.hidden_warnings.contains(*k))
+        .count();
+
+    if cx.daemon_outdated && !cx.hidden_warnings.contains("daemon_outdated") {
+        let mut hide = false;
+        alert_frame(ui, pal.warn, pal.warn_bg, |ui| {
+            hide = alert_row_with_hide(
+                ui,
+                pal.warn,
+                tr("Скрыть это предупреждение", "Hide this warning"),
+                |ui| {
+                    let msg = if is_en() {
+                        let old_v = if st.daemon_version.is_empty() {
+                            "old"
+                        } else {
+                            st.daemon_version.as_str()
+                        };
+                        format!(
+                            "Background service ({old_v}) is older than this window (v{CURRENT_VERSION}). Restart it via the tray icon or run the installer."
+                        )
+                    } else {
+                        let old_v = if st.daemon_version.is_empty() {
+                            "старой версии"
+                        } else {
+                            st.daemon_version.as_str()
+                        };
+                        format!(
+                            "Фоновая часть ({old_v}) старее этого окна (v{CURRENT_VERSION}). Перезапустите её через значок у часов или установщик."
+                        )
+                    };
+                    ui.add(egui::Label::new(RichText::new(msg).color(pal.warn)).wrap());
+                },
+            );
+        });
+        if hide {
+            action = SimpleOverviewAction::DismissWarning("daemon_outdated".into());
+        }
+        ui.add_space(8.0);
+    }
+
+    let visible_elevated = !st.elevated && !cx.hidden_warnings.contains("not_elevated");
+    let visible_windivert =
+        show_windivert_warn && !cx.hidden_warnings.contains("windivert_stopped");
+    let visible_error = st.last_error.is_some() && !cx.hidden_warnings.contains("daemon_error");
+    if visible_elevated || visible_windivert || visible_error {
+        alert_frame(ui, pal.err, pal.err_bg, |ui| {
+            if visible_elevated
+                && alert_row_with_hide(
+                    ui,
+                    pal.err,
+                    tr("Скрыть это предупреждение", "Hide this warning"),
+                    |ui| {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(tr(
@@ -139,49 +194,109 @@ pub fn render_simple_overview(
                             )
                             .wrap(),
                         );
-                    });
+                    },
+                )
+            {
+                action = SimpleOverviewAction::DismissWarning("not_elevated".into());
+            }
+            if visible_windivert
+                && alert_row_with_hide(
+                    ui,
+                    pal.err,
+                    tr("Скрыть это предупреждение", "Hide this warning"),
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tr(
+                                        "Системный компонент для работы с сетью остановился.",
+                                        "The network driver component stopped.",
+                                    ))
+                                    .color(pal.err),
+                                )
+                                .wrap(),
+                            );
+                            if ui
+                                .button(RichText::new(tr("Исправить", "Repair")).size(12.0))
+                                .clicked()
+                            {
+                                action = SimpleOverviewAction::RepairDriver;
+                            }
+                        });
+                    },
+                )
+            {
+                action = SimpleOverviewAction::DismissWarning("windivert_stopped".into());
+            }
+            if let Some(err) = st.last_error.as_deref().filter(|_| visible_error) {
+                if alert_row_with_hide(
+                    ui,
+                    pal.err,
+                    tr("Скрыть это предупреждение", "Hide this warning"),
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tr(
+                                        "Во время работы произошла ошибка. Нажмите «Исправить» или перезапустите защиту.",
+                                        "An error occurred. Click Repair or restart protection.",
+                                    ))
+                                    .color(pal.err),
+                                )
+                                .wrap(),
+                            );
+                            if ui
+                                .button(RichText::new(tr("Исправить", "Repair")).size(12.0))
+                                .clicked()
+                            {
+                                action = SimpleOverviewAction::RepairDriver;
+                            }
+                        });
+                    },
+                ) {
+                    action = SimpleOverviewAction::DismissWarning("daemon_error".into());
                 }
-                if show_windivert_warn {
+                egui::CollapsingHeader::new(
+                    RichText::new(tr("Подробнее", "Details"))
+                        .size(11.5)
+                        .color(pal.text_muted),
+                )
+                .id_salt("simple_last_error_details")
+                .default_open(false)
+                .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        warn_triangle(ui, pal.err);
-                        ui.label(
-                            RichText::new(tr(
-                                "Системный компонент для работы с сетью остановился.",
-                                "The network driver component stopped.",
-                            ))
-                            .color(pal.err),
-                        );
-                        if ui
-                            .button(RichText::new(tr("Исправить", "Repair")).size(12.0))
-                            .clicked()
-                        {
-                            action = SimpleOverviewAction::RepairDriver;
-                        }
-                    });
-                }
-                if st.last_error.is_some() {
-                    ui.horizontal_wrapped(|ui| {
-                        warn_triangle(ui, pal.err);
                         ui.add(
-                            egui::Label::new(
-                                RichText::new(tr(
-                                    "Во время работы произошла ошибка. Нажмите «Исправить» или перезапустите защиту.",
-                                    "An error occurred. Click Repair or restart protection.",
-                                ))
-                                .color(pal.err),
-                            )
-                            .wrap(),
+                            egui::Label::new(RichText::new(err).monospace().size(11.5)).wrap(),
                         );
                         if ui
-                            .button(RichText::new(tr("Исправить", "Repair")).size(12.0))
+                            .button(RichText::new(tr("Копировать", "Copy")).size(11.5))
                             .clicked()
                         {
-                            action = SimpleOverviewAction::RepairDriver;
+                            action = SimpleOverviewAction::CopyText(
+                                err.to_string(),
+                                tr("Ошибка скопирована", "Error copied"),
+                            );
                         }
                     });
+                });
+            }
+        });
+        ui.add_space(10.0);
+    }
+    if hidden_count > 0 {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let lbl = if is_en() {
+                    format!("Show hidden warnings ({hidden_count})")
+                } else {
+                    format!("Показать скрытые предупреждения ({hidden_count})")
+                };
+                if ui.small_button(lbl).clicked() {
+                    action = SimpleOverviewAction::RestoreWarnings;
                 }
             });
-        ui.add_space(10.0);
+        });
+        ui.add_space(4.0);
     }
 
     // Hero protection card
@@ -351,6 +466,7 @@ pub fn render_simple_overview(
             ui,
             UpdatesViewInput {
                 channel: cx.update_channel,
+                auto_check_updates: cx.auto_check_updates,
                 update_info: cx.update_info,
                 checking: cx.update_checking,
                 error: cx.update_error,
@@ -371,6 +487,7 @@ pub fn render_simple_overview(
 
 pub struct SimpleSettingsCtx<'a> {
     pub status: Option<&'a StatusPayload>,
+    pub probe: Option<&'a DiagnosticsReport>,
     pub draft_settings: &'a mut Settings,
     pub settings_dirty: &'a mut bool,
     pub theme_mode: &'a mut ThemeMode,
@@ -389,8 +506,60 @@ pub enum SimpleSettingsAction {
     LangChanged(LangMode),
     SetAutostart(bool),
     RepairDriver,
+    CopyText(String, &'static str),
     SwitchToAdvanced,
     UpdateAction(UpdatesAction),
+}
+
+fn build_support_report(st: Option<&StatusPayload>, probe: Option<&DiagnosticsReport>) -> String {
+    let mut lines = vec![format!("zapret-lite v{CURRENT_VERSION}")];
+    if let Some(s) = st {
+        lines.push(format!(
+            "daemon={} running={} engine={} strategy={} mode={:?} elevated={} windivert={}",
+            if s.daemon_version.is_empty() {
+                "unknown"
+            } else {
+                &s.daemon_version
+            },
+            s.running,
+            s.engine,
+            s.strategy_id,
+            s.settings.split_tunnel_mode,
+            s.elevated,
+            s.windivert_running
+        ));
+        lines.push(format!(
+            "youtube_throttle={} ({}) smart_hosts={} ({})",
+            s.settings.youtube_throttle_enabled,
+            s.youtube_throttle_status,
+            s.settings.smart_hosts_enabled,
+            s.smart_hosts_status
+        ));
+        if let Some(err) = &s.last_error {
+            lines.push(format!("last_error={err}"));
+        }
+        if let Some(pw) = &s.system_proxy_warning {
+            lines.push(format!("proxy_warning={pw}"));
+        }
+    } else {
+        lines.push("daemon=disconnected".into());
+    }
+    if let Some(rep) = probe {
+        let gv = rep
+            .googlevideo
+            .as_ref()
+            .map(|m| m.status.label())
+            .unwrap_or("—");
+        lines.push(format!(
+            "probes: youtube={} googlevideo={} discord={} telegram={} cloudflare={}",
+            rep.youtube.status.label(),
+            gv,
+            rep.discord.status.label(),
+            rep.telegram.status.label(),
+            rep.cloudflare.status.label()
+        ));
+    }
+    lines.join("\n")
 }
 
 pub fn render_simple_settings(
@@ -530,6 +699,15 @@ pub fn render_simple_settings(
                 action = SimpleSettingsAction::RepairDriver;
             }
             if ui
+                .button(tr("Скопировать отчёт для помощи", "Copy support report"))
+                .clicked()
+            {
+                action = SimpleSettingsAction::CopyText(
+                    build_support_report(cx.status, cx.probe),
+                    tr("Отчёт скопирован", "Support report copied"),
+                );
+            }
+            if ui
                 .button(tr("Открыть расширенные настройки", "Open advanced settings"))
                 .clicked()
             {
@@ -558,11 +736,22 @@ pub fn render_simple_settings(
     });
 
     ui.add_space(10.0);
+    render_special_settings_card(
+        ui,
+        cx.status,
+        cx.draft_settings,
+        cx.settings_dirty,
+        true,
+        pal,
+    );
+
+    ui.add_space(10.0);
     card(ui, pal, |ui| {
         let up_act = render_updates_section(
             ui,
             UpdatesViewInput {
                 channel: cx.update_channel,
+                auto_check_updates: cx.draft_settings.auto_check_updates,
                 update_info: cx.update_info,
                 checking: cx.update_checking,
                 error: cx.update_error,

@@ -2,7 +2,7 @@
 
 mod ui;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use eframe::egui::{self, CornerRadius, Key, RichText, Stroke, Vec2};
 
 use ui::lists::{render_lists, ListsAction};
 use ui::logs::{render_logs, LogsAction};
-use ui::markdown::MdCache;
+use ui::markdown::{render_release_notes_cached, MdCache};
 use ui::overview::{render_overview, OverviewAction, OverviewCtx};
 use ui::settings::{render_settings, SettingsAction, SettingsCtx};
 use ui::simple::{
@@ -34,7 +34,10 @@ use zapret_lite::ipc::StatusPayload;
 use zapret_lite::lists::ListMeta;
 use zapret_lite::probes::{DiagnosticsReport, StrategyProbeResult};
 use zapret_lite::strategies::{builtin_strategies, StrategyMeta, StrategySource};
-use zapret_lite::updater::UpdateInfo;
+use zapret_lite::updater::{
+    load_whats_new_state, mark_whats_new_seen, resolve_whats_new, save_pending_whats_new,
+    UpdateInfo, CURRENT_VERSION,
+};
 use zapret_lite::win32::SingleInstanceMutex;
 
 struct ZapretApp {
@@ -68,6 +71,8 @@ struct ZapretApp {
     update_checking: bool,
     update_error: Option<String>,
     initial_update_checked: bool,
+    whats_new_popup: Option<(String, String, String)>,
+    hidden_warnings: BTreeSet<String>,
     md_cache: MdCache,
     home_edit_mode: bool,
     daemon_gone: bool,
@@ -91,6 +96,12 @@ impl ZapretApp {
 
         let (tx, rx) = spawn_worker(cc.egui_ctx.clone());
         let _ = tx.send(WorkerCmd::EnsureDaemonStarted);
+        let wn_state = load_whats_new_state(&app_root);
+        let launched_updated = std::env::args().any(|a| a == "--updated");
+        let whats_new_popup = resolve_whats_new(&wn_state, launched_updated, CURRENT_VERSION);
+        if whats_new_popup.is_none() && wn_state.last_seen_version.trim().is_empty() {
+            mark_whats_new_seen(&app_root, CURRENT_VERSION);
+        }
 
         Self {
             app_root,
@@ -123,6 +134,8 @@ impl ZapretApp {
             update_checking: false,
             update_error: None,
             initial_update_checked: false,
+            whats_new_popup,
+            hidden_warnings: BTreeSet::new(),
             md_cache: MdCache::default(),
             home_edit_mode: false,
             daemon_gone: false,
@@ -188,6 +201,12 @@ impl ZapretApp {
         let _ = self.tx.send(WorkerCmd::CheckAppUpdate { silent, channel });
     }
 
+    fn daemon_is_outdated(&self) -> bool {
+        self.status
+            .as_ref()
+            .map_or(false, |st| st.daemon_version != CURRENT_VERSION)
+    }
+
     fn set_ui_mode(&mut self, mode: UiMode) {
         if self.draft_settings.ui_mode == mode {
             return;
@@ -197,12 +216,35 @@ impl ZapretApp {
             self.tab = Tab::Overview;
         }
         self.sync_logs_polling();
+        if self.daemon_is_outdated() {
+            return;
+        }
         let mut updated = self
             .status
             .as_ref()
             .map(|s| s.settings.clone())
             .unwrap_or_else(|| self.draft_settings.clone());
         updated.ui_mode = mode;
+        let _ = self.tx.send(WorkerCmd::SaveSettings {
+            settings: updated,
+            quiet_toast: true,
+        });
+    }
+
+    fn set_auto_check_updates(&mut self, enabled: bool) {
+        if self.draft_settings.auto_check_updates == enabled {
+            return;
+        }
+        self.draft_settings.auto_check_updates = enabled;
+        if self.daemon_is_outdated() {
+            return;
+        }
+        let mut updated = self
+            .status
+            .as_ref()
+            .map(|s| s.settings.clone())
+            .unwrap_or_else(|| self.draft_settings.clone());
+        updated.auto_check_updates = enabled;
         let _ = self.tx.send(WorkerCmd::SaveSettings {
             settings: updated,
             quiet_toast: true,
@@ -237,6 +279,7 @@ impl ZapretApp {
         match act {
             UpdatesAction::None => {}
             UpdatesAction::ChannelChanged(ch) => self.set_update_channel(ch),
+            UpdatesAction::AutoCheckChanged(en) => self.set_auto_check_updates(en),
             UpdatesAction::CheckClicked(ch) => self.request_update_check(ch, false),
             UpdatesAction::InstallRequested { tag, url } => {
                 self.confirm = Some(ConfirmAction::InstallUpdate { tag, url });
@@ -310,6 +353,9 @@ impl ZapretApp {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.confirm.is_some() {
                 self.confirm = None;
+            } else if self.whats_new_popup.is_some() {
+                self.whats_new_popup = None;
+                mark_whats_new_seen(&self.app_root, CURRENT_VERSION);
             } else if self.home_edit_mode {
                 self.home_edit_mode = false;
             }
@@ -383,15 +429,25 @@ impl ZapretApp {
                 }
                 WorkerEvent::Status(st) => {
                     self.daemon_error = None;
+                    let outdated = st.daemon_version != CURRENT_VERSION;
                     if !self.settings_dirty {
+                        let prev_ui_mode = self.draft_settings.ui_mode;
+                        let prev_auto_check = self.draft_settings.auto_check_updates;
+                        let had_status = self.status.is_some();
                         self.draft_settings = st.settings.clone();
+                        if outdated && had_status {
+                            self.draft_settings.ui_mode = prev_ui_mode;
+                            self.draft_settings.auto_check_updates = prev_auto_check;
+                        }
                     }
                     if self.probe.is_none() {
                         self.probe = st.last_probe.clone();
                     }
                     if !self.initial_update_checked {
                         self.initial_update_checked = true;
-                        self.request_update_check(st.settings.update_channel, true);
+                        if self.draft_settings.auto_check_updates {
+                            self.request_update_check(self.draft_settings.update_channel, true);
+                        }
                     }
                     self.status = Some(st);
                     self.sync_logs_polling();
@@ -626,7 +682,17 @@ impl ZapretApp {
                                 ConfirmAction::ClearAutoList => {
                                     let _ = self.tx.send(WorkerCmd::ClearAutoList);
                                 }
-                                ConfirmAction::InstallUpdate { url, .. } => {
+                                ConfirmAction::InstallUpdate { tag, url } => {
+                                    if let Some(info) =
+                                        self.update_info.as_ref().filter(|i| i.latest_tag == tag)
+                                    {
+                                        save_pending_whats_new(
+                                            &self.app_root,
+                                            &tag,
+                                            &info.release_notes,
+                                            &info.release_url,
+                                        );
+                                    }
                                     let _ = self.tx.send(WorkerCmd::InstallAppUpdate(url));
                                 }
                                 ConfirmAction::SwitchListWhileDirty { target } => {
@@ -650,6 +716,73 @@ impl ZapretApp {
                     });
                 });
             });
+    }
+
+    fn render_whats_new_modal(&mut self, ctx: &egui::Context) {
+        let Some((tag, notes, release_url)) = self.whats_new_popup.clone() else {
+            return;
+        };
+        let pal = self.palette;
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("whats_new_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(145));
+            });
+
+        let mut close = false;
+        let mut open = true;
+        let title = if is_en() {
+            format!("What's new in {tag}")
+        } else {
+            format!("Что нового в {tag}")
+        };
+        let win_w = (screen.width() - 48.0).clamp(320.0, 560.0);
+        egui::Window::new(title)
+            .id(egui::Id::new("whats_new_modal"))
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(win_w, 0.0))
+            .show(ctx, |ui| {
+                render_release_notes_cached(
+                    ui,
+                    &mut self.md_cache,
+                    &notes,
+                    &tag,
+                    "whats_new_modal_scroll",
+                    pal,
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.hyperlink_to(tr("Страница релиза", "Release page"), &release_url);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(tr("Понятно", "Got it"))
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(pal.accent),
+                            )
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
+            });
+
+        if close || !open {
+            self.whats_new_popup = None;
+            mark_whats_new_seen(&self.app_root, CURRENT_VERSION);
+        }
     }
 
     fn render_toasts_overlay(&mut self, ctx: &egui::Context) {
@@ -988,18 +1121,24 @@ impl eframe::App for ZapretApp {
                                 ui.set_max_width(locked_w);
                                 match self.tab {
                                 Tab::Overview if is_simple => {
+                                    let daemon_outdated = self.daemon_is_outdated();
                                     let act = render_simple_overview(
                                         ui,
                                         SimpleOverviewCtx {
                                             status: self.status.as_ref(),
                                             daemon_error: self.daemon_error.as_deref(),
+                                            daemon_outdated,
                                             busy: self.busy,
                                             probe: self.probe.as_ref(),
                                             update_channel: self.draft_settings.update_channel,
+                                            auto_check_updates: self
+                                                .draft_settings
+                                                .auto_check_updates,
                                             update_info: self.update_info.as_ref(),
                                             update_checking: self.update_checking,
                                             update_error: self.update_error.as_deref(),
                                             md_cache: &mut self.md_cache,
+                                            hidden_warnings: &self.hidden_warnings,
                                         },
                                         pal,
                                     );
@@ -1012,6 +1151,12 @@ impl eframe::App for ZapretApp {
                                         SimpleOverviewAction::CopyText(txt, toast) => {
                                             ctx.copy_text(txt);
                                             self.push_toast(toast, false);
+                                        }
+                                        SimpleOverviewAction::DismissWarning(key) => {
+                                            self.hidden_warnings.insert(key);
+                                        }
+                                        SimpleOverviewAction::RestoreWarnings => {
+                                            self.hidden_warnings.clear();
                                         }
                                         SimpleOverviewAction::Start => {
                                             let _ = self.tx.send(WorkerCmd::Start);
@@ -1037,11 +1182,13 @@ impl eframe::App for ZapretApp {
                                     }
                                 }
                                 Tab::Overview => {
+                                    let daemon_outdated = self.daemon_is_outdated();
                                     let act = render_overview(
                                         ui,
                                         OverviewCtx {
                                             status: self.status.as_ref(),
                                             daemon_error: self.daemon_error.as_deref(),
+                                            daemon_outdated,
                                             busy: self.busy,
                                             home_edit_mode: &mut self.home_edit_mode,
                                             home_layout: &mut self.draft_settings.home_layout,
@@ -1049,10 +1196,14 @@ impl eframe::App for ZapretApp {
                                             probe: self.probe.as_ref(),
                                             logs: &self.logs,
                                             update_channel: self.draft_settings.update_channel,
+                                            auto_check_updates: self
+                                                .draft_settings
+                                                .auto_check_updates,
                                             update_info: self.update_info.as_ref(),
                                             update_checking: self.update_checking,
                                             update_error: self.update_error.as_deref(),
                                             md_cache: &mut self.md_cache,
+                                            hidden_warnings: &self.hidden_warnings,
                                             dismissed_hosts_warnings_key: self
                                                 .ui_state
                                                 .dismissed_hosts_warnings_key
@@ -1074,12 +1225,21 @@ impl eframe::App for ZapretApp {
                                             ctx.copy_text(txt);
                                             self.push_toast(toast, false);
                                         }
+                                        OverviewAction::DismissWarning(key) => {
+                                            self.hidden_warnings.insert(key);
+                                        }
                                         OverviewAction::DismissHostsWarnings(key) => {
                                             self.ui_state.dismissed_hosts_warnings_key = Some(key);
                                             let _ = save_ui_state(&self.app_root, &self.ui_state);
                                         }
                                         OverviewAction::DismissProxyWarning(server) => {
                                             self.ui_state.dismissed_proxy_server = Some(server);
+                                            let _ = save_ui_state(&self.app_root, &self.ui_state);
+                                        }
+                                        OverviewAction::RestoreWarnings => {
+                                            self.hidden_warnings.clear();
+                                            self.ui_state.dismissed_hosts_warnings_key = None;
+                                            self.ui_state.dismissed_proxy_server = None;
                                             let _ = save_ui_state(&self.app_root, &self.ui_state);
                                         }
                                         OverviewAction::Start => {
@@ -1217,6 +1377,7 @@ impl eframe::App for ZapretApp {
                                         ui,
                                         SimpleSettingsCtx {
                                             status: self.status.as_ref(),
+                                            probe: self.probe.as_ref(),
                                             draft_settings: &mut self.draft_settings,
                                             settings_dirty: &mut self.settings_dirty,
                                             theme_mode: &mut self.ui_state.theme_mode,
@@ -1243,6 +1404,10 @@ impl eframe::App for ZapretApp {
                                         }
                                         SimpleSettingsAction::RepairDriver => {
                                             let _ = self.tx.send(WorkerCmd::RepairDriver);
+                                        }
+                                        SimpleSettingsAction::CopyText(txt, toast) => {
+                                            ctx.copy_text(txt);
+                                            self.push_toast(toast, false);
                                         }
                                         SimpleSettingsAction::SwitchToAdvanced => {
                                             self.set_ui_mode(UiMode::Advanced);
@@ -1329,6 +1494,7 @@ impl eframe::App for ZapretApp {
         });
 
         self.render_confirm_modal(ctx);
+        self.render_whats_new_modal(ctx);
         self.render_toasts_overlay(ctx);
     }
 }

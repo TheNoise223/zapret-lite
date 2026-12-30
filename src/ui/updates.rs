@@ -9,6 +9,7 @@ use super::theme::Palette;
 
 pub struct UpdatesViewInput<'a> {
     pub channel: UpdateChannel,
+    pub auto_check_updates: bool,
     pub update_info: Option<&'a UpdateInfo>,
     pub checking: bool,
     pub error: Option<&'a str>,
@@ -20,6 +21,7 @@ pub struct UpdatesViewInput<'a> {
 pub enum UpdatesAction {
     None,
     ChannelChanged(UpdateChannel),
+    AutoCheckChanged(bool),
     CheckClicked(UpdateChannel),
     InstallRequested { tag: String, url: String },
 }
@@ -90,6 +92,8 @@ pub fn render_updates_section(
 ) -> UpdatesAction {
     let mut selected_channel = input.channel;
     let mut channel_changed = false;
+    let mut auto_check = input.auto_check_updates;
+    let mut auto_check_changed = false;
     let mut check_clicked = false;
     let mut install_req: Option<(String, String)> = None;
 
@@ -131,6 +135,12 @@ pub fn render_updates_section(
             } else if let Some(err) = input.error {
                 ui.colored_label(pal.err, tr("Ошибка проверки", "Check failed"))
                     .on_hover_text(err);
+            } else if !input.auto_check_updates {
+                ui.label(
+                    RichText::new(tr("Автопроверка выключена", "Auto-check disabled"))
+                        .size(12.0)
+                        .color(pal.text_muted),
+                );
             } else {
                 ui.label(
                     RichText::new(tr("Не проверялось", "Not checked"))
@@ -299,13 +309,37 @@ pub fn render_updates_section(
             }
         } else if input.error.is_none() {
             ui.label(
-                RichText::new(tr(
-                    "Нажмите «Проверить обновления», чтобы запросить релизы GitHub.",
-                    "Click \"Check for updates\" to query GitHub releases.",
-                ))
+                RichText::new(if !input.auto_check_updates {
+                    tr(
+                        "Автопроверка при запуске выключена. Проверять и устанавливать обновления вручную всё равно можно.",
+                        "Automatic startup check is off. You can still check for and install updates manually.",
+                    )
+                } else {
+                    tr(
+                        "Нажмите «Проверить обновления», чтобы запросить релизы GitHub.",
+                        "Click \"Check for updates\" to query GitHub releases.",
+                    )
+                })
                 .small()
                 .color(pal.text_muted),
             );
+        }
+        ui.add_space(4.0);
+        if ui
+            .checkbox(
+                &mut auto_check,
+                tr(
+                    "Автоматически проверять обновления при запуске",
+                    "Automatically check for updates on startup",
+                ),
+            )
+            .on_hover_text(tr(
+                "Отключает только фоновую проверку при старте; ручная проверка и установка остаются доступны",
+                "Disables startup check only; manual check and install remain available",
+            ))
+            .changed()
+        {
+            auto_check_changed = true;
         }
     }
 
@@ -320,7 +354,9 @@ pub fn render_updates_section(
         ui.add(egui::Label::new(RichText::new(err).small().color(pal.err)).wrap());
     }
 
-    if channel_changed {
+    if auto_check_changed {
+        UpdatesAction::AutoCheckChanged(auto_check)
+    } else if channel_changed {
         UpdatesAction::ChannelChanged(selected_channel)
     } else if check_clicked {
         UpdatesAction::CheckClicked(selected_channel)

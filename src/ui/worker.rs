@@ -123,6 +123,7 @@ fn status_fingerprint(st: &StatusPayload, focused: bool) -> u64 {
     st.auto_tune_total.hash(&mut h);
     st.auto_tune_current.hash(&mut h);
     st.strategies_count.hash(&mut h);
+    st.daemon_version.hash(&mut h);
     serde_json::to_string(&st.settings).ok().hash(&mut h);
     st.last_probe
         .as_ref()
