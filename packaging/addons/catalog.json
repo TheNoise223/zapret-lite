@@ -33,6 +33,16 @@
       "kind": "config_toggle",
       "setting_key": "smart_hosts_enabled",
       "default_enabled": true
+    },
+    {
+      "id": "auto-hostlist",
+      "title": "Авто-список доменов (--hostlist-auto)",
+      "title_en": "Auto domain list (--hostlist-auto)",
+      "description": "Автоматически добавляет проблемные домены в list-auto.txt при сбоях.",
+      "description_en": "Automatically adds failing domains to list-auto.txt on errors.",
+      "kind": "config_toggle",
+      "setting_key": "auto_hostlist_enabled",
+      "default_enabled": true
     }
   ]
 }
