@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod sha256;
+mod ui;
 
 include!(concat!(env!("OUT_DIR"), "/addons_catalog.rs"));
 
@@ -30,28 +31,6 @@ const ZAPRET_PROCESSES: &[&str] = &[
     "winws2.exe",
 ];
 
-const WS_OVERLAPPED: u32 = 0x0000_0000;
-const WS_CAPTION: u32 = 0x00C0_0000;
-const WS_SYSMENU: u32 = 0x0008_0000;
-const WS_VISIBLE: u32 = 0x1000_0000;
-const WS_CHILD: u32 = 0x4000_0000;
-const WS_TABSTOP: u32 = 0x0001_0000;
-const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
-const BS_DEFPUSHBUTTON: u32 = 0x0000_0001;
-const BM_GETCHECK: u32 = 0x00F0;
-const BM_SETCHECK: u32 = 0x00F1;
-const BST_CHECKED: usize = 1;
-const WM_COMMAND: u32 = 0x0111;
-const WM_CLOSE: u32 = 0x0010;
-const WM_DESTROY: u32 = 0x0002;
-const WM_SETFONT: u32 = 0x0030;
-const SW_SHOW: i32 = 5;
-const COLOR_BTNFACE: isize = 16;
-const DEFAULT_GUI_FONT: i32 = 17;
-const ID_BTN_INSTALL: usize = 1001;
-const ID_BTN_CANCEL: usize = 1002;
-const ID_CHK_BASE: usize = 2000;
-
 #[cfg(not(test))]
 static PAYLOAD: &[u8] = include_bytes!("../payload.tar.gz");
 #[cfg(test)]
@@ -70,72 +49,13 @@ const PRESERVED_REL_PATHS: &[&str] = &[
     r"bin\lists\list-auto.txt",
 ];
 
-#[repr(C)]
-struct WndClassW {
-    style: u32,
-    lpfn_wnd_proc: Option<unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize>,
-    cb_cls_extra: i32,
-    cb_wnd_extra: i32,
-    h_instance: *mut c_void,
-    h_icon: *mut c_void,
-    h_cursor: *mut c_void,
-    hbr_background: *mut c_void,
-    lpsz_menu_name: *const u16,
-    lpsz_class_name: *const u16,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct Point {
-    x: i32,
-    y: i32,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct Msg {
-    hwnd: *mut c_void,
-    message: u32,
-    w_param: usize,
-    l_param: isize,
-    time: u32,
-    pt: Point,
-}
-
 #[link(name = "user32")]
 extern "system" {
     fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, utype: u32) -> i32;
-    fn RegisterClassW(wc: *const WndClassW) -> u16;
-    fn CreateWindowExW(
-        ex_style: u32,
-        class_name: *const u16,
-        window_name: *const u16,
-        style: u32,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-        parent: *mut c_void,
-        menu: *mut c_void,
-        instance: *mut c_void,
-        param: *mut c_void,
-    ) -> *mut c_void;
-    fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> isize;
-    fn SendMessageW(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> isize;
-    fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
-    fn UpdateWindow(hwnd: *mut c_void) -> i32;
-    fn GetMessageW(msg: *mut Msg, hwnd: *mut c_void, min: u32, max: u32) -> i32;
-    fn TranslateMessage(msg: *const Msg) -> i32;
-    fn DispatchMessageW(msg: *const Msg) -> isize;
-    fn PostQuitMessage(code: i32);
-    fn DestroyWindow(hwnd: *mut c_void) -> i32;
-    fn GetSystemMetrics(index: i32) -> i32;
-    fn LoadCursorW(instance: *mut c_void, name: *const u16) -> *mut c_void;
 }
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
     fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
     fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
@@ -170,24 +90,12 @@ struct ProcessEntry32W {
     sz_exe_file: [u16; 260],
 }
 
-#[link(name = "gdi32")]
-extern "system" {
-    fn GetStockObject(i: i32) -> *mut c_void;
-}
-
 extern "system" {
     fn GetUserDefaultUILanguage() -> u16;
 }
 
-const ID_BTN_LANG: usize = 3;
-
 static LANG_EN: AtomicBool = AtomicBool::new(false);
 static LANG_INIT: std::sync::Once = std::sync::Once::new();
-static DIALOG_HWND_HEADER: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-static DIALOG_HWND_OK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-static DIALOG_HWND_CANCEL: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-static DIALOG_HWND_LANG: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-static DIALOG_DESC_HWNDS: std::sync::Mutex<Vec<(usize, isize)>> = std::sync::Mutex::new(Vec::new());
 
 fn init_default_lang() {
     LANG_INIT.call_once(|| {
@@ -216,114 +124,6 @@ fn tr(ru: &'static str, en: &'static str) -> &'static str {
     }
 }
 
-fn apply_dialog_lang(hwnd: *mut c_void) {
-    unsafe {
-        let title = wide(tr("Установка zapret-lite", "zapret-lite Setup"));
-        let _ = SetWindowTextW(hwnd, title.as_ptr());
-        let h = DIALOG_HWND_HEADER.load(Ordering::Relaxed) as *mut c_void;
-        if !h.is_null() {
-            let t = wide(tr(
-                "Выберите дополнительные настройки и модули:",
-                "Choose optional settings and modules:",
-            ));
-            let _ = SetWindowTextW(h, t.as_ptr());
-        }
-        let ok = DIALOG_HWND_OK.load(Ordering::Relaxed) as *mut c_void;
-        if !ok.is_null() {
-            let t = wide(tr("Установить", "Install"));
-            let _ = SetWindowTextW(ok, t.as_ptr());
-        }
-        let cancel = DIALOG_HWND_CANCEL.load(Ordering::Relaxed) as *mut c_void;
-        if !cancel.is_null() {
-            let t = wide(tr("Отмена", "Cancel"));
-            let _ = SetWindowTextW(cancel, t.as_ptr());
-        }
-        let lang = DIALOG_HWND_LANG.load(Ordering::Relaxed) as *mut c_void;
-        if !lang.is_null() {
-            let t = wide(if is_en() { "RU" } else { "EN" });
-            let _ = SetWindowTextW(lang, t.as_ptr());
-        }
-        if let Ok(chks) = DIALOG_CHECKBOXES.lock() {
-            for &(idx, chk_hwnd) in chks.iter() {
-                if let Some(addon) = CATALOG_ADDONS.get(idx) {
-                    let t = wide(if is_en() { addon.title_en } else { addon.title });
-                    let _ = SetWindowTextW(chk_hwnd as *mut c_void, t.as_ptr());
-                }
-            }
-        }
-        if let Ok(descs) = DIALOG_DESC_HWNDS.lock() {
-            for &(idx, desc_hwnd) in descs.iter() {
-                if let Some(addon) = CATALOG_ADDONS.get(idx) {
-                    let t = wide(if is_en() {
-                        addon.description_en
-                    } else {
-                        addon.description
-                    });
-                    let _ = SetWindowTextW(desc_hwnd as *mut c_void, t.as_ptr());
-                }
-            }
-        }
-    }
-}
-
-extern "system" {
-    fn SetWindowTextW(hwnd: *mut c_void, lpstring: *const u16) -> i32;
-}
-
-static DIALOG_ACCEPTED: AtomicBool = AtomicBool::new(false);
-static DIALOG_CHECKBOXES: std::sync::Mutex<Vec<(usize, isize)>> = std::sync::Mutex::new(Vec::new());
-static DIALOG_SELECTED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-
-unsafe extern "system" fn dialog_wnd_proc(
-    hwnd: *mut c_void,
-    msg: u32,
-    wp: usize,
-    lp: isize,
-) -> isize {
-    match msg {
-        WM_COMMAND => {
-            let id = wp & 0xFFFF;
-            if id == ID_BTN_INSTALL {
-                if let Ok(chks) = DIALOG_CHECKBOXES.lock() {
-                    let mut picked = Vec::new();
-                    for &(idx, chk_hwnd) in chks.iter() {
-                        if SendMessageW(chk_hwnd as *mut c_void, BM_GETCHECK, 0, 0)
-                            == BST_CHECKED as isize
-                        {
-                            picked.push(idx);
-                        }
-                    }
-                    if let Ok(mut sel) = DIALOG_SELECTED.lock() {
-                        *sel = picked;
-                    }
-                }
-                DIALOG_ACCEPTED.store(true, Ordering::SeqCst);
-                let _ = DestroyWindow(hwnd);
-                return 0;
-            } else if id == ID_BTN_CANCEL {
-                DIALOG_ACCEPTED.store(false, Ordering::SeqCst);
-                let _ = DestroyWindow(hwnd);
-                return 0;
-            } else if id == ID_BTN_LANG {
-                set_en(!is_en());
-                apply_dialog_lang(hwnd);
-                return 0;
-            }
-        }
-        WM_CLOSE => {
-            DIALOG_ACCEPTED.store(false, Ordering::SeqCst);
-            let _ = DestroyWindow(hwnd);
-            return 0;
-        }
-        WM_DESTROY => {
-            PostQuitMessage(0);
-            return 0;
-        }
-        _ => {}
-    }
-    DefWindowProcW(hwnd, msg, wp, lp)
-}
-
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -350,241 +150,6 @@ fn show_warning(msg: &str) {
         msg,
         MB_ICONWARNING,
     );
-}
-
-/// Shows a minimal native Win32 dialog generated directly from `CATALOG_ADDONS`.
-/// Returns `Some(selected_ids)` on Install, `None` on Cancel.
-fn show_options_dialog(initial: &BTreeSet<String>) -> Option<BTreeSet<String>> {
-    DIALOG_ACCEPTED.store(false, Ordering::SeqCst);
-    if let Ok(mut sel) = DIALOG_SELECTED.lock() {
-        sel.clear();
-    }
-
-    let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
-    let cls_name = wide("ZapretLiteSetupOptions");
-    let wc = WndClassW {
-        style: 0,
-        lpfn_wnd_proc: Some(dialog_wnd_proc),
-        cb_cls_extra: 0,
-        cb_wnd_extra: 0,
-        h_instance: hinst,
-        h_icon: std::ptr::null_mut(),
-        h_cursor: unsafe { LoadCursorW(std::ptr::null_mut(), 32512 as *const u16) },
-        hbr_background: COLOR_BTNFACE as *mut c_void,
-        lpsz_menu_name: std::ptr::null(),
-        lpsz_class_name: cls_name.as_ptr(),
-    };
-    unsafe {
-        let _ = RegisterClassW(&wc);
-    }
-
-    let width = 460;
-    let row_h = 44;
-    let height = 132 + (CATALOG_ADDONS.len() as i32 * row_h);
-    let screen_w = unsafe { GetSystemMetrics(0) };
-    let screen_h = unsafe { GetSystemMetrics(1) };
-    let x = (screen_w - width) / 2;
-    let y = (screen_h - height) / 2;
-
-    let title = wide(tr("Установка zapret-lite", "zapret-lite Setup"));
-    let hwnd = unsafe {
-        CreateWindowExW(
-            0,
-            cls_name.as_ptr(),
-            title.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-            x,
-            y,
-            width,
-            height,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            hinst,
-            std::ptr::null_mut(),
-        )
-    };
-    if hwnd.is_null() {
-        return Some(initial.clone());
-    }
-
-    let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
-    let static_cls = wide("STATIC");
-    let button_cls = wide("BUTTON");
-
-    let header_txt = wide(tr(
-        "Выберите дополнительные настройки и модули:",
-        "Choose optional settings and modules:",
-    ));
-    let h_header = unsafe {
-        CreateWindowExW(
-            0,
-            static_cls.as_ptr(),
-            header_txt.as_ptr(),
-            WS_CHILD | WS_VISIBLE,
-            18,
-            14,
-            width - 44,
-            22,
-            hwnd,
-            std::ptr::null_mut(),
-            hinst,
-            std::ptr::null_mut(),
-        )
-    };
-    DIALOG_HWND_HEADER.store(h_header as isize, Ordering::Relaxed);
-    unsafe {
-        let _ = SendMessageW(h_header, WM_SETFONT, font as usize, 1);
-    }
-
-    let mut checkboxes = Vec::with_capacity(CATALOG_ADDONS.len());
-    let mut desc_hwnds = Vec::with_capacity(CATALOG_ADDONS.len());
-    for (idx, addon) in CATALOG_ADDONS.iter().enumerate() {
-        let top = 44 + (idx as i32 * row_h);
-        let label = wide(if is_en() { addon.title_en } else { addon.title });
-        let chk = unsafe {
-            CreateWindowExW(
-                0,
-                button_cls.as_ptr(),
-                label.as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                18,
-                top,
-                width - 44,
-                20,
-                hwnd,
-                (ID_CHK_BASE + idx) as *mut c_void,
-                hinst,
-                std::ptr::null_mut(),
-            )
-        };
-        let desc = wide(if is_en() {
-            addon.description_en
-        } else {
-            addon.description
-        });
-        let h_desc = unsafe {
-            CreateWindowExW(
-                0,
-                static_cls.as_ptr(),
-                desc.as_ptr(),
-                WS_CHILD | WS_VISIBLE,
-                38,
-                top + 20,
-                width - 66,
-                18,
-                hwnd,
-                std::ptr::null_mut(),
-                hinst,
-                std::ptr::null_mut(),
-            )
-        };
-        unsafe {
-            let _ = SendMessageW(chk, WM_SETFONT, font as usize, 1);
-            let _ = SendMessageW(h_desc, WM_SETFONT, font as usize, 1);
-            if initial.contains(addon.id) {
-                let _ = SendMessageW(chk, BM_SETCHECK, BST_CHECKED, 0);
-            }
-        }
-        checkboxes.push((idx, chk as isize));
-        desc_hwnds.push((idx, h_desc as isize));
-    }
-    if let Ok(mut chks) = DIALOG_CHECKBOXES.lock() {
-        *chks = checkboxes;
-    }
-    if let Ok(mut descs) = DIALOG_DESC_HWNDS.lock() {
-        *descs = desc_hwnds;
-    }
-
-    let btn_y = height - 76;
-    let lang_txt = wide(if is_en() { "RU" } else { "EN" });
-    let btn_lang = unsafe {
-        CreateWindowExW(
-            0,
-            button_cls.as_ptr(),
-            lang_txt.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            18,
-            btn_y,
-            46,
-            28,
-            hwnd,
-            ID_BTN_LANG as *mut c_void,
-            hinst,
-            std::ptr::null_mut(),
-        )
-    };
-    let ok_txt = wide(tr("Установить", "Install"));
-    let cancel_txt = wide(tr("Отмена", "Cancel"));
-    let btn_ok = unsafe {
-        CreateWindowExW(
-            0,
-            button_cls.as_ptr(),
-            ok_txt.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-            width - 216,
-            btn_y,
-            96,
-            28,
-            hwnd,
-            ID_BTN_INSTALL as *mut c_void,
-            hinst,
-            std::ptr::null_mut(),
-        )
-    };
-    let btn_cancel = unsafe {
-        CreateWindowExW(
-            0,
-            button_cls.as_ptr(),
-            cancel_txt.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            width - 112,
-            btn_y,
-            84,
-            28,
-            hwnd,
-            ID_BTN_CANCEL as *mut c_void,
-            hinst,
-            std::ptr::null_mut(),
-        )
-    };
-    DIALOG_HWND_OK.store(btn_ok as isize, Ordering::Relaxed);
-    DIALOG_HWND_CANCEL.store(btn_cancel as isize, Ordering::Relaxed);
-    DIALOG_HWND_LANG.store(btn_lang as isize, Ordering::Relaxed);
-    unsafe {
-        let _ = SendMessageW(btn_lang, WM_SETFONT, font as usize, 1);
-        let _ = SendMessageW(btn_ok, WM_SETFONT, font as usize, 1);
-        let _ = SendMessageW(btn_cancel, WM_SETFONT, font as usize, 1);
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = UpdateWindow(hwnd);
-    }
-
-    let mut msg = Msg::default();
-    while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            let _ = DispatchMessageW(&msg);
-        }
-    }
-    if let Ok(mut chks) = DIALOG_CHECKBOXES.lock() {
-        chks.clear();
-    }
-    if let Ok(mut descs) = DIALOG_DESC_HWNDS.lock() {
-        descs.clear();
-    }
-
-    if DIALOG_ACCEPTED.load(Ordering::SeqCst) {
-        let mut selected = BTreeSet::new();
-        if let Ok(picked) = DIALOG_SELECTED.lock() {
-            for &idx in picked.iter() {
-                if let Some(addon) = CATALOG_ADDONS.get(idx) {
-                    selected.insert(addon.id.to_string());
-                }
-            }
-        }
-        Some(selected)
-    } else {
-        None
-    }
 }
 
 fn system32(name: &str) -> PathBuf {
@@ -1408,7 +973,11 @@ fn install_selected_binary_addons(
     (installed, warnings)
 }
 
-fn build_initial_selection(target_dir: &Path, opts: &Options) -> BTreeSet<String> {
+fn build_initial_selection_for(
+    target_dir: &Path,
+    force_enable: &BTreeSet<String>,
+    force_disable: &BTreeSet<String>,
+) -> BTreeSet<String> {
     let mut set = BTreeSet::new();
     let existing_settings = fs::read_to_string(target_dir.join("configs").join("settings.json")).ok();
     let existing_addons = load_installed_addons(target_dir);
@@ -1425,23 +994,37 @@ fn build_initial_selection(target_dir: &Path, opts: &Options) -> BTreeSet<String
             set.insert(addon.id.to_string());
         }
     }
-    for id in &opts.force_enable {
+    for id in force_enable {
         set.insert(id.clone());
     }
-    for id in &opts.force_disable {
+    for id in force_disable {
         set.remove(id);
     }
     set
 }
 
 fn run() -> Result<(), String> {
-    let opts = parse_args()?;
-    let initial = build_initial_selection(&opts.target_dir, &opts);
+    let mut opts = parse_args()?;
+    let initial =
+        build_initial_selection_for(&opts.target_dir, &opts.force_enable, &opts.force_disable);
     let selected = if opts.update_mode || opts.silent {
         initial
     } else {
-        match show_options_dialog(&initial) {
-            Some(s) => s,
+        match ui::show_installer_dialog(
+            &opts.target_dir,
+            &initial,
+            opts.shortcut,
+            opts.launch,
+            &opts.force_enable,
+            &opts.force_disable,
+            build_initial_selection_for,
+        ) {
+            Some(res) => {
+                opts.target_dir = res.target_dir;
+                opts.shortcut = res.create_shortcut;
+                opts.launch = res.launch_after;
+                res.selected_addons
+            }
             None => return Ok(()), // User cancelled
         }
     };
@@ -1590,5 +1173,28 @@ mod tests {
         set_en(true);
         let msg_en = format_force_kill_prompt(&["winws.exe".into()]);
         assert!(msg_en.contains("Force terminate"));
+    }
+
+    #[test]
+    fn validate_and_normalize_custom_install_dir() {
+        assert_eq!(
+            ui::validate_install_dir(r#"  "D:\Apps\zapret-lite\"  "#).unwrap(),
+            PathBuf::from(r"D:\Apps\zapret-lite")
+        );
+        assert!(ui::validate_install_dir("").is_err());
+        assert!(ui::validate_install_dir(r"relative\path").is_err());
+        assert!(ui::validate_install_dir(r"D:\bad*path").is_err());
+        assert_eq!(
+            ui::validate_install_dir(r"\\server\share\zapret-lite").unwrap(),
+            PathBuf::from(r"\\server\share\zapret-lite")
+        );
+        assert_eq!(
+            ui::normalize_selected_dir(Path::new(r"D:\")),
+            PathBuf::from(r"D:\zapret-lite")
+        );
+        assert_eq!(
+            ui::normalize_selected_dir(Path::new(r"D:\Apps\zapret-lite")),
+            PathBuf::from(r"D:\Apps\zapret-lite")
+        );
     }
 }

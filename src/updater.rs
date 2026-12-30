@@ -417,6 +417,8 @@ pub fn download_and_launch_installer(download_url: &str) -> Result<PathBuf, Stri
 
     Command::new(&out_path)
         .arg("--update")
+        .arg("--extract-to")
+        .arg(crate::config::resolve_app_root())
         .spawn()
         .map_err(|e| {
             if crate::i18n::is_en() {

@@ -93,6 +93,16 @@ fn split_addon_objects(json: &str) -> Vec<&str> {
 
 fn main() {
     println!("cargo:rerun-if-changed=../addons/catalog.json");
+    println!("cargo:rerun-if-changed=../../Cargo.toml");
+    let app_version = fs::read_to_string("../../Cargo.toml")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.trim().strip_prefix("version = \""))
+                .and_then(|r| r.strip_suffix('"'))
+                .map(|v| v.to_string())
+        })
+        .unwrap_or_else(|| "0.0.0".to_string());
     let catalog_path = PathBuf::from("../addons/catalog.json");
     let raw = fs::read_to_string(&catalog_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", catalog_path.display()));
@@ -103,6 +113,7 @@ fn main() {
 
     let mut code = String::new();
     code.push_str(&format!("pub const GITHUB_REPO: &str = {repo:?};\n"));
+    code.push_str(&format!("pub const APP_VERSION: &str = {app_version:?};\n"));
     code.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n");
     code.push_str("pub enum AddonKind { BinaryAddon, ConfigToggle }\n");
     code.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n");
@@ -160,6 +171,7 @@ fn main() {
         println!("cargo:rerun-if-changed=resources.rc");
         println!("cargo:rerun-if-changed=../../app.manifest");
         println!("cargo:rerun-if-changed=../../app.ico");
+        println!("cargo:rerun-if-changed=../../app_light.ico");
         println!("cargo:rerun-if-changed=payload.tar.gz");
         embed_resource::compile("resources.rc", embed_resource::NONE);
     }
