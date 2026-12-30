@@ -783,12 +783,14 @@ impl ZapretApp {
                     if !self.settings_dirty {
                         let prev_ui_mode = self.draft_settings.ui_mode;
                         let prev_dismissed = self.draft_settings.dismissed_warnings.clone();
+                        let prev_auto_check = self.draft_settings.auto_check_updates;
                         let had_status = self.status.is_some();
                         self.draft_settings = st.settings.clone();
-                        // Keep local ui_mode/dismissed_warnings if an older daemon strips unknown fields.
+                        // Keep local UI preferences if an older daemon strips unknown fields.
                         if had_status && st.daemon_version != CURRENT_VERSION {
                             self.draft_settings.ui_mode = prev_ui_mode;
                             self.draft_settings.dismissed_warnings = prev_dismissed;
+                            self.draft_settings.auto_check_updates = prev_auto_check;
                         }
                     }
                     if self.probe.is_none() {
@@ -796,7 +798,9 @@ impl ZapretApp {
                     }
                     if !self.initial_update_checked {
                         self.initial_update_checked = true;
-                        self.request_update_check(st.settings.update_channel, true);
+                        if st.settings.auto_check_updates {
+                            self.request_update_check(st.settings.update_channel, true);
+                        }
                     }
                     self.status = Some(st);
                 }
@@ -3628,6 +3632,12 @@ impl ZapretApp {
                 }
             } else if self.update_error.is_some() {
                 ui.colored_label(Color32::from_rgb(248, 113, 113), "Не удалось проверить");
+            } else if !self.draft_settings.auto_check_updates {
+                ui.label(
+                    RichText::new("Автопроверка выключена")
+                        .size(12.0)
+                        .weak(),
+                );
             }
             if ui
                 .add_enabled(
@@ -3639,6 +3649,20 @@ impl ZapretApp {
                 check_clicked = true;
             }
         });
+        if notes_salt == "settings_simple_update_notes" {
+            ui.add_space(4.0);
+            let mut auto_check = self.draft_settings.auto_check_updates;
+            if ui
+                .checkbox(
+                    &mut auto_check,
+                    "Проверять обновления автоматически при запуске",
+                )
+                .on_hover_text("Вручную проверять и устанавливать обновления можно в любой момент")
+                .changed()
+            {
+                self.save_setting_now(|s| s.auto_check_updates = auto_check);
+            }
+        }
 
         if let Some(info) = &active_info {
             if info.is_update_available {
@@ -4174,6 +4198,8 @@ impl ZapretApp {
                     }
                 } else if self.update_error.is_some() {
                     ui.colored_label(Color32::from_rgb(248, 113, 113), "Ошибка");
+                } else if !self.draft_settings.auto_check_updates {
+                    ui.label(RichText::new("Автопроверка выкл.").size(12.0).weak());
                 } else {
                     ui.label(RichText::new("Не проверялось").size(12.0).weak());
                 }
@@ -4289,6 +4315,18 @@ impl ZapretApp {
                     check_clicked = true;
                 }
             });
+            ui.add_space(4.0);
+            let mut auto_check = self.draft_settings.auto_check_updates;
+            if ui
+                .checkbox(
+                    &mut auto_check,
+                    "Проверять обновления автоматически при запуске",
+                )
+                .on_hover_text("Вручную проверять и устанавливать обновления можно в любой момент")
+                .changed()
+            {
+                self.save_setting_now(|s| s.auto_check_updates = auto_check);
+            }
             ui.add_space(6.0);
             if self.update_checking {
                 ui.colored_label(

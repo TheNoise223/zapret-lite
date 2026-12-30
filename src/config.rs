@@ -224,6 +224,8 @@ pub struct Settings {
     pub spotify_rpc_enabled: bool,
     pub spotify_rpc_client_id: String,
     pub update_channel: UpdateChannel,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     #[serde(default = "default_legacy_ui_mode")]
     pub ui_mode: UiMode,
     #[serde(default)]
@@ -252,6 +254,7 @@ impl Default for Settings {
             spotify_rpc_enabled: false,
             spotify_rpc_client_id: String::new(),
             update_channel: UpdateChannel::Stable,
+            auto_check_updates: true,
             ui_mode: UiMode::Simple,
             dismissed_warnings: Vec::new(),
             home_layout: default_home_layout(),
@@ -556,8 +559,11 @@ mod tests {
 
         let mut hidden = switched.clone();
         hidden.dismissed_warnings = vec!["system_proxy:127.0.0.1:10809".into(), " ".into(), "system_proxy:127.0.0.1:10809".into()];
+        hidden.auto_check_updates = false;
         let hidden = hidden.normalized();
         assert_eq!(hidden.dismissed_warnings, vec!["system_proxy:127.0.0.1:10809"]);
+        assert!(legacy.auto_check_updates);
+        assert!(!hidden.auto_check_updates);
         assert!(!switched.engine_affecting_diff(&hidden));
     }
 }
