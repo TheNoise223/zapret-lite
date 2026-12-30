@@ -295,6 +295,54 @@ pub fn card<R>(ui: &mut egui::Ui, p: Palette, add: impl FnOnce(&mut egui::Ui) ->
         .inner
 }
 
+/// Full-width alert banner frame matching `card()` width math so right-aligned buttons stay flush.
+pub fn alert_frame<R>(
+    ui: &mut egui::Ui,
+    fg: Color32,
+    bg: Color32,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let w = ui.available_width();
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, fg))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            let inner_w = (w - 22.0).max(120.0);
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            add(ui)
+        })
+        .inner
+}
+
+/// Alert row with the dismiss button placed first in `right_to_left` so it never shifts inward.
+pub fn alert_row_with_hide(
+    ui: &mut egui::Ui,
+    fg: Color32,
+    hide_tooltip: &str,
+    body: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let mut hide = false;
+    ui.horizontal(|ui| {
+        warn_triangle(ui, fg);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .button(RichText::new(zapret_lite::i18n::tr("Скрыть", "Hide")).size(12.0))
+                .on_hover_text(hide_tooltip)
+                .clicked()
+            {
+                hide = true;
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                body(ui);
+            });
+        });
+    });
+    hide
+}
+
 /// Vector status dot avoiding missing-glyph boxes across Windows fonts.
 pub fn status_dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
     let size = Vec2::splat(radius * 2.0 + 2.0);

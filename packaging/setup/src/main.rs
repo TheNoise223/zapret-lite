@@ -19,8 +19,16 @@ const PIPE_NAME: &str = r"\\.\pipe\zapret-lite-svc";
 const MB_OK: u32 = 0x0000_0000;
 const MB_YESNO: u32 = 0x0000_0004;
 const MB_ICONERROR: u32 = 0x0000_0010;
+const MB_ICONQUESTION: u32 = 0x0000_0020;
 const MB_ICONWARNING: u32 = 0x0000_0030;
+const MB_TOPMOST: u32 = 0x0004_0000;
 const IDYES: i32 = 6;
+const ZAPRET_PROCESSES: &[&str] = &[
+    "zapret-lite.exe",
+    "zapret-lite-svc.exe",
+    "winws.exe",
+    "winws2.exe",
+];
 
 const WS_OVERLAPPED: u32 = 0x0000_0000;
 const WS_CAPTION: u32 = 0x00C0_0000;
@@ -44,12 +52,16 @@ const ID_BTN_INSTALL: usize = 1001;
 const ID_BTN_CANCEL: usize = 1002;
 const ID_CHK_BASE: usize = 2000;
 
+#[cfg(not(test))]
 static PAYLOAD: &[u8] = include_bytes!("../payload.tar.gz");
+#[cfg(test)]
+static PAYLOAD: &[u8] = &[];
 
 const PRESERVED_REL_PATHS: &[&str] = &[
     r"configs\settings.json",
     r"configs\addons_installed.json",
     r"configs\ui_state.json",
+    r"configs\whats_new_state.json",
     r"bin\lists\list-general-user.txt",
     r"bin\lists\list-exclude-user.txt",
     r"bin\lists\ipset-exclude-user.txt",
@@ -759,38 +771,168 @@ fn find_processes_in_dir(target_dir: &Path) -> Vec<(u32, String)> {
     found
 }
 
-fn confirm_close_blocking_processes(blocking: &[(u32, String)]) -> bool {
-    if blocking.is_empty() {
-        return true;
+fn matches_zapret_process(name: &str) -> bool {
+    ZAPRET_PROCESSES.iter().any(|p| p.eq_ignore_ascii_case(name))
+}
+
+fn running_zapret_processes() -> Vec<String> {
+    let me = std::process::id();
+    let mut found = BTreeSet::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return Vec::new();
+        }
+        let mut entry = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0u16; 260],
+        };
+        let mut ok = Process32FirstW(snap, &mut entry);
+        while ok != 0 {
+            if entry.th32_process_id != 0 && entry.th32_process_id != me {
+                let len = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                let raw_name = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
+                if matches_zapret_process(&raw_name) {
+                    found.insert(raw_name.to_ascii_lowercase());
+                }
+            }
+            ok = Process32NextW(snap, &mut entry);
+        }
+        let _ = CloseHandle(snap);
     }
-    let list = blocking
-        .iter()
-        .map(|(pid, name)| format!("• {name} (PID {pid})"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let body = if is_en() {
+    found.into_iter().collect()
+}
+
+fn confirm_close_zapret() -> bool {
+    let text = wide(tr(
+        "Для установки обновления нужно закрыть zapret, закрывать zapret с завершением всех служб?",
+        "zapret must be closed to install the update. Close zapret and stop all services?",
+    ));
+    let caption = wide(tr("zapret-lite — установка", "zapret-lite — Setup"));
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_TOPMOST,
+        ) == IDYES
+    }
+}
+
+fn format_force_kill_prompt(left: &[String]) -> String {
+    if is_en() {
         format!(
-            "The following processes are using installation files:\n\n{list}\n\nClose them and continue installation?"
+            "Failed to close processes: {}.\n\nForce terminate them and continue updating?",
+            left.join(", ")
         )
     } else {
         format!(
-            "Следующие процессы занимают файлы установки:\n\n{list}\n\nЗакрыть их и продолжить установку?"
+            "Не удалось закрыть процессы: {}.\n\nЗавершить их принудительно и продолжить обновление?",
+            left.join(", ")
         )
-    };
-    let t = wide(&body);
-    let c = wide(tr(
-        "zapret-lite — закрытие процессов",
-        "zapret-lite — Close processes",
+    }
+}
+
+fn confirm_force_kill_zapret(left: &[String]) -> bool {
+    let text = wide(&format_force_kill_prompt(left));
+    let caption = wide(tr(
+        "zapret-lite — принудительное завершение",
+        "zapret-lite — Force close",
     ));
-    let res = unsafe {
+    unsafe {
         MessageBoxW(
             std::ptr::null_mut(),
-            t.as_ptr(),
-            c.as_ptr(),
-            MB_YESNO | MB_ICONWARNING,
-        )
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_TOPMOST,
+        ) == IDYES
+    }
+}
+
+/// Prompts user if any zapret process is running, tries graceful shutdown first,
+/// and shows a second confirmation dialog before force-killing stubborn processes.
+/// Returns `Ok(false)` when user cancels.
+fn prompt_and_stop_running_zapret() -> Result<bool, String> {
+    let pipe_alive = OpenOptions::new().read(true).write(true).open(PIPE_NAME).is_ok();
+    let procs = running_zapret_processes();
+    if !pipe_alive && procs.is_empty() {
+        return Ok(true);
+    }
+    if !confirm_close_zapret() {
+        return Ok(false);
+    }
+
+    let taskkill = system32("taskkill.exe");
+
+    // 1. Try graceful close first (pipe shutdown + gentle WM_CLOSE for GUI).
+    if pipe_alive {
+        let _ = pipe_exchange(r#"{"cmd":"shutdown"}"#);
+    }
+    let _ = Command::new(&taskkill)
+        .args(["/IM", "zapret-lite.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let wait_until = |timeout: Duration| -> Vec<String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = running_zapret_processes();
+            if left.is_empty() || Instant::now() >= deadline {
+                return left;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
     };
-    res == IDYES
+
+    let left = wait_until(Duration::from_secs(3));
+    if left.is_empty() {
+        stop_windivert_drivers();
+        std::thread::sleep(Duration::from_millis(250));
+        return Ok(true);
+    }
+
+    // 2. Ask before force-killing processes that didn't exit gracefully.
+    if !confirm_force_kill_zapret(&left) {
+        return Ok(false);
+    }
+
+    for exe in ZAPRET_PROCESSES {
+        let _ = Command::new(&taskkill)
+            .args(["/F", "/T", "/IM", exe])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    stop_windivert_drivers();
+
+    let still_left = wait_until(Duration::from_secs(3));
+    if still_left.is_empty() {
+        std::thread::sleep(Duration::from_millis(250));
+        Ok(true)
+    } else {
+        Err(if is_en() {
+            format!(
+                "Failed to close processes: {}. Close them manually and retry installation.",
+                still_left.join(", ")
+            )
+        } else {
+            format!(
+                "Не удалось завершить процессы: {}. Закройте их вручную и повторите установку.",
+                still_left.join(", ")
+            )
+        })
+    }
 }
 
 /// Terminates target executables running out of `target_dir` so they don't block replacement (`os error 32`).
@@ -965,7 +1107,35 @@ fn create_start_menu_shortcut(target_dir: &Path) -> Result<(), String> {
         .join("Programs")
         .join("zapret-lite.lnk");
     let ps = system32(r"WindowsPowerShell\v1.0\powershell.exe");
-    let script = "$ws=New-Object -ComObject WScript.Shell; $sc=$ws.CreateShortcut($env:ZL_LNK); $sc.TargetPath=Join-Path $env:ZL_DIR 'zapret-lite.exe'; $sc.WorkingDirectory=$env:ZL_DIR; $sc.IconLocation=(Join-Path $env:ZL_DIR 'app.ico')+',0'; $sc.Description='zapret-lite'; $sc.Save()";
+    let script = concat!(
+        "$ws=New-Object -ComObject WScript.Shell; ",
+        "$dirFull=[IO.Path]::GetFullPath($env:ZL_DIR).TrimEnd('\\'); ",
+        "$targetExe=Join-Path $dirFull 'zapret-lite.exe'; ",
+        "$sc=$ws.CreateShortcut($env:ZL_LNK); ",
+        "$sc.TargetPath=$targetExe; ",
+        "$sc.WorkingDirectory=$dirFull; ",
+        "$sc.IconLocation=(Join-Path $dirFull 'app.ico')+',0'; ",
+        "$sc.Description='zapret-lite'; ",
+        "$sc.Save(); ",
+        // Remove duplicate per-user Start Menu shortcut that shadows ProgramData.
+        "$userMenuLnk=if($env:APPDATA){Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\zapret-lite.lnk'}else{$null}; ",
+        "if($userMenuLnk -and (Test-Path -LiteralPath $userMenuLnk) -and ($userMenuLnk -ine $env:ZL_LNK)){",
+        "$old=$ws.CreateShortcut($userMenuLnk).TargetPath; ",
+        "$fn=if($old){[IO.Path]::GetFileName($old)}else{''}; ",
+        "if($fn -ieq 'zapret-lite.exe' -or $fn -ieq 'zapret-lite-svc.exe'){Remove-Item -LiteralPath $userMenuLnk -Force -ErrorAction SilentlyContinue}",
+        "}; ",
+        // Remove stale Startup folder shortcuts pointing at a different install directory.
+        "foreach($r in @($env:APPDATA,$env:ProgramData)){",
+        "if(-not $r){continue}; ",
+        "$stLnk=Join-Path $r 'Microsoft\\Windows\\Start Menu\\Programs\\Startup\\zapret-lite.lnk'; ",
+        "if(Test-Path -LiteralPath $stLnk){",
+        "$old=$ws.CreateShortcut($stLnk).TargetPath; ",
+        "$fn=if($old){[IO.Path]::GetFileName($old)}else{''}; ",
+        "if($fn -ieq 'zapret-lite.exe' -or $fn -ieq 'zapret-lite-svc.exe'){",
+        "$oldDir=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($old)).TrimEnd('\\'); ",
+        "if($oldDir -ine $dirFull){Remove-Item -LiteralPath $stLnk -Force -ErrorAction SilentlyContinue}",
+        "}}}"
+    );
     let out = Command::new(ps)
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
         .env("ZL_DIR", target_dir)
@@ -1321,15 +1491,16 @@ fn run() -> Result<(), String> {
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
 
-        if !opts.update_mode && !opts.silent {
-            let blocking = find_processes_in_dir(&opts.target_dir);
-            if !confirm_close_blocking_processes(&blocking) {
+        let is_update = opts.update_mode || opts.target_dir.join("zapret-lite.exe").is_file();
+
+        if !opts.silent {
+            if !prompt_and_stop_running_zapret()? {
                 return Ok(());
             }
+        } else {
+            stop_existing_if_matching(&opts.target_dir);
+            stop_windivert_drivers();
         }
-
-        stop_existing_if_matching(&opts.target_dir);
-        stop_windivert_drivers();
         fs::create_dir_all(&opts.target_dir).map_err(|e| {
             if is_en() {
                 format!("Failed to create {}: {e}", opts.target_dir.display())
@@ -1371,16 +1542,18 @@ fn run() -> Result<(), String> {
 
         if opts.launch {
             let exe = opts.target_dir.join("zapret-lite.exe");
-            Command::new(&exe)
-                .current_dir(&opts.target_dir)
-                .spawn()
-                .map_err(|e| {
-                    if is_en() {
-                        format!("Failed to launch {}: {e}", exe.display())
-                    } else {
-                        format!("Не удалось запустить {}: {e}", exe.display())
-                    }
-                })?;
+            let mut cmd = Command::new(&exe);
+            cmd.current_dir(&opts.target_dir);
+            if is_update {
+                cmd.arg("--updated");
+            }
+            cmd.spawn().map_err(|e| {
+                if is_en() {
+                    format!("Failed to launch {}: {e}", exe.display())
+                } else {
+                    format!("Не удалось запустить {}: {e}", exe.display())
+                }
+            })?;
         }
         Ok(())
     })();
@@ -1393,5 +1566,29 @@ fn main() {
     if let Err(err) = run() {
         show_error(&err);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserved_paths_include_whats_new_state() {
+        assert!(is_preserved_user_file(Path::new(r"configs\whats_new_state.json")));
+        assert!(is_preserved_user_file(Path::new("configs/ui_state.json")));
+        assert!(is_preserved_user_file(Path::new(r"configs\settings.json")));
+        assert!(!is_preserved_user_file(Path::new("zapret-lite.exe")));
+    }
+
+    #[test]
+    fn force_kill_prompt_lists_processes() {
+        set_en(false);
+        let msg = format_force_kill_prompt(&["winws.exe".into(), "zapret-lite.exe".into()]);
+        assert!(msg.contains("winws.exe, zapret-lite.exe"));
+        assert!(msg.contains("принудительно"));
+        set_en(true);
+        let msg_en = format_force_kill_prompt(&["winws.exe".into()]);
+        assert!(msg_en.contains("Force terminate"));
     }
 }

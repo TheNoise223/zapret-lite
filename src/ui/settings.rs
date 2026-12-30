@@ -46,6 +46,193 @@ pub enum SettingsAction {
     UpdateAction(UpdatesAction),
 }
 
+/// Shared collapsed "Special settings" card for niche toggles used in both Simple and Advanced modes.
+pub fn render_special_settings_card(
+    ui: &mut egui::Ui,
+    status: Option<&StatusPayload>,
+    draft_settings: &mut Settings,
+    settings_dirty: &mut bool,
+    simple: bool,
+    pal: Palette,
+) {
+    let has_active_special =
+        draft_settings.spotify_rpc_enabled || !draft_settings.auto_hostlist_enabled;
+    card(ui, pal, |ui| {
+        egui::CollapsingHeader::new(
+            RichText::new(tr("Особые настройки", "Special settings"))
+                .size(15.0)
+                .strong(),
+        )
+        .id_salt(if simple {
+            "special_settings_simple"
+        } else {
+            "special_settings_advanced"
+        })
+        .default_open(has_active_special)
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(tr(
+                        "Редкие функции, которые нужны не всем. Если всё работает нормально — можно не трогать.",
+                        "Niche options most users do not need. If everything works fine, leave them as is.",
+                    ))
+                    .small()
+                    .color(pal.text_muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+
+            #[cfg(feature = "spotify-rpc")]
+            {
+                if ui
+                    .checkbox(
+                        &mut draft_settings.spotify_rpc_enabled,
+                        tr(
+                            "Музыка из Spotify в статусе Discord",
+                            "Show Spotify track in Discord status",
+                        ),
+                    )
+                    .changed()
+                {
+                    *settings_dirty = true;
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(tr(
+                            "Когда нужно: если хотите, чтобы друзья в Discord видели ваш текущий трек из Spotify без VPN (Windows SMTC → Discord IPC).",
+                            "When needed: if you want Discord friends to see your current Spotify track without a VPN (Windows SMTC → Discord IPC).",
+                        ))
+                        .small()
+                        .color(pal.text_muted),
+                    )
+                    .wrap(),
+                );
+                if draft_settings.spotify_rpc_enabled || !simple {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Discord Application ID:");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(
+                                    &mut draft_settings.spotify_rpc_client_id,
+                                )
+                                .hint_text(tr(
+                                    "например, 1234567890123456789",
+                                    "e.g., 1234567890123456789",
+                                ))
+                                .desired_width(220.0),
+                            )
+                            .changed()
+                        {
+                            *settings_dirty = true;
+                        }
+                    });
+                    let id_trimmed = draft_settings.spotify_rpc_client_id.trim();
+                    if !id_trimmed.is_empty() && !id_trimmed.chars().all(|c| c.is_ascii_digit()) {
+                        ui.label(
+                            RichText::new(tr(
+                                "Внимание: Application ID должен содержать только цифры (лишние символы будут удалены при сохранении).",
+                                "Note: Application ID must contain digits only (extra characters are stripped on save).",
+                            ))
+                            .small()
+                            .color(pal.warn),
+                        );
+                    }
+                    if let Some(rpc_status) = status
+                        .map(|s| s.spotify_rpc_status.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        ui.label(
+                            RichText::new(if is_en() {
+                                format!("Bridge status: {rpc_status}")
+                            } else {
+                                format!("Статус моста: {rpc_status}")
+                            })
+                            .size(12.0)
+                            .color(pal.text_muted),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new(
+                        RichText::new(tr(
+                            "Пошаговая инструкция по настройке (ссылки и схемы)",
+                            "Step-by-step setup guide (links & diagrams)",
+                        ))
+                        .size(12.5)
+                        .color(pal.info),
+                    )
+                    .id_salt("spotify_rpc_guide")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        render_spotify_rpc_guide(ui, pal);
+                    });
+                }
+            }
+            #[cfg(not(feature = "spotify-rpc"))]
+            {
+                let _ = status;
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(tr(
+                            "Музыка из Spotify в статусе Discord — модуль не установлен (можно отметить при установке через zapret-lite-setup.exe).",
+                            "Spotify track in Discord status — add-on not installed (can be enabled in zapret-lite-setup.exe).",
+                        ))
+                        .small()
+                        .color(pal.text_muted),
+                    )
+                    .wrap(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(tr(
+                            "Когда нужно: если хотите показывать текущий трек из Spotify в Discord без VPN.",
+                            "When needed: if you want to display your current Spotify track in Discord without a VPN.",
+                        ))
+                        .small()
+                        .color(pal.text_muted),
+                    )
+                    .wrap(),
+                );
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            if ui
+                .checkbox(
+                    &mut draft_settings.auto_hostlist_enabled,
+                    if simple {
+                        tr(
+                            "Автоматическое запоминание проблемных сайтов",
+                            "Automatically learn failing sites",
+                        )
+                    } else {
+                        tr(
+                            "Авто-список доменов (--hostlist-auto)",
+                            "Auto domain list (--hostlist-auto)",
+                        )
+                    },
+                )
+                .changed()
+            {
+                *settings_dirty = true;
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new(tr(
+                        "Когда нужно: помогает находить и добавлять в обход редкие сайты при сбое. Выключайте, если лишние сайты начинают работать хуже.",
+                        "When needed: helps detect and route rare failing sites automatically. Turn off if unrelated sites start misbehaving.",
+                    ))
+                    .small()
+                    .color(pal.text_muted),
+                )
+                .wrap(),
+            );
+        });
+    });
+}
+
 pub fn render_settings(
     ui: &mut egui::Ui,
     cx: SettingsCtx<'_>,
@@ -90,18 +277,6 @@ pub fn render_settings(
                 tr(
                     "Включать обход автоматически при запуске службы",
                     "Start bypass automatically when the daemon launches",
-                ),
-            )
-            .changed()
-        {
-            *cx.settings_dirty = true;
-        }
-        if ui
-            .checkbox(
-                &mut cx.draft_settings.auto_hostlist_enabled,
-                tr(
-                    "Авто-список доменов (--hostlist-auto)",
-                    "Auto domain list (--hostlist-auto)",
                 ),
             )
             .changed()
@@ -207,103 +382,17 @@ pub fn render_settings(
                 *cx.settings_dirty = true;
             }
         });
-
-        #[cfg(feature = "spotify-rpc")]
-        {
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(tr(
-                    "Spotify → Discord Rich Presence (локальный мост)",
-                    "Spotify → Discord Rich Presence (local bridge)",
-                ))
-                .size(14.0)
-                .strong(),
-            );
-            ui.add_space(4.0);
-            if ui
-                .checkbox(
-                    &mut cx.draft_settings.spotify_rpc_enabled,
-                    tr(
-                        "Передавать текущий трек Spotify в Discord без VPN (Windows SMTC → Discord IPC)",
-                        "Broadcast current Spotify track to Discord without VPN (Windows SMTC → Discord IPC)",
-                    ),
-                )
-                .changed()
-            {
-                *cx.settings_dirty = true;
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Discord Application ID:");
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut cx.draft_settings.spotify_rpc_client_id)
-                            .hint_text(tr(
-                                "например, 1234567890123456789",
-                                "e.g., 1234567890123456789",
-                            ))
-                            .desired_width(220.0),
-                    )
-                    .changed()
-                {
-                    *cx.settings_dirty = true;
-                }
-            });
-            let id_trimmed = cx.draft_settings.spotify_rpc_client_id.trim();
-            if !id_trimmed.is_empty() && !id_trimmed.chars().all(|c| c.is_ascii_digit()) {
-                ui.label(
-                    RichText::new(tr(
-                        "Внимание: Application ID должен содержать только цифры (лишние символы будут удалены при сохранении).",
-                        "Note: Application ID must contain digits only (extra characters are stripped on save).",
-                    ))
-                    .small()
-                    .color(pal.warn),
-                );
-            }
-            if let Some(rpc_status) = cx
-                .status
-                .map(|s| s.spotify_rpc_status.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                ui.label(
-                    RichText::new(if is_en() {
-                        format!("Bridge status: {rpc_status}")
-                    } else {
-                        format!("Статус моста: {rpc_status}")
-                    })
-                    .size(12.0)
-                    .color(pal.text_muted),
-                );
-            }
-            ui.add_space(4.0);
-            egui::CollapsingHeader::new(
-                RichText::new(tr(
-                    "Пошаговая инструкция по настройке (ссылки и схемы)",
-                    "Step-by-step setup guide (links & diagrams)",
-                ))
-                .size(12.5)
-                .color(pal.info),
-            )
-            .id_salt("spotify_rpc_guide")
-            .default_open(false)
-            .show(ui, |ui| {
-                render_spotify_rpc_guide(ui, pal);
-            });
-        }
-        #[cfg(not(feature = "spotify-rpc"))]
-        {
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(tr(
-                    "Дополнение Spotify RPC не установлено (можно включить при установке через zapret-lite-setup.exe).",
-                    "Spotify RPC add-on is not installed (can be enabled during setup via zapret-lite-setup.exe).",
-                ))
-                .small()
-                .color(pal.text_muted),
-            );
-        }
     });
+
+    ui.add_space(10.0);
+    render_special_settings_card(
+        ui,
+        cx.status,
+        cx.draft_settings,
+        cx.settings_dirty,
+        false,
+        pal,
+    );
 
     ui.add_space(10.0);
     card(ui, pal, |ui| {
@@ -717,6 +806,7 @@ pub fn render_settings(
             ui,
             UpdatesViewInput {
                 channel: cx.update_channel,
+                auto_check_updates: cx.draft_settings.auto_check_updates,
                 update_info: cx.update_info,
                 checking: cx.update_checking,
                 error: cx.update_error,

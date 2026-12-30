@@ -88,6 +88,8 @@ pub struct StatusPayload {
     pub auto_tune_current: Option<String>,
     pub app_root: String,
     pub strategies_count: usize,
+    #[serde(default)]
+    pub daemon_version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

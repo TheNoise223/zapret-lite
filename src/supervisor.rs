@@ -381,6 +381,7 @@ impl Supervisor {
             auto_tune_current,
             app_root: self.root.to_string_lossy().to_string(),
             strategies_count,
+            daemon_version: crate::updater::CURRENT_VERSION.to_string(),
             settings,
         }
     }
@@ -403,6 +404,19 @@ impl Supervisor {
         if stale > 0 {
             self.log(format!("Завершено зависших процессов движка: {stale}"));
             std::thread::sleep(Duration::from_millis(350));
+        }
+
+        match lists::ensure_user_lists(&self.root) {
+            Ok(created) if !created.is_empty() => {
+                self.log(format!(
+                    "Созданы недостающие файлы списков: {}",
+                    created.join(", ")
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                self.log(format!("Предупреждение: не удалось создать файлы списков: {e}"));
+            }
         }
 
         if let Err(e) = exclusions::sync_preset_files(&self.root, &settings) {
