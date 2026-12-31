@@ -5,7 +5,7 @@
 ## 1. GitHub и релизный цикл
 
 - **Репозиторий:** `TheNoise223/zapret-lite` (форк `mqclass/zapret2-gui`, remote `mqclass` указывает на `https://github.com/mqclass/zapret2-gui.git` — переименован из `upstream`, чтобы вкладка PR в T3 Code работала с `origin`).
-- **Версия:** `1.9.0-beta.3` (`Cargo.toml`), текущий релиз: `v1.9.0-beta.3-lite` (pre-release, стабильный: `v1.8.1-lite`; приложен статический установщик `dist/zapret-lite-setup.exe`; установщик останавливает и выгружает драйвер `WinDivert`/`WinDivert14` и пропускает побайтно идентичные файлы, чтобы не падать с `os error 32` на `WinDivert64.sys`).
+- **Версия:** `1.9.0` (`Cargo.toml`), текущий релиз: `v1.9.0-lite` (стабильный, приложен статический установщик `dist/zapret-lite-setup.exe`; установщик останавливает и выгружает драйвер `WinDivert`/`WinDivert14` и пропускает побайтно идентичные файлы, чтобы не падать с `os error 32` на `WinDivert64.sys`).
 - **Авторство ИИ и release notes:** в [README.md](README.md) и описаниях релизов обязательно сохранять явное примечание `AI-Assisted / Vibe-Coded Project` со ссылками на `mqclass/zapret2-gui` и `bol-van/zapret2`. **Не добавлять** в описания релизов секцию/пункты про тесты.
 - **Защита репозитория (Rulesets):**
   - `Protect main branch` — запрещает удаление и `force push` в `main` (прямой пуш владельца и автоматизации разрешён).
