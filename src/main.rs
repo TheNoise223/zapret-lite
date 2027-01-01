@@ -1144,6 +1144,7 @@ impl eframe::App for ZapretApp {
                 }
             } else {
                 let viewport_w = ui.available_width();
+                let viewport_h = ui.available_height();
                 let scroll_reserve = ui.spacing().scroll.allocated_width() + 2.0;
                 let content_w = (viewport_w - scroll_reserve).max(240.0);
                 egui::ScrollArea::vertical()
@@ -1151,7 +1152,7 @@ impl eframe::App for ZapretApp {
                     .show(ui, |ui| {
                         let locked_w = ui.available_width().min(content_w);
                         ui.allocate_ui_with_layout(
-                            Vec2::new(locked_w, 0.0),
+                            Vec2::new(locked_w, viewport_h),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.set_min_width(locked_w);

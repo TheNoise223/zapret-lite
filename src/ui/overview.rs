@@ -12,8 +12,8 @@ use zapret_lite::updater::{UpdateInfo, CURRENT_VERSION};
 use super::markdown::MdCache;
 use super::state::{hosts_warnings_key, proxy_warning_key};
 use super::theme::{
-    alert_frame, alert_row_with_hide, card, status_dot, status_pill_sized, toggle_button,
-    warn_triangle, Palette,
+    alert_frame, alert_row_with_hide, card, status_dot, status_pill_sized, table_cell,
+    toggle_button, warn_triangle, Palette,
 };
 use super::updates::{render_updates_section, UpdatesAction, UpdatesViewInput};
 use super::Tab;
@@ -135,45 +135,30 @@ fn draw_probe_row_band(
                 egui::vec2(inner_w, row_h),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(cols[0], row_h),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.add(egui::Label::new(target).truncate())
-                                .on_hover_text(target);
-                        },
-                    );
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(cols[1], row_h),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(status_text).color(status_color))
-                                    .truncate(),
-                            );
-                        },
-                    );
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(cols[2], row_h),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.label(latency);
-                        },
-                    );
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(cols[3], row_h),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(details).size(12.0).color(details_color),
-                                )
+                    ui.set_min_width(inner_w);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    table_cell(ui, cols[0], row_h, |ui| {
+                        ui.add(egui::Label::new(target).truncate())
+                            .on_hover_text(target);
+                    });
+                    table_cell(ui, cols[1], row_h, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(status_text).color(status_color))
                                 .truncate(),
+                        );
+                    });
+                    table_cell(ui, cols[2], row_h, |ui| {
+                        ui.label(latency);
+                    });
+                    table_cell(ui, cols[3], row_h, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(details).size(12.0).color(details_color),
                             )
-                            .on_hover_text(details);
-                        },
-                    );
+                            .truncate(),
+                        )
+                        .on_hover_text(details);
+                    });
                 },
             );
         });
@@ -959,10 +944,11 @@ pub fn render_overview(ui: &mut egui::Ui, cx: OverviewCtx<'_>, pal: Palette) -> 
 
                     let table_w = ui.available_width().max(320.0);
                     let inner_w = (table_w - 20.0).max(300.0);
+                    let col_gap = 8.0_f32;
                     let c0 = 200.0_f32.min((inner_w * 0.34).max(120.0));
                     let c1 = 104.0_f32.min((inner_w * 0.20).max(78.0));
                     let c2 = 74.0_f32.min((inner_w * 0.14).max(52.0));
-                    let c3 = (inner_w - c0 - c1 - c2).max(90.0);
+                    let c3 = (inner_w - c0 - c1 - c2 - col_gap * 3.0).max(90.0);
                     let cols = [c0, c1, c2, c3];
                     ui.scope(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;

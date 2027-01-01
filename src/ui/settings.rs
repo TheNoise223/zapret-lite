@@ -11,7 +11,7 @@ use super::markdown::MdCache;
 #[cfg(feature = "spotify-rpc")]
 use super::spotify_guide::render_spotify_rpc_guide;
 use super::state::ThemeMode;
-use super::theme::{card, Palette};
+use super::theme::{card, table_cell, Palette};
 use super::updates::{render_updates_section, UpdatesAction, UpdatesViewInput};
 
 pub struct SettingsCtx<'a> {
@@ -471,9 +471,10 @@ pub fn render_settings(
         ui.add_space(6.0);
         let table_w = ui.available_width().max(300.0);
         let inner_w = (table_w - 20.0).max(280.0);
-        let c1 = 120.0_f32.min((inner_w * 0.25).max(88.0));
-        let c2 = 148.0_f32.min((inner_w * 0.30).max(105.0));
-        let c0 = (inner_w - c1 - c2).max(120.0);
+        let col_gap = 8.0_f32;
+        let c1 = 120.0_f32.min((inner_w * 0.26).max(92.0));
+        let c2 = 152.0_f32.min((inner_w * 0.32).max(116.0));
+        let c0 = (inner_w - c1 - c2 - col_gap * 2.0).max(110.0);
         let row_h = 26.0;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -486,36 +487,34 @@ pub fn render_settings(
                         egui::vec2(inner_w, row_h),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(c0, row_h),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
+                            ui.set_min_width(inner_w);
+                            ui.spacing_mut().item_spacing.x = col_gap;
+                            table_cell(ui, c0, row_h, |ui| {
+                                ui.add(
+                                    egui::Label::new(
                                         RichText::new(tr("Сервис", "Service")).color(pal.text_muted),
-                                    );
-                                },
-                            );
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(c1, row_h),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            table_cell(ui, c1, row_h, |ui| {
+                                ui.add(
+                                    egui::Label::new(
                                         RichText::new(tr("Мимо winws", "Bypass winws"))
                                             .color(pal.text_muted),
-                                    );
-                                },
-                            );
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(c2, row_h),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            table_cell(ui, c2, row_h, |ui| {
+                                ui.add(
+                                    egui::Label::new(
                                         RichText::new(tr("Мимо SmartHosts", "Bypass SmartHosts"))
                                             .color(pal.text_muted),
-                                    );
-                                },
-                            );
+                                    )
+                                    .truncate(),
+                                );
+                            });
                         },
                     );
                 });
@@ -537,49 +536,35 @@ pub fn render_settings(
                             egui::vec2(inner_w, row_h),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(c0, row_h),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(preset.display_name()).strong(),
-                                            )
-                                            .truncate(),
+                                ui.set_min_width(inner_w);
+                                ui.spacing_mut().item_spacing.x = col_gap;
+                                table_cell(ui, c0, row_h, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(preset.display_name()).strong(),
                                         )
-                                        .on_hover_text(if is_en() {
-                                            format!(
-                                                "{}\nDomains: {}",
-                                                preset.display_description(),
-                                                preset.domains.join(", ")
-                                            )
-                                        } else {
-                                            format!(
-                                                "{}\nДомены: {}",
-                                                preset.display_description(),
-                                                preset.domains.join(", ")
-                                            )
-                                        });
-                                    },
-                                );
-                                let mut c1_chg = false;
-                                let mut c2_chg = false;
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(c1, row_h),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        c1_chg = ui.checkbox(&mut ov.exclude_winws, "").changed();
-                                    },
-                                );
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(c2, row_h),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        c2_chg =
-                                            ui.checkbox(&mut ov.exclude_smart_hosts, "").changed();
-                                    },
-                                );
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(if is_en() {
+                                        format!(
+                                            "{}\nDomains: {}",
+                                            preset.display_description(),
+                                            preset.domains.join(", ")
+                                        )
+                                    } else {
+                                        format!(
+                                            "{}\nДомены: {}",
+                                            preset.display_description(),
+                                            preset.domains.join(", ")
+                                        )
+                                    });
+                                });
+                                let c1_chg = table_cell(ui, c1, row_h, |ui| {
+                                    ui.checkbox(&mut ov.exclude_winws, "").changed()
+                                });
+                                let c2_chg = table_cell(ui, c2, row_h, |ui| {
+                                    ui.checkbox(&mut ov.exclude_smart_hosts, "").changed()
+                                });
                                 if c1_chg || c2_chg {
                                     cx.draft_settings.exclusion_presets.insert(
                                         preset.id.to_string(),

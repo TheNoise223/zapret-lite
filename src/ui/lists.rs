@@ -62,6 +62,11 @@ pub fn render_lists(
     } else {
         (total_w - left_w - gap).max(200.0)
     };
+    let sidebar_max_h = if stacked {
+        240.0
+    } else {
+        (ui.ctx().screen_rect().height() - 210.0).clamp(260.0, 560.0)
+    };
 
     let render_sidebar = |ui: &mut egui::Ui, action: &mut ListsAction| {
         card(ui, pal, |ui| {
@@ -77,7 +82,7 @@ pub fn render_lists(
             }
             egui::ScrollArea::vertical()
                 .id_salt("lists_sidebar_scroll")
-                .max_height(360.0)
+                .max_height(sidebar_max_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     for item in lists {
@@ -206,7 +211,7 @@ pub fn render_lists(
     } else {
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
-                Vec2::new(left_w, 0.0),
+                Vec2::new(left_w, sidebar_max_h + 60.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_min_width(left_w);
@@ -215,7 +220,7 @@ pub fn render_lists(
                 },
             );
             ui.allocate_ui_with_layout(
-                Vec2::new(right_w, 0.0),
+                Vec2::new(right_w, sidebar_max_h + 60.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_min_width(right_w);
@@ -227,4 +232,74 @@ pub fn render_lists(
     }
 
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_sidebar_does_not_collapse_to_min_scrolled_height() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply_palette(&ctx, Palette::DARK);
+        let items: Vec<ListMeta> = (0..10)
+            .map(|i| ListMeta {
+                name: format!("list-{i}.txt"),
+                label: format!("List {i}"),
+                editable: i < 5,
+                entries: i,
+                size_bytes: 100,
+            })
+            .collect();
+        let mut text = String::from("example.com\n");
+        let mut dirty = false;
+        let mut max_y = 0.0_f32;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(980.0, 680.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let _ = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_lists(
+                        ui,
+                        &items,
+                        "list-0.txt",
+                        &mut text,
+                        true,
+                        &mut dirty,
+                        false,
+                        Palette::DARK,
+                    );
+                });
+            });
+        }
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_lists(
+                    ui,
+                    &items,
+                    "list-0.txt",
+                    &mut text,
+                    true,
+                    &mut dirty,
+                    false,
+                    Palette::DARK,
+                );
+            });
+        });
+        for cs in &out.shapes {
+            let r = cs.shape.visual_bounding_rect();
+            if r.left() < 240.0 && r.bottom() > max_y && r.bottom() < 670.0 {
+                max_y = r.bottom();
+            }
+        }
+        assert!(
+            max_y > 300.0,
+            "expected sidebar card to show all 10 items (>300px tall), got bottom={max_y}"
+        );
+    }
 }

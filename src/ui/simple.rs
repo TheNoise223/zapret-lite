@@ -11,7 +11,9 @@ use zapret_lite::updater::{UpdateInfo, CURRENT_VERSION};
 use super::markdown::MdCache;
 use super::settings::render_special_settings_card;
 use super::state::ThemeMode;
-use super::theme::{alert_frame, alert_row_with_hide, card, status_dot, warn_triangle, Palette};
+use super::theme::{
+    alert_frame, alert_row_with_hide, card, status_dot, table_cell, warn_triangle, Palette,
+};
 use super::updates::{render_updates_section, UpdatesAction, UpdatesViewInput};
 
 pub struct SimpleOverviewCtx<'a> {
@@ -423,8 +425,9 @@ pub fn render_simple_overview(
 
         let table_w = ui.available_width().max(240.0);
         let inner_w = (table_w - 20.0).max(200.0);
+        let col_gap = 8.0_f32;
         let col1_w = 180.0_f32.min((inner_w * 0.45).max(110.0));
-        let col2_w = (inner_w - col1_w).max(100.0);
+        let col2_w = (inner_w - col1_w - col_gap).max(100.0);
         let row_h = 26.0;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -445,27 +448,20 @@ pub fn render_simple_overview(
                             egui::vec2(inner_w, row_h),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(col1_w, row_h),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(RichText::new(*name).strong());
-                                    },
-                                );
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(col2_w, row_h),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(*label).color(*color),
-                                            )
-                                            .truncate(),
+                                ui.set_min_width(inner_w);
+                                ui.spacing_mut().item_spacing.x = col_gap;
+                                table_cell(ui, col1_w, row_h, |ui| {
+                                    ui.label(RichText::new(*name).strong());
+                                });
+                                table_cell(ui, col2_w, row_h, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(*label).color(*color),
                                         )
-                                        .on_hover_text(*label);
-                                    },
-                                );
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(*label);
+                                });
                             },
                         );
                     });

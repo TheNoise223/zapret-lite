@@ -233,10 +233,12 @@ pub fn apply_palette(ctx: &egui::Context, p: Palette) {
         if p.is_dark { p.border_strong } else { p.accent },
     );
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.hovered.expansion = 0.0;
     visuals.widgets.active.bg_fill = p.bg_control_active;
     visuals.widgets.active.weak_bg_fill = p.bg_control_active;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.active.expansion = 0.0;
     visuals.widgets.open.bg_fill = p.bg_control_active;
     visuals.widgets.open.weak_bg_fill = p.bg_control_active;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.accent);
@@ -254,6 +256,7 @@ pub fn apply_palette(ctx: &egui::Context, p: Palette) {
     ctx.style_mut(|style| {
         style.spacing.scroll = egui::style::ScrollStyle::solid();
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+        style.spacing.icon_spacing = 7.0;
         style.spacing.button_padding = Vec2::new(10.0, 4.5);
         style.spacing.interact_size = Vec2::new(40.0, 26.0);
         style.text_styles.insert(
@@ -277,6 +280,25 @@ pub fn apply_palette(ctx: &egui::Context, p: Palette) {
             FontId::new(12.5, FontFamily::Monospace),
         );
     });
+}
+
+/// Fixed-width table cell that prevents `allocate_ui_with_layout` from shrinking to content width.
+pub fn table_cell<R>(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            ui.set_max_width(width);
+            add(ui)
+        },
+    )
+    .inner
 }
 
 pub fn card<R>(ui: &mut egui::Ui, p: Palette, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -478,5 +500,46 @@ mod tests {
             assert!(contrast_ratio(p.err, p.bg_card) >= 4.0);
             assert!(contrast_ratio(p.ok, p.bg_card) >= 3.5);
         }
+    }
+
+    #[test]
+    fn palette_disables_hover_expansion_and_sets_table_cell_width() {
+        let ctx = egui::Context::default();
+        apply_palette(&ctx, Palette::DARK);
+        let style = ctx.style();
+        assert_eq!(style.visuals.widgets.hovered.expansion, 0.0);
+        assert_eq!(style.visuals.widgets.active.expansion, 0.0);
+        assert!(style.spacing.icon_spacing >= 6.0);
+
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut x0 = 0.0;
+        let mut x1 = 0.0;
+        let mut x2 = 0.0;
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    table_cell(ui, 300.0, 26.0, |ui| {
+                        x0 = ui.min_rect().left();
+                        ui.label("Spotify");
+                    });
+                    table_cell(ui, 120.0, 26.0, |ui| {
+                        x1 = ui.min_rect().left();
+                        let mut b = true;
+                        ui.checkbox(&mut b, "");
+                    });
+                    table_cell(ui, 152.0, 26.0, |ui| {
+                        x2 = ui.min_rect().left();
+                        let mut b = false;
+                        ui.checkbox(&mut b, "");
+                    });
+                });
+            });
+        });
+        assert!((x1 - x0 - 308.0).abs() < 1.0, "expected x1-x0~=308, got {}", x1 - x0);
+        assert!((x2 - x1 - 128.0).abs() < 1.0, "expected x2-x1~=128, got {}", x2 - x1);
     }
 }
