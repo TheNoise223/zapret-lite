@@ -5,7 +5,7 @@
 > [!NOTE]
 > **AI-Assisted / Vibe-Coded Project.** This fork is actively developed with the help of AI assistants. If you avoid AI-written code, use the original [mqclass/zapret2-gui](https://github.com/mqclass/zapret2-gui) or [bol-van/zapret2](https://github.com/bol-van/zapret2) instead.
 
-`zapret-lite` (current version — **1.9.0-beta.3**) is a lightweight Rust fork of [mqclass/zapret2-gui](https://github.com/mqclass/zapret2-gui) for DPI bypass on Windows. It is powered by the [bol-van/zapret](https://github.com/bol-van/zapret) / [bol-van/zapret2](https://github.com/bol-van/zapret2) engines.
+`zapret-lite` (current version — **1.9.1**) is a lightweight Rust fork of [mqclass/zapret2-gui](https://github.com/mqclass/zapret2-gui) for DPI bypass on Windows. It is powered by the [bol-van/zapret](https://github.com/bol-van/zapret) / [bol-van/zapret2](https://github.com/bol-van/zapret2) engines.
 
 ## Philosophy: "Set and Forget"
 

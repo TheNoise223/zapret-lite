@@ -9,32 +9,33 @@ use std::time::Duration;
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub const CURRENT_RELEASE_NOTES_RU: &str = "\
-## Что нового в zapret-lite v1.9.0
+## Что нового в zapret-lite v1.9.1
 
-- **Простой режим для новичков:** новые установки открываются в упрощённом режиме с двумя вкладками (`Главное` и `Настройки`), крупной кнопкой включения и понятной проверкой YouTube, Discord и Telegram.
-- **Мгновенный переключатель «Простой» / «Расширенный»:** меняет интерфейс без перезапуска обхода; существующие настройки сохраняют `Расширенный` режим.
-- **Светлая, тёмная и системная темы + языки RU / EN:** переключение оформления и языка с адаптированными иконками окна и трея.
-- **Особые настройки:** в обоих режимах появился свёрнутый раздел для редких функций с пояснением, когда они нужны (`Spotify → Discord` и автозапоминание проблемных сайтов). Фильтрация по программам остаётся отдельной карточкой в расширенном режиме.
-- **Выбор дополнений и удобный установщик:** опциональный модуль `Spotify RPC` с проверкой SHA-256, выбор `YouTubeThrottle` и `SmartHosts`, двухэтапное закрытие запущенного `zapret` и автоматическая очистка дублирующих ярлыков.
-- **Управление предупреждениями и автообновлением:** предупреждения можно скрывать и возвращать, а автопроверку обновлений при запуске можно выключить (ручная проверка и установка работают всегда).
-- **Исправления YouTube и списков:** строгая проверка `youtube-bad-nodes.txt`, чтение `hosts` в `cp1251`, атомарная запись со сбросом DNS, автосоздание недостающих пользовательских списков и удаление `X` из проверок.
+- Новый установщик в стиле приложения: автоопределение светлой и тёмной темы Windows, масштабирование DPI, живое переключение RU / EN и выбор папки установки с проверкой.
+- Кликабельные карточки дополнений: `Spotify RPC`, `YouTubeThrottle`, `SmartHosts` и авто-список доменов (`list-auto.txt`).
+- Процессы `zapret` при установке и обновлении закрываются сначала мягко, принудительно — только с подтверждения; дубликаты ярлыков и старая автозагрузка чистятся автоматически.
+- Новые установки стартуют в «Простом» режиме («Главное» и «Настройки», проверки YouTube, Discord и Telegram одним кликом); переключение «Простой / Расширенный» мгновенное.
+- Редкие настройки собраны в сворачиваемом разделе «Особые настройки» с понятными пояснениями.
+- Улучшенное окно «Что нового» после обновления и переключатель автопроверки обновлений при запуске.
+- Кнопка «Показать скрытые предупреждения» перенесена в «Настройки».
 
 ---
 
 > **AI-Assisted / Vibe-Coded Project**
-> Основано на [mqclass/zapret2-gui](https://github.com/mqclass/zapret2-gui) и [bol-van/zapret2](https://github.com/bol-van/zapret2).
+> Проект создан и развивается с активной помощью ИИ (AI-assisted / vibe-coding).
+> Ссылки: [zapret2-gui](https://github.com/mqclass/zapret2-gui) · [zapret2](https://github.com/bol-van/zapret2)
 ";
 
 pub const CURRENT_RELEASE_NOTES_EN: &str = "\
-## What's new in zapret-lite v1.9.0
+## What's new in zapret-lite v1.9.1
 
-- **Simple mode for beginners:** fresh installs start in a streamlined two-tab UI (`Home` and `Settings`) with a large toggle button and clear YouTube, Discord, and Telegram checks.
-- **Instant Simple / Advanced switcher:** changes the interface without restarting bypass; existing installs keep `Advanced` mode.
-- **Light, Dark, and System themes + RU / EN localization:** live switching with matching light/dark window and tray icons.
-- **Special settings:** both modes include a collapsed section for niche options explaining when they are needed (`Spotify → Discord` and auto-list learning). Per-app filtering remains its own card in Advanced mode.
-- **Optional add-ons and improved installer:** optional `Spotify RPC` add-on with SHA-256 verification, toggles for `YouTubeThrottle` and `SmartHosts`, two-step closing of running `zapret`, and automatic cleanup of duplicate shortcuts.
-- **Dismissable warnings & update check toggle:** hide and restore warnings easily, and disable automatic startup update checks (manual check and install stay available).
-- **YouTube & list fixes:** strict `youtube-bad-nodes.txt` validation, `cp1251` `hosts` decoding, atomic writes with DNS flush, auto-creation of missing user list files, and removal of `X` from probes.
+- New installer in the app's style: automatic light/dark theme detection, DPI scaling, live RU / EN switching, and install folder selection with validation.
+- Clickable add-on cards: `Spotify RPC`, `YouTubeThrottle`, `SmartHosts`, and the auto domain list (`list-auto.txt`).
+- During install/update, running `zapret` processes are closed gracefully first and force-quit only with confirmation; duplicate shortcuts and stale Startup entries are cleaned up automatically.
+- Fresh installs start in Simple mode (Home and Settings, one-click YouTube / Discord / Telegram checks); the Simple / Advanced switch is instant, existing installs keep Advanced.
+- Niche options moved to a collapsible \"Special settings\" section with plain explanations of when they are needed.
+- A larger, easier-to-read \"What's New\" window after updating, plus a toggle to disable automatic update checks at startup (manual check and install remain available).
+- The \"Show hidden warnings\" button moved from Home to Settings.
 
 ---
 
@@ -502,22 +503,22 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
 
         let fresh = load_whats_new_state(&dir);
-        assert!(resolve_whats_new(&fresh, false, "1.9.0").is_none());
+        assert!(resolve_whats_new(&fresh, false, "1.9.1").is_none());
 
-        let (tag, notes, url) = resolve_whats_new(&fresh, true, "1.9.0").unwrap();
-        assert_eq!(tag, "v1.9.0-lite");
-        assert!(notes.contains("zapret-lite v1.9.0"));
-        assert!(url.ends_with("/v1.9.0-lite"));
+        let (tag, notes, url) = resolve_whats_new(&fresh, true, "1.9.1").unwrap();
+        assert_eq!(tag, "v1.9.1-lite");
+        assert!(notes.contains("zapret-lite v1.9.1"));
+        assert!(url.ends_with("/v1.9.1-lite"));
 
-        save_pending_whats_new(&dir, "v1.9.1-lite", "## Test notes", "https://example.com/r");
+        save_pending_whats_new(&dir, "v1.9.2-lite", "## Test notes", "https://example.com/r");
         let pending = load_whats_new_state(&dir);
-        let (pt, pn, pu) = resolve_whats_new(&pending, false, "1.9.1").unwrap();
-        assert_eq!((pt.as_str(), pn.as_str(), pu.as_str()), ("v1.9.1-lite", "## Test notes", "https://example.com/r"));
+        let (pt, pn, pu) = resolve_whats_new(&pending, false, "1.9.2").unwrap();
+        assert_eq!((pt.as_str(), pn.as_str(), pu.as_str()), ("v1.9.2-lite", "## Test notes", "https://example.com/r"));
 
-        mark_whats_new_seen(&dir, "1.9.1");
+        mark_whats_new_seen(&dir, "1.9.2");
         let seen = load_whats_new_state(&dir);
-        assert!(resolve_whats_new(&seen, false, "1.9.1").is_none());
-        assert!(resolve_whats_new(&seen, false, "1.9.2").is_some());
+        assert!(resolve_whats_new(&seen, false, "1.9.2").is_none());
+        assert!(resolve_whats_new(&seen, false, "1.9.3").is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

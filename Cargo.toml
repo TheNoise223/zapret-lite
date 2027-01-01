@@ -1,6 +1,6 @@
 [package]
 name = "zapret-lite"
-version = "1.9.0"
+version = "1.9.1"
 edition = "2021"
 description = "Lean native Rust supervisor & on-demand egui GUI for zapret/winws"
 license = "MIT"

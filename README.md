@@ -5,7 +5,7 @@
 > [!NOTE]
 > **AI-Assisted / Vibe-Coded Project.** Этот форк активно развивается при постоянном участии ИИ-ассистентов. Если вы принципиально избегаете кода, написанного ИИ, используйте оригинальный [mqclass/zapret2-gui](https://github.com/mqclass/zapret2-gui) или [bol-van/zapret2](https://github.com/bol-van/zapret2).
 
-`zapret-lite` (текущая версия — **1.9.0-beta.3**) — лёгкий форк [mqclass/zapret2-gui](https://github.com/mqclass/zapret2-gui) для обхода DPI на Windows, написанный на Rust. Работает на движках [bol-van/zapret](https://github.com/bol-van/zapret) / [bol-van/zapret2](https://github.com/bol-van/zapret2).
+`zapret-lite` (текущая версия — **1.9.1**) — лёгкий форк [mqclass/zapret2-gui](https://github.com/mqclass/zapret2-gui) для обхода DPI на Windows, написанный на Rust. Работает на движках [bol-van/zapret](https://github.com/bol-van/zapret) / [bol-van/zapret2](https://github.com/bol-van/zapret2).
 
 ## Философия: «поставил и забыл»
 
