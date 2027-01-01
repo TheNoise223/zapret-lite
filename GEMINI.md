@@ -9,7 +9,8 @@
 - **Авторство ИИ и release notes:** в [README.md](README.md) и описаниях релизов обязательно сохранять явное примечание `AI-Assisted / Vibe-Coded Project` со ссылками на `mqclass/zapret2-gui` и `bol-van/zapret2`. **Не добавлять** в описания релизов секцию/пункты про тесты.
 - **Защита репозитория (Rulesets):**
   - `Protect main branch` — запрещает удаление и `force push` в `main` (прямой пуш владельца и автоматизации разрешён).
-  - `Protect release tags` — запрещает удаление и `force push` для тегов `v*`.
+  - `Protect release tags` — запрещает удаление и `force push` для тегов `v*` (без bypass).
+- **Правило релизных тегов:** бампить версию, собирать релизные артефакты и ставить теги `v*` **только с актуального `main`** (никогда с фичевых веток или устаревших worktree). Если тег ошибочно выпущен не с того коммита (как `v1.9.0-lite`), пересоздавать его нельзя — нужно выпустить следующий patch-релиз с `main`.
 - **Шаблоны GitHub:** настроены в `.github/ISSUE_TEMPLATE/` (`bug_report.yml`, `feature_request.yml`, `config.yml`) и `.github/pull_request_template.md`.
 - **Синхронизация с upstream:** состояние хранится в `.upstream-sync-state.json` (текущий тег: `v1.7.0` — перенесены `bin/winws2.exe`, `bin/WinDivert.dll`, 9 обновлённых + 4 новых `bin/zapret-*.lua`, `bin/lists/list-general.txt`, `bin/lists/youtube-bad-nodes.txt`).
 
